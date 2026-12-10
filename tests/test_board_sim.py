@@ -223,6 +223,36 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(kinds[-2:], [34, 8])  # hold EN before replying to shutdown
         self.assertTrue(client.en_held)
 
+    def test_attach_while_powered_off_keeps_en_low(self):
+        class CaptureSocket:
+            def __init__(self):
+                self.messages = []
+
+            def sendall(self, frame):
+                self.messages.append(sim.decode(frame[4:]))
+
+        board = sim.Board(wall_time=lambda: 0)
+        write(board.pmu, 0x10, 1)
+        self.assertFalse(board.pmu.powered)
+        sock = CaptureSocket()
+        client = sim.Cosim(sock, board)
+        client.message({1: 0, 5: sim.uint(1, 1) + sim.uint(5, 1)})
+        levels = [sim.decode(msg[34]).get(1, 0) for msg in sock.messages if 34 in msg]
+        self.assertEqual(levels, [0])
+        self.assertTrue(client.en_held)
+
+    def test_usb_left_in_does_not_wake_a_powered_off_board(self):
+        events = []
+        board = sim.Board(emit=events.append)
+        self.assertTrue(board.pmu.usb)
+        write(board.pmu, 0x10, 1)
+        board.command("usb on")
+        self.assertFalse(board.pmu.powered)
+        board.command("usb off")
+        board.command("usb on")
+        self.assertTrue(board.pmu.powered)
+        self.assertIn({"event": "power_on", "reason": "usb"}, events)
+
 
 if __name__ == "__main__":
     unittest.main()

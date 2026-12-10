@@ -281,8 +281,10 @@ class Board:
             raise ValueError("expected a command and one value")
         command, value = words
         if command == "usb" and value in ("on", "off"):
+            inserted = value == "on" and not self.pmu.usb
             self.pmu.set_usb(value == "on")
-            if not self.pmu.powered and self.pmu.usb:
+            # Only a VBUS insert edge powers the PMU on; USB left in does not.
+            if not self.pmu.powered and inserted:
                 self.wake("usb")
         elif command == "power" and value in ("short", "long"):
             if not self.pmu.powered and value == "short":
@@ -428,8 +430,12 @@ class Cosim:
             self.board.connected(int(msg.get(1, 0)))
             # v1.5.0 can miss I2C devices attached after the driver routed its
             # pads. Restart the chip with the entire external board attached.
+            # A board whose PMU is off keeps EN low until it is powered on.
             self.send(uint(1, self.board.last_ns) + blob(34, uint(1, 0)))
-            self.send(uint(1, self.board.last_ns) + blob(34, uint(1, 1)))
+            if self.board.pmu.powered:
+                self.send(uint(1, self.board.last_ns) + blob(34, uint(1, 1)))
+            else:
+                self.en_held = True
             print("board: co-simulation connected", file=sys.stderr, flush=True)
         self.board.tick(int(msg.get(1, 0)), reset=9 in msg)
         if 9 in msg:

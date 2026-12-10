@@ -102,9 +102,13 @@ When firmware sets AXP2101 register 0x10 bit 0, the board emits `power_off` once
 It also holds EN low before completing that I2C request, so the firmware
 cannot resume while the runner handles the event.
 The runner must then stop ESP-EMU, allowing it to save flash/SD state. The
-board process stays alive. While off, `usb on` or `power short` resets the PMU
-to power-on register defaults and emits `power_on`; the runner starts another
-ESP-EMU process with the same images and ports. RTC time and the externally
+board process stays alive. While off, a USB insert (`usb on` when USB was
+off) or `power short` resets the PMU to power-on register defaults and emits
+`power_on`; the runner starts another ESP-EMU process with the same images and
+ports. As on the real board, USB that stays plugged in does not wake it: `usb
+on` while USB is already present changes nothing. If ESP-EMU connects while
+the PMU is off, the board keeps EN low instead of pulsing it, so the chip
+cannot run until `power_on`. RTC time and the externally
 set battery/temperature values survive. Chip-only resets keep PMU registers.
 
 USB removal alone does not immediately power off idle firmware: Stage 4 waits
