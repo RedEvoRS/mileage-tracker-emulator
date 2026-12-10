@@ -1,0 +1,21 @@
+# Generated artifacts, images, logs, and local throwaway credentials
+*.bin
+*.elf
+*.efuse
+*.img
+*.log
+*.gpx
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.wasm
+*.tar.gz
+SHA256SUMS
+secrets.h
+auth_token.txt
+work/
+build/
+data/
+__pycache__/
+*.pyc

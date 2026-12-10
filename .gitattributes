@@ -1,0 +1,4 @@
+# Scripts and configs run inside WSL/Linux, where CRLF line endings break
+# them. Keep every text file LF in the working tree too.
+* text=auto eol=lf
+*.png binary

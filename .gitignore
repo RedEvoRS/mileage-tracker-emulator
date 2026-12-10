@@ -1,0 +1,33 @@
+# Build output and emulator run state (firmware images, SD card images,
+# flash contents, logs and trips recorded in a run). Trips can hold positions,
+# so none of this is ever committed.
+build/
+state/
+work/
+*.bin
+*.elf
+*.img
+*.efuse
+*.log
+*.gpx
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+
+# Throwaway credentials written for a run, and anything secrets-shaped.
+secrets.h
+auth_token.txt
+.env
+.pii-denylist
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editors and per-machine tool settings
+.vscode/
+.idea/
+.claude/settings.local.json
