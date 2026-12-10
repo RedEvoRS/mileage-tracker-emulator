@@ -64,10 +64,103 @@ Bench and road checks on a real board are still the evidence for those.
 
 ## Getting started
 
-The step-by-step commands that were proven in the first trial are in
-[docs/esp-emu-trial.md](docs/esp-emu-trial.md). They cover installing ESP-EMU,
-building the firmware with throwaway settings, booting it, driving a trip and
-uploading it. A one-command runner is planned; see the open issues.
+Install ESP-EMU and the pinned Arduino core/libraries using
+[the trial instructions](docs/esp-emu-trial.md). Install the local ingest
+server's dependencies in a WSL/Linux virtual environment:
+
+```bash
+python3 -m venv ~/venv-mileage
+~/venv-mileage/bin/python -m pip install -r ../esp32-gps-mileage-tracker/server/mileage-ingest/requirements.txt
+```
+
+From this repository on **Windows**, run in PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\emu.ps1 --until-upload
+```
+
+The execution-policy option applies to this invocation. The launcher uses
+the Ubuntu WSL distribution and calls the Windows Arduino CLI when it is
+installed with Arduino IDE. ESP-EMU, the GPS process and the local server all
+run in WSL. On **Linux**, with Arduino CLI on `PATH`:
+
+```bash
+python3 esp-emu/run.py --until-upload
+```
+
+This copies Stage 4 into `build/` without opening or copying any `secrets.h`,
+writes disposable WiFi and local-server settings, stamps the firmware version,
+and compiles. It creates an SD image, boots the firmware and drives the GPS
+helper's default synthetic route: 5 seconds idle, 25 seconds driving, then
+315 seconds parked. Allow about six minutes after compilation. The server
+listens only on `127.0.0.1`; the firmware reaches it through ESP-EMU's
+`10.0.2.1` gateway. `--until-upload` exits after a new trip's GPX and JSON
+exist and a diagnostics snapshot has been accepted. Without it, the emulator
+stays running after the route finishes. Type `reset` for a software reset or
+`quit` to save and exit; Ctrl+C also stops the child processes.
+
+Add `--fast` to drive using the co-simulation clock. Host HTTP still depends
+on wall time, so accelerated runs may need additional time for upload retries.
+Use `--timeout 240` for a wall-time limit (a timeout exits with an error).
+The firmware's serial output appears with UTC timestamps and is saved.
+
+The default state folder is `state/emu-01/`:
+
+| File or folder | Purpose |
+|---|---|
+| `flash.bin` | Saved flash, including NVS, boot/trip counters and LittleFS |
+| `sd.img` | Persistent 256 MiB FAT32 SD card |
+| `run.json` | Random local token, server port and diagnostics enrollment status |
+| `data/` | Local server output: trip GPX/JSON and diagnostics database |
+| `logs/` | Timestamped console/helper output and ESP-EMU logs |
+| `board.json` | Retained board-model state when `--board-sim` is used |
+
+Run the same command again to keep this state. The first successful diagnostics
+snapshot completes enrollment; subsequent builds omit the enrollment defines.
+An interrupted first run retains its enrollment settings until that snapshot
+arrives. A rebuild updates only the application partition in saved flash;
+a changed bootloader or partition layout requires a new state. The build cache
+includes copied inputs, generated settings/version and Arduino CLI/core/library
+versions. Changing between enrollment and normal firmware requires one rebuild.
+
+To start over, add `--fresh`. It asks before deleting this board's flash, SD,
+token, logs and server data. `--fresh --yes` skips the question. To keep several
+independent runs, use `--board experiment-01`; each has its own state, build
+and OS-selected ports. The firmware device ID remains `emu-01` inside each
+isolated local server. A second process cannot use the same board state. If
+another program takes a saved server port, the runner refuses to start; use
+another board name or free that port.
+
+Configuration for other installations:
+
+| Setting | Default / use |
+|---|---|
+| `TRACKER_DIR` / `--tracker-dir` | Sibling `esp32-gps-mileage-tracker` checkout |
+| `ARDUINO_CLI` / `--arduino-cli` | `arduino-cli` on `PATH`, or Windows Arduino IDE's bundled CLI in WSL |
+| `ESP_EMU` / `--esp-emu` | `~/esp-emu-1.5.0/esp-emu-1.5.0-x86_64-unknown-linux-gnu/esp-emu` |
+| `SERVER_PYTHON` / `--server-python` | `~/venv-mileage/bin/python` with ingest requirements installed |
+
+Pass WSL/Linux paths to Python's options. In PowerShell, `-TrackerDir`
+accepts a Windows path and converts it; `-Distro` chooses another WSL
+distribution. Environment variables for the WSL programs can be set inside
+WSL; `TRACKER_DIR` is also accepted by the PowerShell launcher.
+
+`--board-sim` starts `esp-emu/board_sim.py` when installed, replacing the
+fixed I2C register board. Typed commands other than `reset` and `quit` go to
+its local control socket. The board process stays alive when it emits
+`power_off`; the runner saves and stops ESP-EMU, then waits for the board's
+`power_on` event after `usb on` or `power short`. On reboot it reuses the
+same co-simulation port and saved flash/SD. For accelerated operation, GPS
+holds the clock; the board connects as a separate co-simulation client.
+The GPS helper remains one subprocess in the runner's `boot()` function so
+the newer route model can replace it later.
+
+Local runner checks (no emulator or real board):
+
+```bash
+python3 -m unittest discover -s tests -p test_runner.py
+python3 -m ruff check --select F,E9,B esp-emu/run.py tests/test_runner.py
+```
 
 ## Safety rules
 
