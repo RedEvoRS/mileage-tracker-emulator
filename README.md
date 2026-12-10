@@ -22,14 +22,31 @@ The parts of the board outside the chip are simulated by this project:
 
 | Board part | Simulated by |
 |---|---|
-| AXP2101 power chip, PCF8563 clock, BME280 sensor, SH1106 OLED (I2C) | `esp-emu/board.json` (fixed register values for now) |
+| AXP2101 power chip, PCF8563 clock, BME280 sensor, SH1106 OLED (I2C), POWER and BOOT buttons | `esp-emu/board_sim.py` with `--board-sim`: live models you can control while the firmware runs. Without `--board-sim`, `esp-emu/board.json` gives fixed register values and no display |
 | u-blox MAX-M10S GPS (UART) | `esp-emu/gps_sim.py`, over ESP-EMU's UART1 TCP channel |
 | microSD card (SPI) | A FAT32 image file, made with `esp-emu/mkfat32.py` |
 | Home WiFi and the upload server | ESP-EMU's emulated network, plus a throwaway copy of the tracker's ingest server on 127.0.0.1 |
 
-`world/sh1106_panel.h` is a model of the OLED controller. It turns the bytes
-the firmware sends to the display into a picture (terminal view or PNG). It
-isn't connected to ESP-EMU yet.
+`esp-emu/board_sim.py` connects to ESP-EMU as a co-simulation client. It
+keeps the power chip's state (USB, battery, buttons, power-off and wake), the
+clock and the board air temperature across reboots, and you change them by
+typing commands such as `usb off` or `power short`. The full command list is
+in [esp-emu/BOARD_SIM.md](esp-emu/BOARD_SIM.md).
+
+`esp-emu/sh1106.py` decodes what the firmware sends to the OLED, so you can
+watch the real screen. With `--board-sim` running, open a second terminal and
+run `python3 esp-emu/oled_view.py state/<board>` (for example
+`state/emu-01`). The board also saves the current screen as `oled.txt` and
+`oled.png` in that folder. Its tests compare it pixel for pixel with screens
+drawn by the real U8g2 library; see [world/OLED.md](world/OLED.md).
+
+`world/gps_receiver.*` is the MAX-M10S model used by `gps_sim.py` through a
+small C interface and Python's standard-library `ctypes`. It follows route
+files in `routes/` (drives, turns and parks from a
+whole-degree starting point), answers the firmware's configuration messages,
+reports antenna status, and paces its output at the real 9,600-baud UART
+speed. Its tests check the distance it drives against the real TinyGPSPlus
+library. Python carries the model's bytes over ESP-EMU's UART1 TCP socket.
 
 ## What it can't tell you
 
@@ -54,13 +71,238 @@ Bench and road checks on a real board are still the evidence for those.
   firmware from it and runs its ingest server.
 - **Python 3**, plus the tracker's `server/mileage-ingest/requirements.txt` in
   a virtual environment for the local server.
+- **A C++20 compiler** for the GPS shared library: `CXX`, `g++`, `clang++`, or
+  Zig's C++ driver in a tools virtual environment (no system installation needed).
+- **U8g2 2.36.18** (the tracker's pinned version) only if you run the OLED
+  pixel tests.
 
 ## Getting started
 
-The step-by-step commands that were proven in the first trial are in
-[docs/esp-emu-trial.md](docs/esp-emu-trial.md). They cover installing ESP-EMU,
-building the firmware with throwaway settings, booting it, driving a trip and
-uploading it. A one-command runner is planned; see the open issues.
+Install ESP-EMU and the pinned Arduino core/libraries using
+[the trial instructions](docs/esp-emu-trial.md). Install the local ingest
+server's dependencies in a WSL/Linux virtual environment:
+
+```bash
+python3 -m venv ~/venv-mileage
+~/venv-mileage/bin/python -m pip install -r ../esp32-gps-mileage-tracker/server/mileage-ingest/requirements.txt
+```
+
+WSL's Ubuntu comes without a C++ compiler. If you can use `sudo`, install one
+the usual way:
+
+```bash
+sudo apt install g++
+```
+
+If you cannot use `sudo`, install Zig in a separate tools environment outside
+both repositories instead:
+
+```bash
+python3 -m venv ~/venv-emu-tools
+~/venv-emu-tools/bin/python -m pip install ziglang
+```
+
+If `venv` reports that `ensurepip` is unavailable, bootstrap pip into that
+environment instead (these commands do not install anything system-wide):
+
+```bash
+python3 -m venv --without-pip ~/venv-emu-tools
+curl -fL https://bootstrap.pypa.io/get-pip.py -o ~/venv-emu-tools/get-pip.py
+~/venv-emu-tools/bin/python ~/venv-emu-tools/get-pip.py
+~/venv-emu-tools/bin/python -m pip install ziglang
+```
+
+From this repository on **Windows**, run in PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\emu.ps1 --until-upload
+```
+
+The execution-policy option applies to this invocation. The launcher uses
+the Ubuntu WSL distribution and calls the Windows Arduino CLI when it is
+installed with Arduino IDE. ESP-EMU, the GPS process and the local server all
+run in WSL. On **Linux**, with Arduino CLI on `PATH`:
+
+```bash
+python3 esp-emu/run.py --until-upload
+```
+
+This copies Stage 4 into `build/` without opening or copying any `secrets.h`,
+writes disposable WiFi and local-server settings, stamps the firmware version,
+and compiles. It also builds the GPS C++ shared library into `build/`, caching
+it by source, compiler and flags. It creates an SD image, boots the firmware
+and drives `routes/quick_trip.route`: an initial park, a 300 m drive, then
+indefinite parked GPS fixes so the firmware can finish its five-minute
+cooldown. Allow about six minutes after compilation at normal speed. The server
+listens only on `127.0.0.1`; the firmware reaches it through ESP-EMU's
+`10.0.2.1` gateway. `--until-upload` exits after a new trip's GPX and JSON
+exist and a diagnostics snapshot has been accepted. Without it, the emulator
+stays running after the route finishes. Type `reset` for a software reset,
+`help` for fault and board commands, or `quit` to save and exit. Ctrl+C,
+closing the terminal window and `kill` also save and exit.
+
+If the runner itself is stopped with `kill -9` on Linux or WSL, the kernel
+sends `SIGINT` to the helper processes (`setpriv --pdeathsig INT`) so ESP-EMU
+still saves `flash.bin` cleanly and no helper stays running in the background;
+the board lock stays held until those helpers finish exiting. While ESP-EMU
+runs, the runner also saves a full flash checkpoint (`flash.ckpt`) every 5 wall
+seconds via ESP-EMU's `read-region` control command (written to a temporary
+file and renamed into place; change the interval with `--checkpoint-seconds` or
+`EMU_CHECKPOINT_SECONDS`, or pass `0` to disable). If ESP-EMU itself dies
+without a clean exit (`kill -9`, a crash, `wsl --shutdown`, host power loss),
+the next start detects the unclean exit, backs up the older `flash.bin` to
+`flash.bin.bak`, and restores from `flash.ckpt` so at most the last few seconds
+of flash writes are lost. A clean exit leaves `flash.bin` as ESP-EMU saved it.
+
+Add `--fast` to drive using the co-simulation clock. Host HTTP still depends
+on wall time, so accelerated runs may need additional time for upload retries.
+Use `--timeout 240` for a wall-time limit (a timeout exits with an error).
+The firmware's serial output appears with UTC timestamps and is saved.
+
+Select a longer route with `--route routes/town_drive.route` (7,616 m moving
+distance). `--route` accepts a WSL/Linux path; a relative path is relative to
+the directory where you start the runner. Routes use the format described in
+[world/GPS.md](world/GPS.md).
+
+The default state folder is `state/emu-01/`:
+
+| File or folder | Purpose |
+|---|---|
+| `flash.bin` | Saved flash, including NVS, boot/trip counters and LittleFS |
+| `flash.ckpt` | Periodic flash checkpoint; restored after an unclean exit (old image saved as `flash.bin.bak`) |
+| `sd.img` | Persistent 256 MiB FAT32 SD card |
+| `run.json` | Random local token, server port and diagnostics enrollment status |
+| `data/` | Local server output: trip GPX/JSON and diagnostics database |
+| `logs/` | Timestamped console/helper output and ESP-EMU logs |
+| `board.json` | Retained board-model state when `--board-sim` is used |
+| `world.json` | GPS world UTC and the selected route's original start time |
+
+Run the same command again to keep this state. The first successful diagnostics
+snapshot completes enrollment; subsequent builds omit the enrollment defines.
+The runner saves this to `run.json` within about a second of the local server
+accepting the snapshot, so it holds even if the runner is later killed. An
+interrupted first run retains its enrollment settings until that snapshot
+arrives. A rebuild updates only the application partition in saved flash;
+a changed bootloader or partition layout requires a new state. The build cache
+includes copied inputs, generated settings/version and Arduino CLI/core/library
+versions. Changing between enrollment and normal firmware requires one rebuild.
+
+GPS world time advances with emulated time while attached, and by elapsed host
+time between boots/runs. Resetting the chip re-anchors its zero-based clock
+without rewinding world time. A reboot mid-drive continues from the route's
+current point. After the route ends, GPS keeps sending parked fixes and `--fast`
+keeps holding the clock until shutdown. Restarting a completed route on the
+same board therefore starts parked; use `--fresh` or another board name to
+drive it again. Selecting different route contents starts that route at the
+current world time. Abruptly killing GPS can lose its last second of saved time.
+
+To start over, add `--fresh`. It asks before deleting this board's flash, SD,
+token, logs and server data. `--fresh --yes` skips the question. To keep several
+independent runs, use `--board experiment-01`; each has its own state, build
+and OS-selected ports. The firmware device ID remains `emu-01` inside each
+isolated local server. A second process cannot use the same board state. If
+another program takes a saved server port, the runner refuses to start; use
+another board name or free that port.
+
+Configuration for other installations:
+
+| Setting | Default / use |
+|---|---|
+| `TRACKER_DIR` / `--tracker-dir` | Sibling `esp32-gps-mileage-tracker` checkout |
+| `ARDUINO_CLI` / `--arduino-cli` | `arduino-cli` on `PATH`, or Windows Arduino IDE's bundled CLI in WSL |
+| `ESP_EMU` / `--esp-emu` | `~/esp-emu-1.5.0/esp-emu-1.5.0-x86_64-unknown-linux-gnu/esp-emu` |
+| `SERVER_PYTHON` / `--server-python` | `~/venv-mileage/bin/python` with ingest requirements installed |
+| `EMU_TOOLS_PYTHON` / `--tools-python` | `~/venv-emu-tools/bin/python` with `ziglang`; used after `CXX`, `g++`, `clang++` |
+| `EMU_CHECKPOINT_SECONDS` / `--checkpoint-seconds` | Wall seconds between flash checkpoints (default `5`; `0` disables) |
+
+Pass WSL/Linux paths to Python's options. In PowerShell, `-TrackerDir`
+accepts a Windows path and converts it; `-Distro` chooses another WSL
+distribution. Environment variables for the WSL programs can be set inside
+WSL; `TRACKER_DIR` is also accepted by the PowerShell launcher.
+
+`--board-sim` starts `esp-emu/board_sim.py`, replacing the fixed I2C register
+board. Board commands (`usb`, `power short`/`long`, `boot`, `battery`,
+`battery-mv`, `die`, `air`, `rtc`) go to its local control socket, alongside the
+runner's fault and reset commands below. The board process stays alive when it
+emits `power_off`; the runner saves and stops ESP-EMU, then waits for the
+board's `power_on` event after `usb on` or `power short`. On reboot it reuses
+the same co-simulation port and saved flash/SD. For accelerated operation, GPS
+holds the clock; the board connects as a separate co-simulation client.
+The GPS bridge remains one subprocess in the runner's `boot()` function.
+
+## Breaking things on purpose
+
+While the runner is running, type fault commands into the same console as
+`reset` and `quit` (type `help` for a one-line reminder). Each command prints
+one reply line starting with `ok` or `error`; unknown or malformed commands
+print an error and never stop the run.
+
+| Command | What it does | What the firmware should show |
+|---|---|---|
+| `sd out` / `sd in` | Ejects or re-inserts the board's microSD image (`cs=47`) | Mid-trip `sd out` fails the write (`E4006`), marks SD unavailable (`E4001`), and switches new trips to LittleFS so they still record and upload. After `sd in`, the next reboot remounts SD, clears `E4001`, and repairs any interrupted SD trip |
+| `wifi off` / `wifi on` | Switches the emulated home AP (`emu-wifi`) off or on for the next ESP-EMU restart | While off, finished trips stay queued (`home WiFi not found "emu-wifi"`). After `wifi on` and a restart, queued trips upload |
+| `server down` / `server up` | Stops or restarts the throwaway local ingest server on `127.0.0.1` | Uploads fail (`HTTP -1`, `E5003`) and stay queued; after `server up`, retries succeed with `HTTP 200` and clear `E5003` |
+| `server token wrong` / `server token right` | Restarts the local server with a mismatched throwaway token or restores the board's token (the firmware keeps its own) | Uploads fail with `HTTP 401` (`E5004`); after `server token right`, retries upload with `HTTP 200` and clear `E5004`. Diagnostics `/v1/device-events` keeps a 60-minute backoff after a 401 until that time elapses or a `reset` clears it |
+| `server error on` / `server error off` | Makes the local server return `HTTP 503` for uploads and diagnostics (`/health` stays `200`), then restores normal replies | Uploads fail with `HTTP 503` (`E5008`) and stay queued; `server error off` lets retries succeed with `HTTP 200` |
+| `gps sky off` / `gps sky on` | Removes or restores GPS fixes while keeping the antenna healthy | Prevents trips from starting (`E3002` after 2 minutes idle) or ends an active trip after 5 minutes without a fix (`E3005`, `"No GPS fix for 5 min during trip -- finalizing."`) |
+| `gps antenna off` / `gps antenna on` | Simulates an unplugged GPS antenna (high AGC and weak satellite signals) | After the firmware's 2-minute check window, raises `E3009` (`GPS_ANTENNA_SUSPECT`); `gps antenna on` clears it on the next RF check |
+| `gps ack off` / `gps ack on` | Stops or restores `UBX-CFG-VALSET` replies from the GPS receiver | Applies at the next boot or reset: five retries time out (`E3004`, `"GPS not configured after 5 attempts"`), and after a `power cut` the firmware falls back to RMC speed |
+| `reset` | Sends ESP-EMU `reset --soft` inside the running emulator process | Software reset; RAM clears while the external GPS keeps its settings |
+| `power cut` | Stops ESP-EMU abruptly without the firmware's clean shutdown, resets the simulated PMU/OLED (`--board-sim`), and boots again as from power-on | Cold boot (`rst:0x1 (POWERON)`, `power-off source 0x00`). Mid-trip cuts leave the open GPX unclosed so the next boot repairs it (`fsck: repaired ...`, `E4010`) and uploads it without losing earlier trips |
+
+SD presence, WiFi state and GPS fault settings stay active across reboots inside
+the same runner session.
+
+**Limits of emulated faults:**
+
+- **WiFi is fixed per ESP-EMU process.** ESP-EMU v1.5.0 has no runtime AP
+  switch; `--wifi-ssid` is chosen when ESP-EMU starts. `wifi off` and `wifi on`
+  therefore take effect on the next ESP-EMU restart (`power cut` or a PMU
+  `power long` / `power short` cycle), not immediately and not across a soft
+  `reset`. Because the firmware's `5001` (`HOME_AP_ABSENT`) counter lives in RAM
+  for the current boot only, restarting ESP-EMU to restore WiFi resets that
+  counter before the next server check-in.
+- **Power cuts keep completed writes, not torn sectors.** ESP-EMU writes SD
+  sectors live to `sd.img`, but keeps flash writes (NVS and LittleFS) in memory
+  and flushes `flash.bin` only on clean `SIGINT` exit. `power cut` therefore
+  halts the chip immediately via `SIGINT` (the firmware gets no shutdown
+  warning) so every write already finished before the cut is preserved; it
+  cannot simulate a half-written flash page or torn SD sector. On a forced kill
+  of ESP-EMU, recovery uses the latest periodic `flash.ckpt` instead (losing at
+  most the last checkpoint interval of flash writes, while SD writes up to the
+  kill remain); a checkpoint taken while the firmware is mid-write acts like a
+  real power cut at that moment, which NVS and LittleFS are built to survive.
+- **A power cut leaves the clock running.** The simulated PCF8563 keeps its
+  time through `power cut`, as if its backup supply held, so the firmware
+  boots with a valid clock. A real cut of all power (battery disconnected and
+  USB gone) may stop the clock too. To model that, type `rtc lose-backup`
+  before `power cut`: the firmware then boots with an invalid clock and waits
+  for GPS or network time.
+
+## Checks
+
+These need no emulator and no board. Run them from this repository before
+pushing:
+
+```bash
+python3 -m unittest discover -s tests          # runner, board, GPS bridge and OLED decoder
+bash tests/run_gps_tests.sh                    # GPS model against the real TinyGPSPlus
+bash tests/run_oled_tests.sh                   # OLED decoder against the real U8g2
+python3 -m ruff check --select F,E9,B esp-emu tests tools
+python3 tools/check_pii.py --commits origin/main..HEAD
+```
+
+`run_gps_tests.sh` needs the tracker checkout (`TRACKER_DIR`) and TinyGPSPlus
+(`TINYGPS_DIR`, default `~/Documents/Arduino/libraries/TinyGPSPlus/src`).
+`run_oled_tests.sh` needs U8g2 2.36.18 (`U8G2_DIR`) and regenerates the
+fixtures in `tests/fixtures/oled/`; Git shows a change if U8g2 draws
+differently. In WSL, Arduino IDE's libraries are on the Windows side, so point
+both settings there, for example
+`TINYGPS_DIR=/mnt/c/Users/<user>/Documents/Arduino/libraries/TinyGPSPlus/src`
+and `U8G2_DIR=/mnt/c/Users/<user>/Documents/Arduino/libraries/U8g2`. Both use `CXX` when set, otherwise `g++`, `clang++`, or Zig from
+the tools environment (`EMU_TOOLS_PYTHON`, default
+`~/venv-emu-tools/bin/python`). In Git Bash on Windows, set `CXX` to Zig's
+driver, for example `CXX="<venv python> -m ziglang c++"`.
 
 ## Safety rules
 
@@ -78,11 +320,20 @@ uploading it. A one-command runner is planned; see the open issues.
 ## Repository layout
 
 ```
-esp-emu/       ESP-EMU board config and the GPS and SD card helpers
-world/         Models of board parts (OLED controller)
-tests/         Tests for the models (run locally)
-docs/          The ESP-EMU trial report and how-to
-tools/         check_pii.py: personal-information scan, run before every push
+emu.ps1                 Windows launcher: runs esp-emu/run.py inside WSL
+esp-emu/run.py          The runner: build, SD image, local server, ESP-EMU, GPS, board
+esp-emu/board_sim.py    Live board parts: power chip, clock, air sensor, OLED, buttons
+esp-emu/BOARD_SIM.md    Board commands, events and clock rules
+esp-emu/sh1106.py       OLED decoder used by board_sim.py
+esp-emu/oled_view.py    Watch a board's screen in a terminal
+esp-emu/gps_sim.py      GPS bridge: loads the C++ model, sends its bytes to UART1
+esp-emu/board.json      Fixed I2C registers, used without --board-sim
+esp-emu/mkfat32.py      Makes the FAT32 SD card image
+world/                  GPS receiver model (C++), its C interface, GPS and OLED guides
+routes/                 Route files for the GPS model
+tests/                  Tests (run locally), OLED pixel fixtures in tests/fixtures/oled/
+docs/                   The ESP-EMU trial report and how-to
+tools/check_pii.py      Personal-information scan, run before every push
 ```
 
 ## License

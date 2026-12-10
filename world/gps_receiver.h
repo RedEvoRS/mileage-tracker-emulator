@@ -1,0 +1,95 @@
+// Standalone u-blox MAX-M10S GPS receiver and route model for the emulator.
+// Route format (plain UTF-8; see world/GPS.md):
+//   origin <lat_int> <lon_int> [alt_m]            # required first; whole integers only
+//   park <seconds>                                # stay stopped for <seconds>
+//   drive <heading_deg> <dist[m|km|mi]> <mph>     # straight leg with smooth accel/brake
+//   turn <delta_deg> <radius_m[m]> <mph>          # +right/-left circular arc
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <string>
+#include <vector>
+
+namespace emu {
+
+struct WorldClock { uint64_t monoMs; int64_t utcMs; }; // monoMs = sketch millis() since boot; utcMs = world UTC (Unix epoch ms)
+enum class GpsAckMode { Ack, Nak, Silent };
+
+struct GpsSettings {
+    bool powered = true;          // ALDO4 at 3.3 V and GPS_EN high
+    bool antennaConnected = true;
+    bool skyVisible = true;       // false = no fix (garage/tunnel)
+    GpsAckMode ackMode = GpsAckMode::Ack;
+    uint32_t timeToFixMs = 2000;  // hot start ~2 s; cold start ~33 s
+};
+
+class GpsRoute {
+public:
+    static bool load(const std::string& path, GpsRoute& out, std::string& error);
+    static bool parse(const std::string& text, GpsRoute& out, std::string& error);
+    struct Sample { double latDeg, lonDeg, speedMps, courseDeg, altM; };
+    Sample at(uint64_t routeMs) const;   // before start / after end = parked at the ends
+    uint64_t durationMs() const { return totalDurationMs_; }
+    double distanceM() const { return totalDistanceM_; } // moving distance along the route
+
+private:
+    struct Leg {
+        enum class Kind : uint8_t { Park, Drive, Turn };
+        Kind kind = Kind::Park;
+        uint64_t startMs = 0;
+        double startLat = 0, startLon = 0, startHdg = 0, deltaHdg = 0, radiusM = 0, distM = 0;
+        double v0 = 0, vp = 0, v1 = 0, tAcc = 0, tCruise = 0, tDec = 0, dAcc = 0, dCruise = 0;
+    };
+    double originLat_ = 0, originLon_ = 0, altM_ = 250.0, endLat_ = 0, endLon_ = 0, endHdg_ = 0;
+    uint64_t totalDurationMs_ = 0;
+    double totalDistanceM_ = 0;
+    std::vector<Leg> legs_;
+};
+
+class GpsReceiver {
+public:
+    GpsReceiver();
+    void setRoute(const GpsRoute* route, int64_t routeStartUtcMs); // route time = utcMs - routeStartUtcMs; nullptr = parked
+    void apply(const GpsSettings& settings, const WorldClock& now);
+    void rebaseClock(const WorldClock& now); // chip clock reset; external receiver/configuration stays powered
+    void fromFirmware(const uint8_t* data, size_t len, const WorldClock& now);   // bytes the sketch wrote to the GPS UART
+    size_t toFirmware(uint8_t* out, size_t max, const WorldClock& now);          // bytes due by `now`, paced at 960 B/s
+    uint64_t nextByteMonoMs() const;     // earliest monoMs when more bytes are due (UINT64_MAX if none)
+    uint8_t dynamicModel() const { return config_.dynModel; }
+
+private:
+    struct Config { uint8_t rateRmc = 1, rateGga = 1, rateGsv = 1, rateGsa = 1, rateVtg = 1, rateGll = 1, rateNavPvt = 0, dynModel = 0; };
+    struct TxBurst { uint64_t nextDueUnits = 0; size_t offset = 0; std::string bytes; };
+    struct UbxRx {
+        uint32_t pos = 0; uint16_t len = 0;
+        uint8_t cls = 0, id = 0, ckA = 0, ckB = 0;
+        bool ckAOk = false;
+        uint8_t payload[512] = {};
+    };
+    void initPowerOn(const WorldClock& now);
+    void resetOnPowerOff();
+    void advanceEpochs(const WorldClock& now);
+    void emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs);
+    void enqueueTx(std::string bytes, uint64_t startMonoMs);
+    void handleCfgValset(const uint8_t* payload, uint16_t len, uint64_t monoMs);
+    void sendMonRf(uint64_t monoMs);
+    uint64_t nextRand();
+    double randSigned();
+    double randNorm();
+
+    GpsSettings settings_;
+    Config config_;
+    const GpsRoute* route_ = nullptr;
+    int64_t routeStartUtcMs_ = 0, lastUtcMs_ = 0, nextEpochUtcMs_ = 0;
+    bool clockSynced_ = false, everHadFix_ = false;
+    uint64_t powerOnMonoMs_ = 0, powerAgeMs_ = 0, lastMonoMs_ = 0, epochIndex_ = 0, txWireFreeUnits_ = 0;
+    size_t txQueuedBytes_ = 0;
+    std::deque<TxBurst> txQueue_;
+    UbxRx rx_;
+    uint64_t rngState_ = 0x4D31305355425801ULL;
+    double driftNorthM_ = 0, driftEastM_ = 0;
+};
+
+} // namespace emu

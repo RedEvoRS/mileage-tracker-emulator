@@ -1,0 +1,127 @@
+# Simulated MAX-M10S GPS Receiver (`world/gps_receiver.*`)
+
+Standalone C++20 model of the u-blox MAX-M10S (SPG 5.10) receiver on a
+9,600-baud (8N1, 960 B/s) UART for the PC emulator.
+
+## Route File Format
+
+Route files are plain UTF-8 text (LF or CRLF). Blank lines and `#` comments
+(full-line or trailing) are ignored. Keywords are case-insensitive.
+
+| Directive | Arguments | Meaning |
+|---|---|---|
+| `origin` | `<lat_int> <lon_int> [alt_m]` | Required first (and only once). Whole-degree integers in `[-90, 90]` and `[-180, 180]` only; decimal coordinates are rejected so committed routes pass `tools/check_pii.py`. Optional altitude defaults to `250` m. |
+| `park` | `<seconds>` | Remain stationary (speed 0, position and heading held) for `<seconds>` (> 0). |
+| `drive` | `<heading_deg> <distance> <speed_mph>` | Straight leg along compass bearing (`0` = N, `90` = E, `180` = S, `270` = W). Distance accepts bare meters or `m`, `km`, `mi` suffixes (e.g. `800m`, `1.2km`, `0.5mi`). Speed is in mph (optional `mph` suffix). |
+| `turn` | `<delta_deg> <radius_m> <speed_mph>` | Smooth circular arc from the current heading. Positive `<delta_deg>` turns clockwise (right), negative turns counter-clockwise (left). Radius is in meters (optional `m` suffix). |
+
+### Speed Profile and Kinematics
+
+- The route starts and ends at 0 m/s, and comes to 0 m/s at every `park` leg.
+- Consecutive moving legs share a continuous junction speed capped by both legs'
+  target speeds (and slowed automatically if two `drive` legs meet at a sharp
+  angle without a `turn`).
+- Each moving leg uses a trapezoidal (or triangular, for short legs) velocity
+  profile with 2.0 m/s^2 acceleration and 2.5 m/s^2 braking — never an instant
+  speed jump.
+- `GpsRoute::at(routeMs)` clamps before start and after end to parked at the
+  endpoints. `GpsRoute::distanceM()` returns the total moving arc length.
+- `GpsReceiver::setRoute(route, routeStartUtcMs)` evaluates route time as
+  `utcMs - routeStartUtcMs`, so a board reboot mid-drive continues seamlessly
+  along the route.
+
+### Example Routes
+
+- `routes/quick_trip.route` — default short 300 m drive, with an initial park
+  long enough for first-boot setup. The bridge keeps emitting parked fixes
+  after the route ends, including the firmware's full five-minute cooldown.
+- `routes/town_drive.route` — ~10-minute town drive (~7.6 km) with
+  turns and brief traffic stops, ending in a 6-minute park (long enough to clear
+  the firmware's 5-minute trip cooldown).
+- `routes/short_hop.route` — ~2-minute neighborhood hop (~1.1 km).
+
+## Receiver Behaviour
+
+- **Power & boot:** While `!powered`, the receiver emits nothing, ignores
+  incoming UART bytes, and clears RAM configuration. On power-on, it resets to
+  MAX-M10S defaults, emits four `$GNTXT` boot lines, and outputs no-fix epochs
+  until `timeToFixMs` has elapsed since power-on (hot start ~2 s, cold ~33 s).
+- **Default output (unconfigured):** 1 Hz UTC-aligned NMEA 4.11 (`GNRMC`,
+  `GNVTG`, `GNGGA`, four `GNGSA`, `GPGSV`/`GLGSV`/`GAGSV`/`GBGSV`, `GNGLL`), no
+  `NAV-PVT`.
+- **UBX-CFG-VALSET (`06 8A`):** Validated with Fletcher-8 checksum and key size
+  decoding. Responds with `ACK-ACK` (`05 01`), `ACK-NAK` (`05 00`), or silence
+  according to `GpsSettings::ackMode`. On `Ack`, applies RAM-layer UART1 message
+  rates (`RMC`, `GGA`, `GSV`, `GSA`, `VTG`, `GLL`, `NAV-PVT`) and dynamic model
+  (`CFG-NAVSPG-DYNMODEL`). Malformed payloads receive `ACK-NAK` without altering
+  state.
+- **UBX-NAV-PVT (`01 07`, 92-byte payload):** Emitted at the configured rate with
+  `iTOW`, UTC date/time, `fixType`, `flags` (`gnssFixOK`), `numSV`, `lon`,
+  `lat`, `hMSL`, `gSpeed`, `headMot`, `hAcc` (~2.4–3.2 m), and `sAcc`
+  (~0.21–0.35 m/s) consistent with the same epoch's NMEA sentences. Jitter uses
+  a deterministic seeded PRNG (no `std::random_device`) with smooth correlated
+  position drift so 1 Hz distance stays accurate.
+- **RF, GSV, and UBX-MON-RF (`0A 38`):** Empty-payload `MON-RF` polls return a
+  single 24-byte RF block (`28`-byte payload) whose antenna status, power, and
+  AGC agree with `GSV` C/N0 levels:
+  - `antennaConnected=true, skyVisible=true`: `antStatus=OK (2)`,
+    `antPower=ON (1)`, AGC ~29%, 17 satellites heard / 13 strong (>=30 dB-Hz).
+  - `antennaConnected=true, skyVisible=false`: fix lost (`RMC` status `V`,
+    `NAV-PVT` `fixType=0`), sentences continue, `antStatus=OK (2)`, AGC ~14%
+    (indoor/garage — healthy to `GpsAntenna`).
+  - `antennaConnected=false`: fix lost, `antStatus=OPEN (4)`, `antPower=ON (1)`,
+    AGC ~79%, weak leakage signals in `GSV` (`strong=0`, max C/N0 <=20 dB-Hz),
+    matching the firmware's missing-antenna check (`gps_antenna.h`).
+- **UART pacing:** Exact rational pacing at 960 bytes per 1,000 ms of virtual
+  time (9,600 baud 8N1). Epochs align to UTC whole seconds, and bursts queue
+  behind in-flight traffic without ever exceeding 960 B/s.
+
+## ESP-EMU bridge and world clock
+
+`esp-emu/gps_sim.py` contains transport and timekeeping, with no second GPS
+receiver implementation. `world/gps_capi.cpp` exposes create/destroy, route
+loading and metrics, settings, UART input/output, next-byte timing and clock
+rebasing. Exceptions become Python errors. The runner builds the shared
+library into gitignored `build/gps_model/` using `CXX`, g++, clang++, or
+`EMU_TOOLS_PYTHON -m ziglang c++`; `--tools-python` can select that venv.
+The runner and bridge use Python's standard library only.
+
+The bridge always attaches to `--cosim-tcp`, including at normal speed. With
+`--fast` it claims the clock and grants 25 ms at a time. Each pump passes
+`monoMs = sim_time_ns / 1000000` and independent world UTC to the model.
+UART batches contain only bytes whose 9,600-baud wire deadlines are due.
+An ESP reset rebases pending byte deadlines and time-to-fix age, retaining
+the external receiver's configuration and route position.
+
+`state/<board>/world.json` saves world UTC, host save time and route start,
+once per host second and on clean exit. Between runs it adds nonnegative host
+elapsed time, like the board RTC. It never uses a reset's zero timestamp as
+UTC. Route time remains world UTC minus its original start; changing route
+contents starts a new route without resetting world time. A completed route
+stays parked indefinitely. To repeat a route, use another `--board` or
+`--fresh`, which resets all that board's state.
+
+`gps_sim.py` exposes `GpsModel.settings` through an optional loopback control
+socket (`--control 127.0.0.1:<port>`) accepting newline-delimited
+`sky|antenna|ack on|off` commands (`ok` / `error <reason>`), plus matching
+`--sky`, `--antenna` and `--ack` startup flags so settings survive reboots
+within a runner session.
+
+To run Python bridge tests after a runner has built a native library:
+
+```bash
+python3 -m unittest discover -s tests -p test_gps_bridge.py
+```
+
+They skip native-model tests if no library is built for that operating system;
+world-clock tests still run. `GPS_LIBRARY` can select an explicit native
+library. To build one without starting ESP-EMU, run from the repository root:
+
+```bash
+python3 -c "import runpy; runpy.run_path('esp-emu/gps_sim.py')['build_library']()"
+```
+
+On Windows, set `EMU_TOOLS_PYTHON` to a Windows Python with `ziglang` for that
+command; a WSL `.so` cannot be loaded by Windows Python. The C++ model tests
+remain `bash tests/run_gps_tests.sh`. In WSL, if TinyGPSPlus is installed in
+Windows Arduino's library folder, set `TINYGPS_DIR` to its WSL path first.

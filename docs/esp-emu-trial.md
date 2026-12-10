@@ -1,5 +1,10 @@
 # ESP-EMU v1.5.0 Trial — Running Real Stage 4 Firmware
 
+> Historical trial: the current runner uses the C++ GPS route model through
+> `gps_sim.py`. The old `--schedule` / `--cosim-clock` helper commands below
+> describe the original trial. For current commands and persistent world time,
+> use [the README](../README.md#getting-started) and [GPS guide](../world/GPS.md).
+
 This is the report from a time-boxed trial, with the commands it used. The
 trial checked whether Espressif's
 [ESP-EMU v1.5.0](https://github.com/espressif/esp-emulator/releases/tag/v1.5.0)

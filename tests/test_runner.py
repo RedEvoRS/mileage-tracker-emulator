@@ -1,0 +1,496 @@
+"""Local safety/persistence checks; no compiler, firmware or network required."""
+
+import importlib.util
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import struct
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+SPEC = importlib.util.spec_from_file_location("emu_runner", Path(__file__).resolve().parents[1] / "esp-emu/run.py")
+runner = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(runner)
+
+
+class RunnerTests(unittest.TestCase):
+    def test_secret_is_excluded_before_open_and_build_folder_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "secrets.h").write_text("private fixture")
+            (root / "SECRETS.H").write_text("private fixture")
+            (root / "part.h").write_text("public fixture")
+            (root / "build").mkdir()
+            (root / "build/old.bin").write_bytes(b"old")
+            original = Path.read_bytes
+
+            def guarded(path):
+                self.assertNotEqual(path.name.lower(), "secrets.h")
+                return original(path)
+
+            with patch.object(Path, "read_bytes", guarded):
+                self.assertEqual(dict(runner.firmware_sources(root)), {Path("part.h"): b"public fixture"})
+
+    def test_enrollment_only_in_first_build_and_only_local_server(self):
+        config = dict(port=12345, token="synthetic-token")
+        first = runner.settings(config, True)
+        normal = runner.settings(config, False)
+        self.assertIn("DIAGNOSTICS_ENROLLMENT_ID 1ULL", first)
+        self.assertIn("DIAGNOSTICS_STATUS_HIGH_WATER 0ULL", first)
+        self.assertNotIn("DIAGNOSTICS_ENROLLMENT", normal)
+        self.assertIn('SERVER_HOST "10.0.2.1"', normal)
+        self.assertIn('DEVICE_ID "emu-01"', normal)
+
+    def test_toolchain_reports_ignore_arbitrary_array_order(self):
+        first = {"platforms": [{"boards": ["b", "a"], "version": "1"}, {"version": "2"}]}
+        second = {"platforms": [{"version": "2"}, {"version": "1", "boards": ["a", "b"]}]}
+        self.assertEqual(runner.stable_report(first), runner.stable_report(second))
+        second["platforms"][0]["version"] = "3"
+        self.assertNotEqual(runner.stable_report(first), runner.stable_report(second))
+
+    @staticmethod
+    def image():
+        data = bytearray(b"\xff" * 0x40000)
+        struct.pack_into("<HBBII", data, 0x8000, 0x50AA, 0, 0, 0x10000, 0x18000)
+        return data
+
+    def test_application_update_preserves_nvs_and_filesystem(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            merged, flash = Path(tmp) / "merged.bin", Path(tmp) / "flash.bin"
+            fresh, saved = self.image(), self.image()
+            fresh[0x10000:0x10004] = b"APP2"
+            saved[0x9000:0x9004] = b"NVS1"
+            saved[0x30000:0x30004] = b"FS01"
+            merged.write_bytes(fresh)
+            flash.write_bytes(saved)
+            runner.install_firmware(merged, flash)
+            result = flash.read_bytes()
+            self.assertEqual(result[0x10000:0x10004], b"APP2")
+            self.assertEqual(result[0x9000:0x9004], b"NVS1")
+            self.assertEqual(result[0x30000:0x30004], b"FS01")
+
+    def test_incompatible_flash_is_refused_without_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            merged, flash = Path(tmp) / "merged.bin", Path(tmp) / "flash.bin"
+            fresh, saved = self.image(), self.image()
+            saved[0] = 0
+            merged.write_bytes(fresh)
+            flash.write_bytes(saved)
+            with self.assertRaisesRegex(RuntimeError, "different bootloader/layout"):
+                runner.install_firmware(merged, flash)
+            self.assertEqual(flash.read_bytes(), saved)
+
+    @unittest.skipIf(os.name == "nt", "run.py runs in WSL or Linux; its board lock uses fcntl")
+    def test_fresh_requires_confirmation_before_deletion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state/emu-01"
+            state.mkdir(parents=True)
+            marker = state / "keep.txt"
+            marker.write_text("retained")
+            argv = ["run.py", "--fresh"]
+            with patch.object(runner, "ROOT", root), patch("sys.argv", argv), \
+                    patch("builtins.input", return_value="n"), patch.object(runner.shutil, "which", return_value="compiler"):
+                self.assertEqual(runner.main(), 0)
+            self.assertEqual(marker.read_text(), "retained")
+
+    def test_cache_skips_compile_but_source_and_enrollment_changes_rebuild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracker = root / "tracker"
+            source = tracker / "firmware/04_trip_logger"
+            source.mkdir(parents=True)
+            (source / "04_trip_logger.ino").write_text("// fixture")
+            (tracker / "tools").mkdir()
+            (tracker / "tools/stamp_firmware_version.py").write_text("def git_version(root): return 'v1.00'\n")
+            args = argparse.Namespace(tracker_dir=tracker, arduino_cli="compiler", board="emu-01")
+            config = dict(port=12345, token="fixture-token", enrolled=False)
+
+            def compile_fixture(*args, **kwargs):
+                output = root / "build/emu-01/binaries"
+                output.mkdir(parents=True, exist_ok=True)
+                for suffix in ("merged.bin", "elf"):
+                    (output / f"04_trip_logger.ino.{suffix}").write_bytes(b"fixture")
+
+            with patch.object(runner, "ROOT", root), \
+                    patch.object(runner.subprocess, "check_output", return_value=b"{}"), \
+                    patch.object(runner.subprocess, "run", side_effect=compile_fixture) as compile_call:
+                runner.build(args, config)
+                runner.build(args, config)
+                self.assertEqual(compile_call.call_count, 1)
+                (source / "04_trip_logger.ino").write_text("// changed fixture")
+                runner.build(args, config)
+                config["enrolled"] = True
+                runner.build(args, config)
+                self.assertEqual(compile_call.call_count, 3)
+
+
+class ShutdownSignalTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(signal, "SIGHUP"), "POSIX signals")
+    def test_sigterm_and_sighup_shut_down_like_ctrl_c(self):
+        numbers = (signal.SIGTERM, signal.SIGHUP)
+        saved = {number: signal.getsignal(number) for number in (*numbers, signal.SIGINT)}
+        try:
+            # Started as a background job, the runner inherits SIGINT ignored;
+            # its helpers would then ignore the SIGINT that stop() sends them.
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            runner.stop_on_signals()
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+            for number in numbers:
+                runner.stop_on_signals()
+                with self.assertRaises(KeyboardInterrupt):
+                    os.kill(os.getpid(), number)
+                    time.sleep(2)  # The handler runs before this sleep returns.
+                # A second signal must not interrupt the cleanup already under way.
+                self.assertEqual([signal.getsignal(n) for n in numbers], [signal.SIG_IGN] * 2)
+        finally:
+            for number, handler in saved.items():
+                signal.signal(number, handler)
+
+    def test_session_keeps_logging_when_the_terminal_is_gone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "logs").mkdir()
+            session = runner.Session(state, "synthetic-token")
+            with patch("builtins.print", side_effect=OSError(5, "Input/output error")):
+                session.write("serial", "still logged synthetic-token")
+            session.log.close()
+            text = next((state / "logs").iterdir()).read_text(encoding="utf-8")
+            self.assertIn("[serial] still logged [token]", text)
+
+
+class FaultControlTests(unittest.TestCase):
+    def make_controller(self, *, has_board=True, running=True):
+        self.running = running
+        self.calls = []
+        self.emu_replies = {}
+        self.gps_replies = {}
+        self.board_replies = {}
+
+        def emu_control(cmd):
+            self.calls.append(("emu", cmd))
+            return self.emu_replies.get(cmd, "ok")
+
+        def gps_control(cmd):
+            self.calls.append(("gps", cmd))
+            return self.gps_replies.get(cmd, "ok")
+
+        def board_control(cmd):
+            self.calls.append(("board", cmd))
+            return self.board_replies.get(cmd, "ok")
+
+        def stop_server():
+            self.calls.append(("server", "stop"))
+
+        def start_server(token_ok, error_status):
+            self.calls.append(("server", "start", token_ok, error_status))
+
+        def power_cut():
+            self.calls.append(("power_cut",))
+
+        return runner.Controller(
+            sd_path=Path("/tmp/with space/sd.img"),
+            has_board=has_board,
+            emu_running=lambda: self.running,
+            emu_control=emu_control,
+            gps_control=gps_control,
+            board_control=board_control,
+            stop_server=stop_server,
+            start_server=start_server,
+            power_cut=power_cut,
+        )
+
+    def test_sd_out_and_in_track_state_and_honor_emu_errors(self):
+        ctl = self.make_controller()
+        self.assertEqual(ctl.execute("sd out"), "ok sd out")
+        self.assertFalse(ctl.sd_inserted)
+        self.assertEqual(self.calls[-1], ("emu", "sd eject"))
+        self.assertEqual(ctl.execute("sd out"), "ok sd already out")
+        self.assertEqual(len(self.calls), 1)
+        reply = ctl.execute("sd in")
+        self.assertTrue(reply.startswith("ok sd in"))
+        self.assertTrue(ctl.sd_inserted)
+        # Bare name: ESP-EMU runs in the state folder and splits commands on spaces (#22).
+        self.assertEqual(self.calls[-1], ("emu", "sd insert sd.img,cs=47"))
+
+        self.emu_replies["sd eject"] = "err: busy"
+        self.assertEqual(ctl.execute("sd out"), "error err: busy")
+        self.assertTrue(ctl.sd_inserted)
+
+        self.running = False
+        self.assertIn("next boot", ctl.execute("sd out"))
+        self.assertFalse(ctl.sd_inserted)
+        self.assertIn("next boot", ctl.execute("sd in"))
+        self.assertTrue(ctl.sd_inserted)
+
+    def test_wifi_sets_next_boot_flag_and_documents_limit_in_reply(self):
+        ctl = self.make_controller()
+        reply = ctl.execute("wifi off")
+        self.assertFalse(ctl.wifi_on)
+        self.assertIn("restart", reply)
+        self.assertIn("soft reset", reply)
+        reply = ctl.execute("wifi on")
+        self.assertTrue(ctl.wifi_on)
+        self.assertTrue(reply.startswith("ok wifi on"))
+
+    def test_server_down_up_token_and_error_controls(self):
+        ctl = self.make_controller()
+        self.assertEqual(ctl.execute("server down"), "ok server down")
+        self.assertFalse(ctl.server_up)
+        self.assertEqual(ctl.execute("server down"), "ok server already down")
+        self.assertIn("applies on server up", ctl.execute("server token wrong"))
+        self.assertIn("applies on server up", ctl.execute("server error on"))
+        self.assertEqual(ctl.execute("server up"), "ok server up (token=wrong, error=503)")
+        self.assertTrue(ctl.server_up)
+        self.assertEqual(self.calls[-1], ("server", "start", False, 503))
+
+        self.assertIn("restarted", ctl.execute("server token right"))
+        self.assertEqual(self.calls[-2:], [("server", "stop"), ("server", "start", True, 503)])
+        self.assertIn("restarted", ctl.execute("server error off"))
+        self.assertEqual(self.calls[-2:], [("server", "stop"), ("server", "start", True, 0)])
+
+    def test_gps_controls_forward_live_and_persist_when_off(self):
+        ctl = self.make_controller()
+        self.assertEqual(ctl.execute("gps sky off"), "ok gps sky off")
+        self.assertEqual(ctl.execute("gps antenna off"), "ok gps antenna off")
+        self.assertIn("next GPS configuration", ctl.execute("gps ack off"))
+        self.assertEqual(ctl.gps_state, {"sky": "off", "antenna": "off", "ack": "off"})
+        self.assertEqual(self.calls, [("gps", "sky off"), ("gps", "antenna off"), ("gps", "ack off")])
+
+        self.running = False
+        self.assertIn("next boot", ctl.execute("gps sky on"))
+        self.assertEqual(ctl.gps_state["sky"], "on")
+        self.assertEqual(len(self.calls), 3)
+
+    def test_reset_power_cut_board_passthrough_and_errors(self):
+        ctl = self.make_controller(has_board=True)
+        self.assertEqual(ctl.execute("reset"), "ok soft reset")
+        self.assertEqual(self.calls[-1], ("emu", "reset --soft"))
+        self.assertEqual(ctl.execute("power cut"), "ok power cut; rebooted")
+        self.assertEqual(self.calls[-1], ("power_cut",))
+        self.assertEqual(ctl.execute("power short"), "ok")
+        self.assertEqual(self.calls[-1], ("board", "power short"))
+        self.assertEqual(ctl.execute("usb off"), "ok")
+        self.assertEqual(self.calls[-1], ("board", "usb off"))
+
+        self.running = False
+        self.assertEqual(ctl.execute("reset"), "error chip is powered off")
+        self.assertEqual(ctl.execute("power cut"), "error chip is powered off")
+
+        no_board = self.make_controller(has_board=False)
+        self.assertIn("--board-sim", no_board.execute("usb off"))
+        self.assertIn("--board-sim", no_board.execute("power long"))
+
+        for bad in ("sd", "sd toggle", "wifi maybe", "server", "server token", "server error 500",
+                    "gps sky", "gps power off", "reset now", "power", "power maybe", "nonsense", "quit now"):
+            self.assertTrue(ctl.execute(bad).startswith("error "), bad)
+        self.assertEqual(ctl.execute("   "), "")
+        self.assertEqual(ctl.execute("quit"), "ok quitting")
+        self.assertTrue(ctl.quit_requested)
+
+    def test_command_builders_and_server_payload_reflect_fault_state(self):
+        args = argparse.Namespace(
+            esp_emu=Path("/bin/esp-emu"), route=Path("/tmp/r.route"),
+            gps_library=Path("/tmp/libgps.so"), fast=True, board_sim=True,
+        )
+        emu_off = runner.emu_command(args, Path("/tmp/st"), Path("/tmp/f.bin"), Path("/tmp/fw.elf"),
+                                     Path("/tmp/sd.img"), 1, 2, 3, sd_inserted=False, wifi_on=False)
+        self.assertNotIn("--sd", emu_off)
+        self.assertEqual(emu_off[emu_off.index("--wifi-ssid") + 1], runner.SSID_OFF)
+
+        emu_on = runner.emu_command(args, Path("/tmp/st"), Path("/tmp/f.bin"), Path("/tmp/fw.elf"),
+                                    Path("/tmp/sd.img"), 1, 2, 3, sd_inserted=True, wifi_on=True)
+        self.assertIn("--sd", emu_on)
+        self.assertEqual(emu_on[emu_on.index("--wifi-ssid") + 1], runner.SSID)
+
+        gps_cmd = runner.gps_command(args, Path("/tmp/st"), 1, 3, 5,
+                                     {"sky": "off", "antenna": "off", "ack": "off"})
+        self.assertIn("--control", gps_cmd)
+        self.assertEqual(gps_cmd[gps_cmd.index("--control") + 1], "127.0.0.1:5")
+        self.assertEqual(gps_cmd[gps_cmd.index("--sky") + 1], "off")
+        self.assertEqual(gps_cmd[gps_cmd.index("--antenna") + 1], "off")
+        self.assertEqual(gps_cmd[gps_cmd.index("--ack") + 1], "off")
+
+        cfg = dict(port=8123, token="secret-fixture")
+        self.assertEqual(runner.server_payload(cfg, Path("/tmp/d"), Path("/tmp/a"), token_ok=False, error_status=503),
+                         dict(token=runner.WRONG_TOKEN, data=str(Path("/tmp/d")), port=8123,
+                              app=str(Path("/tmp/a")), error_status=503))
+        self.assertIn("host='127.0.0.1'", runner.SERVER)
+        self.assertIn("threaded=False", runner.SERVER)
+
+
+class EnrollmentRecordTests(unittest.TestCase):
+    @staticmethod
+    def write_events(data, sequence):
+        (data / "diagnostics").mkdir(parents=True)
+        with closing(sqlite3.connect(data / "diagnostics/events.db")) as db, db:
+            db.execute("CREATE TABLE devices (device_id TEXT PRIMARY KEY, status_sequence INTEGER)")
+            db.execute("INSERT INTO devices VALUES ('emu-01', ?)", (sequence,))
+
+    def test_saves_enrolled_once_the_server_holds_a_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            data = state / "data"
+            config = dict(port=1, token="t", enrolled=False)
+            self.assertFalse(runner.record_enrollment(config, state, data))
+            self.assertFalse((state / "run.json").exists())
+            self.write_events(data, 3)
+            self.assertTrue(runner.record_enrollment(config, state, data))
+            self.assertTrue(config["enrolled"])
+            self.assertEqual(json.loads((state / "run.json").read_text()), config)
+            # Already recorded: no second write.
+            (state / "run.json").unlink()
+            self.assertFalse(runner.record_enrollment(config, state, data))
+            self.assertFalse((state / "run.json").exists())
+
+    def test_zero_status_sequence_is_not_enrolled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_events(state / "data", 0)
+            config = dict(port=1, token="t", enrolled=False)
+            self.assertFalse(runner.record_enrollment(config, state, state / "data"))
+            self.assertFalse(config["enrolled"])
+
+
+class CheckpointAndRecoveryTests(unittest.TestCase):
+    @staticmethod
+    def write_timed(path, data, mtime):
+        path.write_bytes(data)
+        os.utime(path, (mtime, mtime))
+
+    def test_save_checkpoint_writes_temp_and_renames_without_touching_flash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            flash = state / runner.FLASH_NAME
+            flash.write_bytes(b"ORIG" * 16)
+            snap = b"NEW!" * 16
+            commands = []
+
+            def fake_control(cmd):
+                commands.append(cmd)
+                parts = cmd.split()
+                self.assertEqual(parts[:3], ["read-region", "0", str(len(snap))])
+                (state / parts[3]).write_bytes(snap)
+                return "ok"
+
+            result = runner.save_checkpoint(state, flash, fake_control)
+            self.assertEqual(result, state / runner.CHECKPOINT_NAME)
+            self.assertEqual(commands, [f"read-region 0 {len(snap)} {runner.CHECKPOINT_TMP_NAME}"])
+            self.assertEqual((state / runner.CHECKPOINT_NAME).read_bytes(), snap)
+            self.assertEqual(flash.read_bytes(), b"ORIG" * 16)
+            self.assertFalse((state / runner.CHECKPOINT_TMP_NAME).exists())
+
+    def test_save_checkpoint_preserves_previous_on_error_or_truncation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            flash = state / runner.FLASH_NAME
+            ckpt = state / runner.CHECKPOINT_NAME
+            flash.write_bytes(b"A" * 64)
+            ckpt.write_bytes(b"GOOD" * 16)
+
+            def fail_reply(cmd):
+                (state / cmd.split()[3]).write_bytes(b"PART")
+                return "err: busy"
+
+            with self.assertRaisesRegex(RuntimeError, "err: busy"):
+                runner.save_checkpoint(state, flash, fail_reply)
+            self.assertEqual(ckpt.read_bytes(), b"GOOD" * 16)
+            self.assertFalse((state / runner.CHECKPOINT_TMP_NAME).exists())
+
+            def truncated(cmd):
+                (state / cmd.split()[3]).write_bytes(b"SHORT")
+                return "ok"
+
+            with self.assertRaisesRegex(RuntimeError, "size did not match"):
+                runner.save_checkpoint(state, flash, truncated)
+            self.assertEqual(ckpt.read_bytes(), b"GOOD" * 16)
+            self.assertFalse((state / runner.CHECKPOINT_TMP_NAME).exists())
+
+    def test_recover_flash_does_nothing_after_clean_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_timed(state / runner.FLASH_NAME, b"CLEAN123", 1000)
+            self.write_timed(state / runner.CHECKPOINT_NAME, b"CKPT9999", 2000)
+            (state / runner.CHECKPOINT_TMP_NAME).write_bytes(b"partial")
+            self.assertIsNone(runner.recover_flash(state, now=2005))
+            self.assertEqual((state / runner.FLASH_NAME).read_bytes(), b"CLEAN123")
+            self.assertFalse((state / runner.FLASH_BACKUP_NAME).exists())
+            self.assertFalse((state / runner.CHECKPOINT_TMP_NAME).exists())
+
+    def test_recover_flash_restores_newer_checkpoint_and_backs_up_old_flash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_timed(state / runner.FLASH_NAME, b"OLDFLASH", 1000)
+            self.write_timed(state / runner.CHECKPOINT_NAME, b"NEWCKPT!", 1050)
+            (state / runner.RUNNING_MARKER_NAME).write_text("2026-01-01T00:00:00Z\n")
+            note = runner.recover_flash(state, now=1054.2)
+            self.assertIn("restored flash.bin from flash.ckpt", note)
+            self.assertIn("4.2s old", note)
+            self.assertIn("flash.bin.bak", note)
+            self.assertEqual((state / runner.FLASH_NAME).read_bytes(), b"NEWCKPT!")
+            self.assertEqual((state / runner.FLASH_BACKUP_NAME).read_bytes(), b"OLDFLASH")
+            self.assertFalse((state / runner.RUNNING_MARKER_NAME).exists())
+
+    def test_recover_flash_keeps_newer_flash_when_checkpoint_is_older(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_timed(state / runner.CHECKPOINT_NAME, b"OLDCKPT!", 1000)
+            self.write_timed(state / runner.FLASH_NAME, b"NEWFLASH", 1010)
+            (state / runner.RUNNING_MARKER_NAME).write_text("running\n")
+            note = runner.recover_flash(state, now=1020)
+            self.assertIn("newer than flash.ckpt", note)
+            self.assertEqual((state / runner.FLASH_NAME).read_bytes(), b"NEWFLASH")
+            self.assertFalse((state / runner.FLASH_BACKUP_NAME).exists())
+            self.assertFalse((state / runner.RUNNING_MARKER_NAME).exists())
+
+    def test_recover_flash_handles_missing_checkpoint_missing_flash_and_size_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_timed(state / runner.FLASH_NAME, b"ORIGDATA", 1000)
+            (state / runner.RUNNING_MARKER_NAME).write_text("running\n")
+            note = runner.recover_flash(state, now=1010)
+            self.assertIn("no flash checkpoint", note)
+            self.assertEqual((state / runner.FLASH_NAME).read_bytes(), b"ORIGDATA")
+            self.assertFalse((state / runner.RUNNING_MARKER_NAME).exists())
+
+            # Size mismatch: do not overwrite valid flash.bin.
+            self.write_timed(state / runner.CHECKPOINT_NAME, b"BAD", 1020)
+            (state / runner.RUNNING_MARKER_NAME).write_text("running\n")
+            note = runner.recover_flash(state, now=1030)
+            self.assertIn("size does not match", note)
+            self.assertEqual((state / runner.FLASH_NAME).read_bytes(), b"ORIGDATA")
+            self.assertFalse((state / runner.FLASH_BACKUP_NAME).exists())
+
+            # Missing flash.bin with valid checkpoint: restore it without creating a backup.
+            (state / runner.FLASH_NAME).unlink()
+            self.write_timed(state / runner.CHECKPOINT_NAME, b"RECOVER!", 1040)
+            (state / runner.RUNNING_MARKER_NAME).write_text("running\n")
+            note = runner.recover_flash(state, now=1165)
+            self.assertIn("restored missing flash.bin", note)
+            self.assertIn("2m 5s old", note)
+            self.assertEqual((state / runner.FLASH_NAME).read_bytes(), b"RECOVER!")
+            self.assertFalse((state / runner.FLASH_BACKUP_NAME).exists())
+
+    def test_pdeathsig_command_and_format_age(self):
+        with patch.object(runner.sys, "platform", "linux"), \
+                patch.object(runner.shutil, "which", return_value="/usr/bin/setpriv"):
+            self.assertEqual(runner.pdeathsig_command(["esp-emu", "--chip", "esp32s3"]),
+                             ["/usr/bin/setpriv", "--pdeathsig", "INT", "--", "esp-emu", "--chip", "esp32s3"])
+        with patch.object(runner.sys, "platform", "linux"), \
+                patch.object(runner.shutil, "which", return_value=None):
+            self.assertEqual(runner.pdeathsig_command(["esp-emu"]), ["esp-emu"])
+        with patch.object(runner.sys, "platform", "darwin"):
+            self.assertEqual(runner.pdeathsig_command(["esp-emu"]), ["esp-emu"])
+        self.assertEqual(runner.format_age(3.24), "3.2s")
+        self.assertEqual(runner.format_age(125), "2m 5s")
+        self.assertEqual(runner.format_age(3720), "1h 2m")
+
+
+if __name__ == "__main__":
+    unittest.main()
