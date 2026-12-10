@@ -216,6 +216,29 @@ def stop(process):
             raise RuntimeError("Process did not stop cleanly; flash persistence is unverified") from None
 
 
+def stop_on_signals():
+    """Shut down on SIGTERM or SIGHUP the same way as Ctrl+C.
+
+    ESP-EMU saves flash only when it exits on SIGINT, so a runner that dies
+    without Session.close() loses the run's flash writes (#16, #17). The first
+    signal starts the clean shutdown; later ones are ignored so it can finish.
+
+    SIGINT gets Python's normal handler even if the runner was started with
+    it ignored (a background job in a script, some supervisors). Helpers
+    inherit an ignored SIGINT, and stop() relies on SIGINT reaching them.
+    """
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    numbers = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
+
+    def interrupt(signum, frame):
+        for number in numbers:
+            signal.signal(number, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
+    for number in numbers:
+        signal.signal(number, interrupt)
+
+
 def send_command(port, command):
     with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
         sock.sendall(command.encode("utf-8") + b"\n")
@@ -249,7 +272,10 @@ class Session:
     def write(self, name, line):
         line = line.replace(self.token, "[token]")
         text = f"{datetime.now(timezone.utc).isoformat(timespec='milliseconds')} [{name}] {line}"
-        print(text, flush=True)
+        try:
+            print(text, flush=True)
+        except OSError:
+            pass  # The terminal is gone (window closed); keep logging and shutting down.
         self.log.write(text + "\n")
         self.log.flush()
 
@@ -715,6 +741,7 @@ def main():
 
 
 if __name__ == "__main__":
+    stop_on_signals()
     try:
         raise SystemExit(main())
     except KeyboardInterrupt:

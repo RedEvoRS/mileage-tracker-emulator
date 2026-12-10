@@ -4,8 +4,10 @@ import importlib.util
 import argparse
 import os
 from pathlib import Path
+import signal
 import struct
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -124,6 +126,40 @@ class RunnerTests(unittest.TestCase):
                 config["enrolled"] = True
                 runner.build(args, config)
                 self.assertEqual(compile_call.call_count, 3)
+
+
+class ShutdownSignalTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(signal, "SIGHUP"), "POSIX signals")
+    def test_sigterm_and_sighup_shut_down_like_ctrl_c(self):
+        numbers = (signal.SIGTERM, signal.SIGHUP)
+        saved = {number: signal.getsignal(number) for number in (*numbers, signal.SIGINT)}
+        try:
+            # Started as a background job, the runner inherits SIGINT ignored;
+            # its helpers would then ignore the SIGINT that stop() sends them.
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            runner.stop_on_signals()
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+            for number in numbers:
+                runner.stop_on_signals()
+                with self.assertRaises(KeyboardInterrupt):
+                    os.kill(os.getpid(), number)
+                    time.sleep(2)  # The handler runs before this sleep returns.
+                # A second signal must not interrupt the cleanup already under way.
+                self.assertEqual([signal.getsignal(n) for n in numbers], [signal.SIG_IGN] * 2)
+        finally:
+            for number, handler in saved.items():
+                signal.signal(number, handler)
+
+    def test_session_keeps_logging_when_the_terminal_is_gone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "logs").mkdir()
+            session = runner.Session(state, "synthetic-token")
+            with patch("builtins.print", side_effect=OSError(5, "Input/output error")):
+                session.write("serial", "still logged synthetic-token")
+            session.log.close()
+            text = next((state / "logs").iterdir()).read_text(encoding="utf-8")
+            self.assertIn("[serial] still logged [token]", text)
 
 
 class FaultControlTests(unittest.TestCase):

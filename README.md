@@ -137,8 +137,15 @@ cooldown. Allow about six minutes after compilation at normal speed. The server
 listens only on `127.0.0.1`; the firmware reaches it through ESP-EMU's
 `10.0.2.1` gateway. `--until-upload` exits after a new trip's GPX and JSON
 exist and a diagnostics snapshot has been accepted. Without it, the emulator
-stays running after the route finishes. Type `reset` for a software reset, `help` for fault and board commands, or `quit`
-to save and exit; Ctrl+C also stops the child processes.
+stays running after the route finishes. Type `reset` for a software reset,
+`help` for fault and board commands, or `quit` to save and exit. Ctrl+C,
+closing the terminal window and `kill` also save and exit.
+
+Never stop the runner with `kill -9` (or anything else that kills it outright).
+ESP-EMU keeps the firmware's flash writes in memory until it exits cleanly, so
+a forced kill loses everything the firmware wrote to flash in that run (boot
+and trip counters, trips and diagnostics on LittleFS), while the SD card keeps
+its writes. The two then disagree on the next run.
 
 Add `--fast` to drive using the co-simulation clock. Host HTTP still depends
 on wall time, so accelerated runs may need additional time for upload retries.
@@ -250,6 +257,12 @@ the same runner session.
   halts the chip immediately via `SIGINT` (the firmware gets no shutdown
   warning) so every write already finished before the cut is preserved; it
   cannot simulate a half-written flash page or torn SD sector.
+- **A power cut leaves the clock running.** The simulated PCF8563 keeps its
+  time through `power cut`, as if its backup supply held, so the firmware
+  boots with a valid clock. A real cut of all power (battery disconnected and
+  USB gone) may stop the clock too. To model that, type `rtc lose-backup`
+  before `power cut`: the firmware then boots with an invalid clock and waits
+  for GPS or network time.
 
 ## Checks
 
