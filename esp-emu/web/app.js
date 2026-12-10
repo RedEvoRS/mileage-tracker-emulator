@@ -85,9 +85,11 @@
     if (!r || !r.name) return;
     $("route-name").textContent = r.name;
     const driving = r.state === "driving";
-    $("route-state").textContent = driving ? "driving" : "parked";
-    $("route-state").className = "badge " + (driving ? "ok" : "warn");
-    $("route-time").textContent = fmtTime(r.elapsed_s) + " / " + fmtTime(r.total_s);
+    // After the last leg the GPS keeps sending parked fixes; stop the clock at the total (#26).
+    const finished = !driving && r.total_s > 0 && r.elapsed_s >= r.total_s;
+    $("route-state").textContent = driving ? "driving" : finished ? "finished" : "parked";
+    $("route-state").className = "badge" + (driving ? " ok" : finished ? "" : " warn");
+    $("route-time").textContent = fmtTime(finished ? r.total_s : r.elapsed_s) + " / " + fmtTime(r.total_s);
     $("route-dist").textContent = fmtDist(r.distance_m) + " / " + fmtDist(r.planned_m);
     $("route-bar").value = r.total_s > 0 ? Math.min(100, (r.elapsed_s / r.total_s) * 100) : 0;
   }
@@ -174,5 +176,9 @@
   es.addEventListener("shutdown", () => {
     stopped = true; es.close();
     connBadge.textContent = "Stopped"; connBadge.className = "badge err";
+    // The runner has exited: stop offering commands (#28). Log filters stay usable.
+    $("power-badge").textContent = "Session ended"; $("power-badge").className = "badge";
+    document.querySelectorAll("[data-cmd], .sw-btn, #btn-boot, #chk-boot-latch, #btn-quit, #cmd-form input, #cmd-form button")
+      .forEach((el) => { el.disabled = true; });
   });
 })();

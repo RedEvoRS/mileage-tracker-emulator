@@ -129,6 +129,27 @@ class RunnerTests(unittest.TestCase):
                 config["enrolled"] = True
                 runner.build(args, config)
                 self.assertEqual(compile_call.call_count, 3)
+                self.assertNotIn("--build-property", compile_call.call_args.args[0])
+
+                # A bench define rebuilds with the tracker's documented switch,
+                # is cached like any other input, and dropping it rebuilds.
+                args.define = ["WATCHDOG_BENCH_STARTUP_HANG"]
+                runner.build(args, config)
+                self.assertEqual(compile_call.call_count, 4)
+                command = compile_call.call_args.args[0]
+                index = command.index("--build-property")
+                self.assertEqual(command[index + 1], "compiler.cpp.extra_flags=-DWATCHDOG_BENCH_STARTUP_HANG")
+                runner.build(args, config)
+                self.assertEqual(compile_call.call_count, 4)
+                args.define = []
+                runner.build(args, config)
+                self.assertEqual(compile_call.call_count, 5)
+
+    def test_define_pattern_allows_names_and_numbers_only(self):
+        for good in ("WATCHDOG_BENCH_HANG", "SD_BENCH_POWER_CUT=2", "A1"):
+            self.assertIsNotNone(runner.DEFINE_PATTERN.fullmatch(good), good)
+        for bad in ("lower", "X=abc", "X=1 -DY", "X;rm", "_X", "X=", "-DX", "X=\"1\""):
+            self.assertIsNone(runner.DEFINE_PATTERN.fullmatch(bad), bad)
 
 
 class ShutdownSignalTests(unittest.TestCase):
@@ -163,6 +184,23 @@ class ShutdownSignalTests(unittest.TestCase):
             session.log.close()
             text = next((state / "logs").iterdir()).read_text(encoding="utf-8")
             self.assertIn("[serial] still logged [token]", text)
+
+    def test_session_strips_terminal_colour_codes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "logs").mkdir()
+            session = runner.Session(state, "synthetic-token")
+            seen = []
+            session.on_write = lambda ts, name, line: seen.append(line)
+            with patch("builtins.print") as printed:
+                session.write("server", '[INFO] "\x1b[35m\x1b[1mPOST /v1/device-events HTTP/1.1\x1b[0m" 503 -')
+            session.log.close()
+            plain = '[INFO] "POST /v1/device-events HTTP/1.1" 503 -'
+            self.assertEqual(seen, [plain])
+            self.assertTrue(printed.call_args.args[0].endswith(plain))
+            text = next((state / "logs").iterdir()).read_text(encoding="utf-8")
+            self.assertIn(f"[server] {plain}\n", text)
+            self.assertNotIn("\x1b", text)
 
 
 class FaultControlTests(unittest.TestCase):
@@ -311,10 +349,14 @@ class FaultControlTests(unittest.TestCase):
         self.assertEqual(self.calls[-1], ("emu", "reset --soft"))
         self.assertEqual(ctl.execute("power cut"), "ok power cut; rebooted")
         self.assertEqual(self.calls[-1], ("power_cut",))
-        self.assertEqual(ctl.execute("power short"), "ok")
+        self.assertEqual(ctl.execute("power short"), "ok power short")
         self.assertEqual(self.calls[-1], ("board", "power short"))
-        self.assertEqual(ctl.execute("usb off"), "ok")
+        self.assertEqual(ctl.execute("usb off"), "ok usb off")
         self.assertEqual(self.calls[-1], ("board", "usb off"))
+        self.board_replies["rtc"] = "ok rtc 2026-01-01T00:00:00Z"
+        self.assertEqual(ctl.execute("rtc"), "ok rtc 2026-01-01T00:00:00Z")
+        self.board_replies["air 99"] = "error air out of range"
+        self.assertEqual(ctl.execute("air 99"), "error air out of range")
 
         self.running = False
         self.assertEqual(ctl.execute("reset"), "error chip is powered off")

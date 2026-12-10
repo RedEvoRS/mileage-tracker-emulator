@@ -10,7 +10,7 @@ import socket
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -137,7 +137,7 @@ class WebServerTests(unittest.TestCase):
         self.assertFalse(self.ctl.sd_inserted)
         self.assertIn(("emu", "sd eject"), self.calls)
         self.assertEqual(json.loads(self.request("POST", "/command", b'{"command":"usb off"}', hdrs)[2]),
-                         {"ok": True, "reply": "ok"})
+                         {"ok": True, "reply": "ok usb off"})
         self.assertFalse(self.ctl.usb_on)
         err = json.loads(self.request("POST", "/command", b'{"command":"bogus"}', hdrs)[2])
         self.assertFalse(err["ok"])
@@ -176,6 +176,26 @@ class WebServerTests(unittest.TestCase):
         self.server.notify_shutdown()
         self.assertEqual(read_event()[0], "shutdown")
         conn.close()
+
+
+class DroppedRequestTests(unittest.TestCase):
+    def test_dropped_browser_requests_skip_the_traceback_but_other_errors_print(self):
+        server = web_ui._LoopbackHTTPServer.__new__(web_ui._LoopbackHTTPServer)
+        base = "socketserver.BaseServer.handle_error"
+        for error in (BrokenPipeError(32, "Broken pipe"), ConnectionResetError(104, "reset"),
+                      ConnectionAbortedError(103, "aborted")):
+            with self.subTest(error=type(error).__name__), patch(base) as printed:
+                try:
+                    raise error
+                except OSError:
+                    server.handle_error(None, ("127.0.0.1", 1))
+                printed.assert_not_called()
+        with patch(base) as printed:
+            try:
+                raise ValueError("real bug")
+            except ValueError:
+                server.handle_error(None, ("127.0.0.1", 1))
+            printed.assert_called_once()
 
 
 class RouteAndGpsStatusTests(unittest.TestCase):

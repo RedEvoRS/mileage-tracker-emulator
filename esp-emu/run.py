@@ -38,10 +38,14 @@ WRONG_TOKEN = "emu-wrong-token"
 FLASH_NAME = "flash.bin"
 CHECKPOINT_NAME = "flash.ckpt"
 CHECKPOINT_TMP_NAME = "flash.ckpt.tmp"
+# Compile-time defines from --define: a plain name, optionally =<decimal number>.
+DEFINE_PATTERN = re.compile(r"[A-Z][A-Z0-9_]{0,63}(=[0-9]{1,10})?")
 FLASH_BACKUP_NAME = "flash.bin.bak"
 RUNNING_MARKER_NAME = "flash.running"
 DEFAULT_CHECKPOINT_SECONDS = 5.0
 BOARD_COMMANDS = frozenset({"usb", "boot", "battery", "battery-mv", "die", "air", "rtc"})
+# Terminal colour and cursor codes (CSI sequences), e.g. Werkzeug's coloured log lines (#24).
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 SERVER = """
 import json, os, sys
 c = json.load(sys.stdin)
@@ -156,6 +160,9 @@ def build(args, config):
         digest.update(item)
     for name, data in sorted(sources.items()):
         digest.update(str(name).encode() + b"\0" + data)
+    defines = sorted(set(getattr(args, "define", None) or ()))
+    if defines:  # Only hash when set, so boards without bench flags keep their cache.
+        digest.update(b"defines\0" + " ".join(defines).encode("ascii"))
     key = digest.hexdigest()
     folder = ROOT / "build" / args.board
     sketch, output = folder / "04_trip_logger", folder / "binaries"
@@ -177,8 +184,11 @@ def build(args, config):
             return subprocess.check_output(["wslpath", "-w", str(path)], text=True).strip()
         return str(path)
 
-    print(f"Building {version}; diagnostics {'enrollment' if not config['enrolled'] else 'normal'}.", flush=True)
-    subprocess.run([cli, "compile", "--fqbn", FQBN, "--export-binaries",
+    bench = f"; bench defines: {' '.join(defines)}" if defines else ""
+    print(f"Building {version}; diagnostics {'enrollment' if not config['enrolled'] else 'normal'}{bench}.", flush=True)
+    # Same switch as the tracker's documented bench builds (firmware/README.md).
+    extra = ["--build-property", "compiler.cpp.extra_flags=" + " ".join(f"-D{d}" for d in defines)] if defines else []
+    subprocess.run([cli, "compile", "--fqbn", FQBN, "--export-binaries", *extra,
                     "--output-dir", native(output), "--build-path", native(folder / "objects"),
                     native(sketch)], check=True)
     if not merged.is_file() or not elf.is_file():
@@ -384,7 +394,7 @@ class Session:
         return process
 
     def write(self, name, line):
-        line = line.replace(self.token, "[token]")
+        line = ANSI_ESCAPE.sub("", line).replace(self.token, "[token]")
         ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         text = f"{ts} [{name}] {line}"
         try:
@@ -579,6 +589,12 @@ class Controller:
         except (OSError, RuntimeError, ValueError) as error:
             return f"error {error}"
 
+    def _board_reply(self, words):
+        command = " ".join(words)
+        reply = self._board_control(command) or "error no reply from board"
+        # board_sim.py answers most commands with a bare "ok"; name the command (#25).
+        return f"ok {command}" if reply == "ok" else reply
+
     def _dispatch(self, words):
         head = words[0]
         if head == "quit":
@@ -614,7 +630,7 @@ class Controller:
             if len(words) == 2 and words[1] in ("short", "long"):
                 if not self.has_board:
                     return "error power short/long require --board-sim"
-                return self._board_control(" ".join(words)) or "error no reply from board"
+                return self._board_reply(words)
             return "error usage: power cut" + (" | power short | power long" if self.has_board else "")
         if head == "sd":
             if words == ["sd", "out"]:
@@ -721,7 +737,7 @@ class Controller:
         if head in BOARD_COMMANDS:
             if not self.has_board:
                 return f"error {head} requires --board-sim"
-            reply = self._board_control(" ".join(words)) or "error no reply from board"
+            reply = self._board_reply(words)
             if reply.startswith("ok") and len(words) == 2:
                 if head == "usb" and words[1] in ("on", "off"):
                     self.usb_on = words[1] == "on"
@@ -1059,6 +1075,9 @@ def main():
     parser.add_argument("--gdb-wifi", action="store_true",
                         help="Enable immediate same-boot wifi off/on via ESP-EMU --gdb "
                              "(its debugger port listens on all interfaces; see README)")
+    parser.add_argument("--define", action="append", default=[], metavar="NAME[=NUMBER]",
+                        help="Add a compile-time define, such as a firmware bench flag "
+                             "(WATCHDOG_BENCH_STARTUP_HANG); repeatable")
     parser.add_argument("--web", nargs="?", const=0, default=None, type=int, metavar="PORT",
                         help="Serve local web control page on 127.0.0.1 (PORT 0 or omitted picks a free port)")
     parser.add_argument("--until-upload", action="store_true", help="Exit after a new GPX+JSON and diagnostics snapshot")
@@ -1074,6 +1093,9 @@ def main():
         parser.error("--board must use 1-32 lowercase letters, digits, underscores or hyphens")
     if not math.isfinite(args.checkpoint_seconds) or args.checkpoint_seconds < 0:
         parser.error("--checkpoint-seconds must be 0 or greater")
+    for define in args.define:
+        if not DEFINE_PATTERN.fullmatch(define):
+            parser.error(f"--define {define!r}: use NAME or NAME=NUMBER (capital letters, digits, underscores)")
     if args.web is not None and not (0 <= args.web <= 65535):
         parser.error("--web port must be between 0 and 65535")
     if args.board_sim and not (ROOT / "esp-emu/board_sim.py").is_file():

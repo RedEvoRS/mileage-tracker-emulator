@@ -173,6 +173,14 @@ class _LoopbackHTTPServer(ThreadingHTTPServer):
     block_on_close = False
     allow_reuse_address = True
 
+    def handle_error(self, request, client_address):
+        # A browser drops in-flight requests all the time (a newer OLED frame
+        # replaces the old one, a reload, a closed tab). Those are not errors
+        # worth a traceback in the run log (#27); anything else still prints.
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
 
 class WebServer:
     """Stdlib loopback HTTP + SSE control server for run.py --web."""

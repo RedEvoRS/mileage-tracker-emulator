@@ -243,7 +243,7 @@ print an error and never stop the run.
 | `wifi off` / `wifi on` | With `--gdb-wifi`, hides or restores the emulated home AP (`emu-wifi`) immediately in the same boot; by default, switches `--wifi-ssid` on the next ESP-EMU restart | While off, finished trips stay queued (`home WiFi not found "emu-wifi"`) and each miss increments `E5001`. With `--gdb-wifi`, `wifi on` lets the next scan in the same boot upload queued trips and report the `5001` miss count |
 | `server down` / `server up` | Stops or restarts the throwaway local ingest server on `127.0.0.1` | Uploads fail (`HTTP -1`, `E5003`) and stay queued; after `server up`, retries succeed with `HTTP 200` and clear `E5003` |
 | `server token wrong` / `server token right` | Restarts the local server with a mismatched throwaway token or restores the board's token (the firmware keeps its own) | Uploads fail with `HTTP 401` (`E5004`); after `server token right`, retries upload with `HTTP 200` and clear `E5004`. Diagnostics `/v1/device-events` keeps a 60-minute backoff after a 401 until that time elapses or a `reset` clears it |
-| `server error on` / `server error off` | Makes the local server return `HTTP 503` for uploads and diagnostics (`/health` stays `200`), then restores normal replies | Uploads fail with `HTTP 503` (`E5008`) and stay queued; `server error off` lets retries succeed with `HTTP 200` |
+| `server error on` / `server error off` | Makes the local server return `HTTP 503` for uploads and diagnostics (`/health` stays `200`), then restores normal replies | Uploads fail with `HTTP 503` (`E5008`) and stay queued; `server error off` lets retries succeed with `HTTP 200`. With `server token wrong` also set, the 503 wins |
 | `gps sky off` / `gps sky on` | Removes or restores GPS fixes while keeping the antenna healthy | Prevents trips from starting (`E3002` after 2 minutes idle) or ends an active trip after 5 minutes without a fix (`E3005`, `"No GPS fix for 5 min during trip -- finalizing."`) |
 | `gps antenna off` / `gps antenna on` | Simulates an unplugged GPS antenna (high AGC and weak satellite signals) | After the firmware's 2-minute check window, raises `E3009` (`GPS_ANTENNA_SUSPECT`); `gps antenna on` clears it on the next RF check |
 | `gps ack off` / `gps ack on` | Stops or restores `UBX-CFG-VALSET` replies from the GPS receiver | Applies at the next boot or reset: five retries time out (`E3004`, `"GPS not configured after 5 attempts"`), and after a `power cut` the firmware falls back to RMC speed |
@@ -295,6 +295,38 @@ the same runner session.
   before `power cut`: the firmware then boots with an invalid clock and waits
   for GPS or network time.
 
+### Bench builds
+
+The tracker sketch has compile-time bench switches that make the firmware hang
+on purpose, so its watchdogs can be tested (tracker `firmware/README.md`,
+"Watchdog bench check"). Normal builds leave them out. Pass `--define NAME` to
+compile one into this run's build. Repeat it for several, and write
+`NAME=NUMBER` for a value:
+
+```bash
+python3 esp-emu/run.py --board hang-01 --fresh --yes --board-sim --fast \
+  --define WATCHDOG_BENCH_STARTUP_HANG
+```
+
+Names may only use capital letters, digits and underscores, plus an optional
+`=<number>`, so nothing else reaches the compiler. The defines are part of the
+build cache key, so a later run without them rebuilds a normal image. A bench
+build keeps hanging on every power-on, so finish with a run that leaves the
+define out.
+
+- `WATCHDOG_BENCH_STARTUP_HANG` blocks the card mount until the 120-second
+  startup watchdog resets the chip (about 5 s of wall time with `--fast`).
+  After two hangs, the third boot prints
+  `STARTUP WATCHDOG: skipping card until next power-on`, records trips to
+  internal flash and reports `E4001`. A `reset` keeps the card skipped. Quit
+  and run again without the define (a cold power-on) to get the card back.
+- `WATCHDOG_BENCH_HANG` blocks the main loop after startup. The 60-second
+  loop watchdog resets the chip, and that boot reports `E1003` and carries on.
+
+The SD power-cut bench (`SD_BENCH_POWER_CUT`) isn't supported yet. It needs a
+`SDBENCH.OK` marker file on the card, and its mode 2 also needs a linker
+option that `--define` can't pass.
+
 ## Web page
 
 Add `--web` (or `--web <port>`) to serve a local control page alongside the
@@ -323,10 +355,30 @@ as the console, so typed and clicked changes stay in sync:
   the switch applies immediately via `--gdb-wifi` or at the next restart),
   local server up/down, wrong token (401), server error (503), GPS sky, GPS
   antenna, GPS ACK, plus **Reset**, **Power cut**, and **Quit & save**.
-- **Route progress & logs:** route name, driving/parked state, elapsed and
-  planned time/distance, live filterable stream log (`serial`, `control`,
+- **Route progress & logs:** route name, driving/parked/finished state, elapsed
+  and planned time/distance, live filterable stream log (`serial`, `control`,
   `runner`, `gps`, `server`, `board`) with auto-scroll that pauses when you
   scroll up, recent command replies, and a command bar.
+
+After **Quit & save** (or Ctrl+C in the terminal) the page shows "Stopped" and
+disables its controls; the log and its filters stay readable until you close
+the tab.
+
+## Scenarios
+
+`esp-emu/scenario.py` runs scripted situations from TOML files in
+`scenarios/`: a normal drive, a card pulled mid-trip, the server down, a wrong
+token, a receiver without NAV-PVT, USB pulled with a trip open, and an
+all-day drive that splits at 8 MiB. Each starts a fresh board, types the same
+console commands you would, waits for log lines, then checks the stored trips,
+diagnostics, SD image and OLED. It prints `PASS` or `FAIL` with the failing step:
+
+```bash
+python3 esp-emu/scenario.py --all          # the fast ones, about 2 minutes each
+python3 esp-emu/scenario.py --all --slow   # adds the ~3-hour 8 MiB split drive
+```
+
+The format and every check are described in [scenarios/README.md](scenarios/README.md).
 
 For local browser safety, the server binds `127.0.0.1` only, rejects requests
 whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>`, serves only the
@@ -377,6 +429,8 @@ driver, for example `CXX="<venv python> -m ziglang c++"`.
 ```
 emu.ps1                 Windows launcher: runs esp-emu/run.py inside WSL
 esp-emu/run.py          The runner: build, SD image, local server, ESP-EMU, GPS, board
+esp-emu/scenario.py     Runs the TOML scenarios in scenarios/ and checks the results
+scenarios/              Scripted situations, each with its own route and checks
 esp-emu/web_ui.py       Local-only HTTP/SSE server for run.py --web
 esp-emu/web/            Self-contained offline web control page (HTML, CSS, JS)
 esp-emu/gdb_wifi.py     Optional GDB hook for immediate same-boot wifi off/on
