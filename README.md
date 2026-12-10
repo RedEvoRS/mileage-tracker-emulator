@@ -179,7 +179,9 @@ The default state folder is `state/emu-01/`:
 
 Run the same command again to keep this state. The first successful diagnostics
 snapshot completes enrollment; subsequent builds omit the enrollment defines.
-An interrupted first run retains its enrollment settings until that snapshot
+The runner saves this to `run.json` within about a second of the local server
+accepting the snapshot, so it holds even if the runner is later killed. An
+interrupted first run retains its enrollment settings until that snapshot
 arrives. A rebuild updates only the application partition in saved flash;
 a changed bootloader or partition layout requires a new state. The build cache
 includes copied inputs, generated settings/version and Arduino CLI/core/library

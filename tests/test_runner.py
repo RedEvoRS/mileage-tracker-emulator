@@ -2,9 +2,12 @@
 
 import importlib.util
 import argparse
+from contextlib import closing
+import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import struct
 import tempfile
 import time
@@ -192,7 +195,7 @@ class FaultControlTests(unittest.TestCase):
             self.calls.append(("power_cut",))
 
         return runner.Controller(
-            sd_path=Path("/tmp/sd.img"),
+            sd_path=Path("/tmp/with space/sd.img"),
             has_board=has_board,
             emu_running=lambda: self.running,
             emu_control=emu_control,
@@ -213,7 +216,8 @@ class FaultControlTests(unittest.TestCase):
         reply = ctl.execute("sd in")
         self.assertTrue(reply.startswith("ok sd in"))
         self.assertTrue(ctl.sd_inserted)
-        self.assertEqual(self.calls[-1], ("emu", f"sd insert {Path('/tmp/sd.img')},cs=47"))
+        # Bare name: ESP-EMU runs in the state folder and splits commands on spaces (#22).
+        self.assertEqual(self.calls[-1], ("emu", "sd insert sd.img,cs=47"))
 
         self.emu_replies["sd eject"] = "err: busy"
         self.assertEqual(ctl.execute("sd out"), "error err: busy")
@@ -319,6 +323,39 @@ class FaultControlTests(unittest.TestCase):
                               app=str(Path("/tmp/a")), error_status=503))
         self.assertIn("host='127.0.0.1'", runner.SERVER)
         self.assertIn("threaded=False", runner.SERVER)
+
+
+class EnrollmentRecordTests(unittest.TestCase):
+    @staticmethod
+    def write_events(data, sequence):
+        (data / "diagnostics").mkdir(parents=True)
+        with closing(sqlite3.connect(data / "diagnostics/events.db")) as db, db:
+            db.execute("CREATE TABLE devices (device_id TEXT PRIMARY KEY, status_sequence INTEGER)")
+            db.execute("INSERT INTO devices VALUES ('emu-01', ?)", (sequence,))
+
+    def test_saves_enrolled_once_the_server_holds_a_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            data = state / "data"
+            config = dict(port=1, token="t", enrolled=False)
+            self.assertFalse(runner.record_enrollment(config, state, data))
+            self.assertFalse((state / "run.json").exists())
+            self.write_events(data, 3)
+            self.assertTrue(runner.record_enrollment(config, state, data))
+            self.assertTrue(config["enrolled"])
+            self.assertEqual(json.loads((state / "run.json").read_text()), config)
+            # Already recorded: no second write.
+            (state / "run.json").unlink()
+            self.assertFalse(runner.record_enrollment(config, state, data))
+            self.assertFalse((state / "run.json").exists())
+
+    def test_zero_status_sequence_is_not_enrolled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_events(state / "data", 0)
+            config = dict(port=1, token="t", enrolled=False)
+            self.assertFalse(runner.record_enrollment(config, state, state / "data"))
+            self.assertFalse(config["enrolled"])
 
 
 class CheckpointAndRecoveryTests(unittest.TestCase):

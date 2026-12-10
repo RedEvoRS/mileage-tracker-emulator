@@ -2,6 +2,7 @@
 """Build a disposable Stage 4 copy and run it locally (Linux or WSL)."""
 
 import argparse
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -428,11 +429,26 @@ def enrolled(data):
     if not path.exists():
         return False
     try:
-        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True) as db:
+        # closing(): a bare `with connect()` only ends a transaction and leaves
+        # the file open; this runs once a second during a run.
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
             row = db.execute("SELECT status_sequence FROM devices WHERE device_id='emu-01'").fetchone()
             return bool(row and row[0] and row[0] > 0)
     except sqlite3.OperationalError:
         return False  # Server may still be creating its schema or writing a snapshot.
+
+
+def record_enrollment(config, state, data):
+    """Save enrollment in run.json as soon as the local server holds a snapshot.
+
+    Called during the run, not only at exit, so a killed runner does not
+    rebuild with the one-use enrollment settings again (#23).
+    """
+    if config.get("enrolled") or not enrolled(data):
+        return False
+    config["enrolled"] = True
+    atomic_json(state / "run.json", config)
+    return True
 
 
 def server_payload(config, data, app_dir, token_ok=True, error_status=0):
@@ -566,7 +582,9 @@ class Controller:
                 if not self._emu_running():
                     self.sd_inserted = True
                     return "ok sd in (card will be present at next boot)"
-                reply = self._emu_control(f"sd insert {self.sd_path},cs=47")
+                # ESP-EMU runs with cwd=state and its control channel splits on
+                # whitespace with no quoting, so send the bare file name (#22).
+                reply = self._emu_control(f"sd insert {self.sd_path.name},cs=47")
                 if not reply.startswith("ok"):
                     return f"error {reply or 'no reply from ESP-EMU'}"
                 self.sd_inserted = True
@@ -646,6 +664,7 @@ def run(args, state, config, merged, elf, lock_fd=None):
     session = Session(state, config["token"], lock_fd=lock_fd)
     server = board = emu = gps = None
     next_checkpoint = 0.0
+    next_enrollment_check = 0.0
     uploaded_at = None
 
     def mark_running():
@@ -792,7 +811,11 @@ def run(args, state, config, merged, elf, lock_fd=None):
                     if emu.poll() is None:
                         session.write("runner", f"Flash checkpoint failed: {error}")
                 next_checkpoint = time.monotonic() + args.checkpoint_seconds
-            complete = [p for p in set(data.rglob("*.gpx")) - previous if p.with_suffix(".json").is_file()]
+            if not config["enrolled"] and time.monotonic() >= next_enrollment_check:
+                next_enrollment_check = time.monotonic() + 1
+                if record_enrollment(config, state, data):
+                    session.write("runner", "Diagnostics snapshot accepted; the next build drops the enrollment settings.")
+            complete =[p for p in set(data.rglob("*.gpx")) - previous if p.with_suffix(".json").is_file()]
             if args.until_upload and complete and enrolled(data):
                 uploaded_at = uploaded_at or time.monotonic()
                 if time.monotonic() - uploaded_at > 3:
@@ -807,9 +830,7 @@ def run(args, state, config, merged, elf, lock_fd=None):
             finally:
                 session.close()
         finally:
-            if enrolled(data):
-                config["enrolled"] = True
-                atomic_json(state / "run.json", config)
+            record_enrollment(config, state, data)
 
 
 def main():
