@@ -16,6 +16,8 @@ import struct
 import sys
 import time
 
+from sh1106 import FrameOutput, SH1106
+
 
 NS = 1_000_000_000
 
@@ -222,10 +224,12 @@ class Board:
         self.emit = emit
         self.state_path = Path(state_path) if state_path else None
         self.wall_time = wall_time
-        self.pmu = AXP2101(emit)
+        self.oled = SH1106()
+        self.frames = FrameOutput(self.oled, self.state_path.parent) if self.state_path else None
+        self.boot_held = False
+        self.pmu = AXP2101(self.power_event)
         self.rtc = PCF8563(emit)
         self.air = BME280()
-        self.oled = Regfile()  # ACK-only placeholder; future panel owns this address
         self.devices = {(1, 0x34): self.pmu, (1, 0x51): self.rtc,
                         (0, 0x77): self.air, (0, 0x3C): self.oled}
         self.last_ns = 0
@@ -240,6 +244,17 @@ class Board:
                 setattr(self.pmu, name, state["pmu"][name])
             self.pmu.power_on()
             self.air.air_c = state["air_c"]
+
+    def power_event(self, event):
+        if event["event"] == "power_off":
+            self.boot_held = False
+            self.oled.power_off()
+            self.publish()
+        self.emit(event)
+
+    def publish(self):
+        if self.frames:
+            self.frames.flush()
 
     def tick(self, at_ns, reset=False):
         if reset:
@@ -280,7 +295,11 @@ class Board:
         if len(words) != 2:
             raise ValueError("expected a command and one value")
         command, value = words
-        if command == "usb" and value in ("on", "off"):
+        if command == "boot" and value in ("hold", "release"):
+            if value == "hold" and not self.pmu.powered:
+                raise ValueError("BOOT can only be held while powered on")
+            self.boot_held = value == "hold"
+        elif command == "usb" and value in ("on", "off"):
             inserted = value == "on" and not self.pmu.usb
             self.pmu.set_usb(value == "on")
             # Only a VBUS insert edge powers the PMU on; USB left in does not.
@@ -314,6 +333,8 @@ class Board:
         self.save()
 
     def wake(self, reason):
+        self.boot_held = False
+        self.oled.power_on()
         self.pmu.power_on()
         self.emit({"event": "power_on", "reason": reason})
 
@@ -374,7 +395,7 @@ def decode(data):
 
 
 def registration(hold_clock):
-    claims = blob(3, blob(1, uint(1, 1 << 40)))
+    claims = blob(3, blob(1, uint(1, (1 << 40) | 1)))
     claims += blob(3, blob(19, b""))  # EN: bootstrap reset and PMU power cut
     for addr, scl, sda in ((0x34, 41, 42), (0x51, 41, 42),
                            (0x77, 18, 17), (0x3C, 18, 17)):
@@ -390,6 +411,7 @@ class Cosim:
         self.buffer = bytearray()
         self.accepted = False
         self.irq_level = None
+        self.boot_level = None
         self.en_held = False
         self.send(registration(bool(quantum_ns)))
 
@@ -397,6 +419,10 @@ class Cosim:
         self.sock.sendall(struct.pack("<I", len(payload)) + payload)
 
     def drive_irq(self):
+        boot_level = not self.board.boot_held
+        if self.accepted and self.boot_level != boot_level:
+            self.send(uint(1, self.board.last_ns) + blob(6, uint(1, 0) + uint(2, int(boot_level))))
+            self.boot_level = boot_level
         level = self.board.pmu.irq_level
         if self.accepted and self.irq_level != level:
             self.send(uint(1, self.board.last_ns) + blob(6, uint(1, 40) + uint(2, int(level))))
@@ -428,6 +454,8 @@ class Cosim:
                                    ack.get(6, b"incompatible protocol").decode(errors="replace"))
             self.accepted = True
             self.board.connected(int(msg.get(1, 0)))
+            self.board.boot_held = False
+            self.drive_irq()  # release BOOT before either EN edge
             # v1.5.0 can miss I2C devices attached after the driver routed its
             # pads. Restart the chip with the entire external board attached.
             # A board whose PMU is off keeps EN low until it is powered on.
@@ -438,7 +466,11 @@ class Cosim:
                 self.en_held = True
             print("board: co-simulation connected", file=sys.stderr, flush=True)
         self.board.tick(int(msg.get(1, 0)), reset=9 in msg)
+        if 35 in msg and not decode(msg[35]).get(1, 0):
+            self.board.boot_held = False  # another controller pulled EN low
         if 9 in msg:
+            self.board.boot_held = False
+            self.boot_level = None
             self.irq_level = None
             for device in self.board.devices.values():
                 device.pointer = 0
@@ -446,9 +478,11 @@ class Cosim:
             request = decode(msg[7])
             transaction = decode(request[2])
             device = self.board.devices.get((transaction.get(1, 0), transaction.get(2, 0)))
-            ack = device is not None and not (device is self.board.air and self.board.air.fail)
+            ack = device is not None and not getattr(device, "fail", False)
             result = device.transact(transaction.get(3, b""), transaction.get(4, 0)) if ack else b""
             if not self.board.pmu.powered and not self.en_held:
+                self.board.boot_held = False
+                self.drive_irq()
                 # Hold the CPU before completing the shutdown transaction.
                 # The runner can take host time to stop/save the emulator.
                 self.send(uint(1, self.board.last_ns) + blob(34, uint(1, 0)))
@@ -547,6 +581,7 @@ def run(args):
             if now - saved_at >= 1:
                 board.save()
                 saved_at = now
+            board.publish()
     finally:
         board.save()
         for key in list(selector.get_map().values()):

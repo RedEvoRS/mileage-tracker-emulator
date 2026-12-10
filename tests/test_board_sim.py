@@ -5,10 +5,12 @@ import json
 from pathlib import Path
 import socket
 import struct
+import sys
 import tempfile
 import unittest
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "esp-emu"))
 SPEC = importlib.util.spec_from_file_location(
     "board_sim", Path(__file__).resolve().parents[1] / "esp-emu" / "board_sim.py")
 sim = importlib.util.module_from_spec(SPEC)
@@ -252,6 +254,48 @@ class TransportTests(unittest.TestCase):
         board.command("usb on")
         self.assertTrue(board.pmu.powered)
         self.assertIn({"event": "power_on", "reason": "usb"}, events)
+
+    def test_boot_released_before_en_and_on_reset(self):
+        class CaptureSocket:
+            def __init__(self):
+                self.messages = []
+
+            def sendall(self, frame):
+                self.messages.append(sim.decode(frame[4:]))
+
+        board, sock = sim.Board(), CaptureSocket()
+        board.command("boot hold")
+        client = sim.Cosim(sock, board)
+        client.message({5: sim.uint(1, 1) + sim.uint(5, 1)})
+        self.assertFalse(board.boot_held)
+        first_en = next(i for i, msg in enumerate(sock.messages) if 34 in msg)
+        drives = [sim.decode(msg[6]) for msg in sock.messages[:first_en] if 6 in msg]
+        self.assertIn({1: 0, 2: 1}, drives)
+        for reset in ({9: b""}, {35: sim.uint(1, 0)}):
+            board.command("boot hold")
+            client.drive_irq()
+            self.assertFalse(client.boot_level)
+            client.message(reset)
+            self.assertFalse(board.boot_held)
+            self.assertTrue(client.boot_level)
+        board.command("boot hold")
+        write(board.pmu, 0x10, 1)
+        self.assertFalse(board.boot_held)
+        with self.assertRaises(ValueError):
+            board.command("boot hold")
+
+    def test_shutdown_blanks_the_published_panel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            board = sim.Board(Path(directory) / "board.json")
+            board.oled.transact(bytes.fromhex("00a1c8af"))
+            board.oled.transact(bytes.fromhex("00b01002"))
+            board.oled.transact(bytes.fromhex("40ff"))
+            board.publish()
+            self.assertTrue(any(board.oled.pixels()))
+            write(board.pmu, 0x10, 1)
+            self.assertFalse(any(board.oled.pixels()))
+            text = (Path(directory) / "oled.txt").read_text(encoding="utf-8")
+            self.assertFalse(text.strip())
 
 
 if __name__ == "__main__":
