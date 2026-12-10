@@ -1,0 +1,715 @@
+#!/usr/bin/env python3
+"""Run declarative TOML scenarios against esp-emu/run.py locally."""
+
+import argparse
+from contextlib import closing
+from dataclasses import dataclass, field
+import fnmatch
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mkfat32 import Fat32Reader
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_ROUTE, DEVICE_ID, BOARD_PREFIX = "routes/quick_trip.route", "emu-01", "scn-"
+STREAMS = ("serial", "board", "server", "control", "runner", "gps")
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,27}")
+CODE_RE = re.compile(r"^[Ee]?([1-9][0-9]{3})$")
+TAGGED_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}) \[([a-z]+)\] (.*)$")
+MONTH_RE = re.compile(r"\d{4}-\d{2}")
+OLED_LIT = frozenset("▀▄█")
+TOP_KEYS = frozenset({
+    "name", "description", "route", "board_sim", "fast",
+    "timeout", "build_timeout", "slow", "known_failure", "forbid_serial", "step",
+})
+ACTIONS = frozenset({"do", "wait", "sleep", "check"})
+
+
+class ValidationError(ValueError):
+    pass
+
+
+class StepFailure(Exception):
+    def __init__(self, step_label: str, expected: str, stream: str | None = None):
+        super().__init__(f"{step_label}: {expected}")
+        self.step_label, self.expected, self.stream = step_label, expected, stream
+
+
+@dataclass
+class Scenario:
+    path: Path
+    name: str
+    description: str
+    route: Path
+    board_sim: bool
+    fast: bool
+    timeout: float
+    build_timeout: float
+    slow: bool
+    known_failure: str
+    forbid_serial: list[re.Pattern[str]]
+    steps: list[dict[str, object]]
+
+    @property
+    def board(self) -> str:
+        return f"{BOARD_PREFIX}{self.name}"
+
+
+@dataclass
+class RunResult:
+    scenario: Scenario
+    status: str
+    elapsed: float
+    failure: StepFailure | None = None
+    tail: list[str] = field(default_factory=list)
+    tail_stream: str = "serial"
+    log_path: Path | None = None
+
+
+def _check_keys(table: dict, allowed: set[str] | frozenset[str], where: str) -> None:
+    if extra := sorted(set(table) - allowed):
+        raise ValidationError(f"{where}: unknown key(s): {', '.join(extra)}")
+
+
+def _num(v: object, where: str, allow_zero: bool = False) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise ValidationError(f"{where}: must be a finite number")
+    if (v < 0) if allow_zero else (v <= 0):
+        raise ValidationError(f"{where}: must be {'>= 0' if allow_zero else '> 0'}")
+    return float(v)
+
+
+def _int(v: object, minimum: int, where: str) -> int:
+    if isinstance(v, bool) or not isinstance(v, int) or v < minimum:
+        raise ValidationError(f"{where}: must be an integer >= {minimum}")
+    return v
+
+
+def _bool(v: object, where: str) -> bool:
+    if not isinstance(v, bool):
+        raise ValidationError(f"{where}: must be a boolean")
+    return v
+
+
+def _str(v: object, where: str) -> str:
+    if not isinstance(v, str) or not v.strip():
+        raise ValidationError(f"{where}: must be a non-empty string")
+    return v
+
+
+def _regex(v: object, where: str) -> re.Pattern[str]:
+    text = _str(v, where)
+    try:
+        return re.compile(text)
+    except re.error as exc:
+        raise ValidationError(f"{where}: invalid regex {text!r}: {exc}") from None
+
+
+def _stream(v: object, where: str) -> str:
+    if not isinstance(v, str) or v not in STREAMS:
+        raise ValidationError(f"{where}: must be one of {', '.join(STREAMS)}")
+    return v
+
+
+def _codes(v: object, where: str) -> list[int]:
+    if not isinstance(v, list):
+        raise ValidationError(f"{where}: must be a list of diagnostic codes")
+    out = []
+    for item in v:
+        if not isinstance(item, bool) and isinstance(item, int) and 1000 <= item <= 9999:
+            out.append(item)
+        elif isinstance(item, str) and (m := CODE_RE.match(item.strip())):
+            out.append(int(m.group(1)))
+        else:
+            raise ValidationError(f"{where}: invalid diagnostic code {item!r}")
+    return out
+
+
+def _str_list(v: object, where: str, non_empty: bool = False) -> list[str]:
+    if not isinstance(v, list) or (non_empty and not v):
+        raise ValidationError(f"{where}: must be a {'non-empty ' if non_empty else ''}list of strings")
+    return [_str(item, f"{where}[{i}]") for i, item in enumerate(v)]
+
+
+def _norm_paths(v: object, where: str) -> list[str]:
+    return ["/" + p.lstrip("/") for p in _str_list(v, where)]
+
+
+def _regex_list(v: object, where: str, non_empty: bool = False) -> list[re.Pattern[str]]:
+    return [_regex(p, f"{where}[{i}]") for i, p in enumerate(_str_list(v, where, non_empty))]
+
+
+CHECK_FIELDS = {
+    "events": {
+        "snapshot_accepted": _bool, "no_active": _bool,
+        "raised": _codes, "cleared": _codes, "active": _codes, "absent": _codes,
+    },
+    "trips": {
+        "count": lambda v, w: _int(v, 0, w), "min_count": lambda v, w: _int(v, 0, w),
+        "max_gpx_bytes": lambda v, w: _int(v, 1, w),
+        "min_distance_miles": lambda v, w: _num(v, w, True),
+        "max_distance_miles": lambda v, w: _num(v, w, True),
+        "min_total_distance_miles": lambda v, w: _num(v, w, True),
+    },
+    "sd": {
+        "present": _norm_paths, "absent": _norm_paths,
+        "file": lambda v, w: "/" + _str(v, w).lstrip("/"), "contains": _str, "regex": _regex,
+    },
+    "oled": {"exists": _bool, "blank": _bool, "contains": _str, "not_contains": _str, "regex": _regex},
+    "forbid": {"patterns": lambda v, w: _regex_list(v, w, True), "stream": _stream},
+}
+
+
+def _validate_step(raw: object, index: int, quit_seen: bool) -> tuple[dict[str, object], bool]:
+    where = f"step {index}"
+    if not isinstance(raw, dict):
+        raise ValidationError(f"{where}: must be a table")
+    found = sorted(ACTIONS & set(raw))
+    if len(found) != 1:
+        raise ValidationError(f"{where}: must set exactly one of do, wait, sleep, check")
+    action = found[0]
+    if action == "do":
+        _check_keys(raw, {"do", "expect", "match", "timeout"}, where)
+        if quit_seen:
+            raise ValidationError(f"{where}: cannot run 'do' after 'do = \"quit\"'")
+        cmd = _str(raw["do"], f"{where}.do").strip()
+        is_quit = cmd.lower() == "quit"
+        return {"action": "do", "do": cmd, "expect": _str(raw.get("expect", "ok"), f"{where}.expect"),
+                "match": _regex(raw["match"], f"{where}.match") if "match" in raw else None,
+                "timeout": _num(raw.get("timeout", 30.0), f"{where}.timeout"), "is_quit": is_quit}, is_quit
+    if action == "wait":
+        _check_keys(raw, {"wait", "stream", "timeout", "count"}, where)
+        if quit_seen:
+            raise ValidationError(f"{where}: cannot run 'wait' after 'do = \"quit\"'")
+        return {"action": "wait", "pattern": _regex(raw["wait"], f"{where}.wait"),
+                "stream": _stream(raw.get("stream", "serial"), f"{where}.stream"),
+                "timeout": _num(raw.get("timeout", 60.0), f"{where}.timeout"),
+                "count": _int(raw.get("count", 1), 1, f"{where}.count")}, quit_seen
+    if action == "sleep":
+        _check_keys(raw, {"sleep"}, where)
+        return {"action": "sleep", "sleep": _num(raw["sleep"], f"{where}.sleep")}, quit_seen
+
+    kind = raw["check"]
+    if not isinstance(kind, str) or kind not in CHECK_FIELDS:
+        raise ValidationError(f"{where}.check: must be one of {', '.join(sorted(CHECK_FIELDS))}")
+    spec = CHECK_FIELDS[kind]
+    _check_keys(raw, {"check", *spec}, f"{where} ({kind})")
+    if len(raw) == 1:
+        raise ValidationError(f"{where} ({kind}): must specify at least one assertion")
+    out: dict[str, object] = {"action": "check", "check": kind}
+    for k, parse in spec.items():
+        if k in raw:
+            out[k] = parse(raw[k], f"{where}.{k}")
+    if kind == "sd" and ("file" in out) != ("contains" in out or "regex" in out):
+        raise ValidationError(f"{where} (sd): 'file' must be paired with 'contains' and/or 'regex'")
+    if kind == "forbid":
+        if "patterns" not in out:
+            raise ValidationError(f"{where} (forbid): missing required key 'patterns'")
+        out.setdefault("stream", "serial")
+    return out, quit_seen
+
+
+def load_scenario(path: Path, root: Path = ROOT) -> Scenario:
+    path = Path(path)
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ValidationError(f"{path}: {exc}") from None
+    _check_keys(raw, TOP_KEYS, str(path))
+    for req in ("name", "description", "step"):
+        if req not in raw:
+            raise ValidationError(f"{path}: missing required key '{req}'")
+    name = _str(raw["name"], f"{path}: name").strip()
+    if not NAME_RE.fullmatch(name):
+        raise ValidationError(f"{path}: name {name!r} must match [a-z0-9][a-z0-9_-]{{0,27}}")
+    route_str = _str(raw.get("route", DEFAULT_ROUTE), f"{path}: route")
+    route = Path(route_str) if Path(route_str).is_absolute() else root / route_str
+    if not route.is_file():
+        raise ValidationError(f"{path}: route file not found: {route_str}")
+    known_failure = raw.get("known_failure", "")
+    if not isinstance(known_failure, str):
+        raise ValidationError(f"{path}: known_failure must be a string")
+    raw_steps = raw["step"]
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise ValidationError(f"{path}: 'step' must be a non-empty array of tables")
+    steps, quit_seen = [], False
+    for idx, item in enumerate(raw_steps, 1):
+        try:
+            parsed, quit_seen = _validate_step(item, idx, quit_seen)
+        except ValidationError as exc:
+            raise ValidationError(f"{path}: {exc}") from None
+        steps.append(parsed)
+    return Scenario(
+        path=path, name=name, description=_str(raw["description"], f"{path}: description").strip(),
+        route=route.resolve(), board_sim=_bool(raw.get("board_sim", False), f"{path}: board_sim"),
+        fast=_bool(raw.get("fast", True), f"{path}: fast"), timeout=_num(raw.get("timeout", 300.0), f"{path}: timeout"),
+        build_timeout=_num(raw.get("build_timeout", 600.0), f"{path}: build_timeout"),
+        slow=_bool(raw.get("slow", False), f"{path}: slow"), known_failure=known_failure.strip(),
+        forbid_serial=_regex_list(raw.get("forbid_serial", []), f"{path}: forbid_serial"), steps=steps,
+    )
+
+
+def select_scenarios(paths: list[Path], *, run_all: bool, include_slow: bool,
+                     scenarios_dir: Path, root: Path = ROOT) -> list[Scenario]:
+    if bool(paths) == bool(run_all):
+        raise ValidationError("Specify scenario file path(s) or --all (not both)")
+    candidates = sorted(scenarios_dir.glob("*.toml")) if run_all else paths
+    if run_all and not candidates:
+        raise ValidationError(f"No .toml scenario files found in {scenarios_dir}")
+    loaded = [load_scenario(p, root=root) for p in candidates]
+    return [s for s in loaded if not s.slow] if (run_all and not include_slow) else loaded
+
+
+def latest_run_log(state_dir: Path) -> Path | None:
+    logs_dir = state_dir / "logs"
+    logs = [p for p in logs_dir.glob("*.log") if p.name != "esp-emu.log"] if logs_dir.is_dir() else []
+    return max(logs, key=lambda p: p.name) if logs else None
+
+
+def check_events(state_dir: Path, step: dict[str, object], label: str) -> None:
+    db_path = state_dir / "data/diagnostics/events.db"
+    if not db_path.is_file():
+        if step.get("snapshot_accepted") is True or any(step.get(k) for k in ("raised", "cleared", "active")):
+            raise StepFailure(label, f"diagnostics database missing at {db_path}")
+        return
+    try:
+        with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
+            row = db.execute("SELECT status_sequence FROM devices WHERE device_id=?", (DEVICE_ID,)).fetchone()
+            status_seq = row[0] if row and row[0] is not None else 0
+            ev_rows = db.execute("SELECT code, canonical_json FROM events WHERE device_id=?", (DEVICE_ID,)).fetchall()
+            cond_rows = db.execute("SELECT code, state FROM device_conditions WHERE device_id=?", (DEVICE_ID,)).fetchall()
+    except sqlite3.Error as exc:
+        raise StepFailure(label, f"cannot read diagnostics db: {exc}") from None
+    transitions: dict[int, set[str]] = {}
+    for code, raw_json in ev_rows:
+        try:
+            trans = str(json.loads(raw_json).get("transition", ""))
+        except ValueError:
+            trans = ""
+        transitions.setdefault(int(code), set()).add(trans)
+    conditions = {int(c): str(st) for c, st in cond_rows}
+    active = sorted(c for c, st in conditions.items() if st == "active")
+    if "snapshot_accepted" in step and (status_seq > 0) != step["snapshot_accepted"]:
+        raise StepFailure(label, f"snapshot_accepted={step['snapshot_accepted']} (status_sequence={status_seq})")
+    for code in step.get("raised", ()):
+        if not (transitions.get(code, set()) & {"raise", "notice"}):
+            raise StepFailure(label, f"E{code} raised/notice (seen: {sorted(transitions.get(code, ()))})")
+    for code in step.get("cleared", ()):
+        if "clear" not in transitions.get(code, set()) or conditions.get(code) == "active":
+            raise StepFailure(label, f"E{code} cleared (transitions={sorted(transitions.get(code, ()))}, state={conditions.get(code)!r})")
+    for code in step.get("active", ()):
+        if conditions.get(code) != "active":
+            raise StepFailure(label, f"E{code} active (state={conditions.get(code)!r}, active={active})")
+    for code in step.get("absent", ()):
+        if (transitions.get(code, set()) & {"raise", "repeat", "notice"}) or conditions.get(code) == "active":
+            raise StepFailure(label, f"E{code} absent (transitions={sorted(transitions.get(code, ()))}, state={conditions.get(code)!r})")
+    if step.get("no_active") is True and active:
+        raise StepFailure(label, f"no active fault conditions (found active: {active})")
+
+
+def check_trips(state_dir: Path, step: dict[str, object], label: str) -> None:
+    data_dir, pairs = state_dir / "data", []
+    if data_dir.is_dir():
+        for month in sorted(p for p in data_dir.iterdir() if p.is_dir() and MONTH_RE.fullmatch(p.name)):
+            for gpx in sorted(month.glob("*.gpx")):
+                summary_path = gpx.with_suffix(".json")
+                if not summary_path.is_file():
+                    raise StepFailure(label, f"GPX file missing JSON summary: {gpx.name}")
+                try:
+                    dist = json.loads(summary_path.read_text(encoding="utf-8")).get("distance_miles")
+                except (OSError, ValueError) as exc:
+                    raise StepFailure(label, f"invalid JSON summary {summary_path.name}: {exc}") from None
+                if isinstance(dist, bool) or not isinstance(dist, (int, float)) or not math.isfinite(dist):
+                    raise StepFailure(label, f"{gpx.name}: invalid distance_miles={dist!r}")
+                pairs.append((gpx, gpx.stat().st_size, float(dist)))
+    if "count" in step and len(pairs) != step["count"]:
+        raise StepFailure(label, f"expected {step['count']} stored trip pair(s), found {len(pairs)}")
+    if "min_count" in step and len(pairs) < step["min_count"]:
+        raise StepFailure(label, f"expected at least {step['min_count']} stored trip pair(s), found {len(pairs)}")
+    for gpx, size, _ in pairs:
+        if "max_gpx_bytes" in step and size > step["max_gpx_bytes"]:
+            raise StepFailure(label, f"{gpx.name} size {size} B exceeds max {step['max_gpx_bytes']} B")
+    dists = [d for _, _, d in pairs]
+    if "min_distance_miles" in step and (not dists or any(d < step["min_distance_miles"] for d in dists)):
+        raise StepFailure(label, f"each trip distance_miles >= {step['min_distance_miles']} (found {dists})")
+    if "max_distance_miles" in step and (not dists or any(d > step["max_distance_miles"] for d in dists)):
+        raise StepFailure(label, f"each trip distance_miles <= {step['max_distance_miles']} (found {dists})")
+    if "min_total_distance_miles" in step and sum(dists) < step["min_total_distance_miles"]:
+        raise StepFailure(label, f"total distance_miles >= {step['min_total_distance_miles']} (found {sum(dists):.3f})")
+
+
+def check_sd(state_dir: Path, step: dict[str, object], label: str) -> None:
+    sd_path = state_dir / "sd.img"
+    if not sd_path.is_file():
+        raise StepFailure(label, f"SD image missing at {sd_path}")
+    reader = Fat32Reader(str(sd_path))
+    try:
+        files = [full for full, is_dir, _c, _s in reader.walk() if not is_dir]
+        for pat in step.get("present", ()):
+            if not any(fnmatch.fnmatchcase(f.lower(), pat.lower()) for f in files):
+                raise StepFailure(label, f"SD file matching {pat!r} present (files: {files})")
+        for pat in step.get("absent", ()):
+            if matches := [f for f in files if fnmatch.fnmatchcase(f.lower(), pat.lower())]:
+                raise StepFailure(label, f"no SD file matching {pat!r} (found: {matches})")
+        if "file" in step:
+            target = str(step["file"])
+            try:
+                content = reader.read_path(target).decode("utf-8", errors="replace")
+            except FileNotFoundError:
+                raise StepFailure(label, f"SD file {target!r} not found (files: {files})") from None
+            if "contains" in step and str(step["contains"]) not in content:
+                raise StepFailure(label, f"SD file {target!r} contains {step['contains']!r}")
+            if "regex" in step and not step["regex"].search(content):
+                raise StepFailure(label, f"SD file {target!r} matches /{step['regex'].pattern}/")
+    finally:
+        reader.close()
+
+
+def check_oled(state_dir: Path, step: dict[str, object], label: str) -> None:
+    path = state_dir / "oled.txt"
+    exists = path.is_file()
+    if "exists" in step and exists != step["exists"]:
+        raise StepFailure(label, f"oled.txt exists={step['exists']} (found {exists})")
+    if not any(k in step for k in ("blank", "contains", "not_contains", "regex")):
+        return
+    if not exists:
+        raise StepFailure(label, f"oled.txt missing at {path}")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if "blank" in step and (not any(ch in OLED_LIT for ch in text)) != step["blank"]:
+        raise StepFailure(label, f"oled.txt blank={step['blank']}")
+    if "contains" in step and str(step["contains"]) not in text:
+        raise StepFailure(label, f"oled.txt contains {step['contains']!r}")
+    if "not_contains" in step and str(step["not_contains"]) in text:
+        raise StepFailure(label, f"oled.txt does not contain {step['not_contains']!r}")
+    if "regex" in step and not step["regex"].search(text):
+        raise StepFailure(label, f"oled.txt matches /{step['regex'].pattern}/")
+
+
+def check_forbid(lines: list[str], patterns: list[re.Pattern[str]], stream: str, label: str) -> None:
+    for pat in patterns:
+        for line in lines:
+            if pat.search(line):
+                raise StepFailure(label, f"forbidden {stream} /{pat.pattern}/ matched: {line}", stream=stream)
+
+
+class RunnerDriver:
+    def __init__(self, command: list[str], cwd: Path, *,
+                 quit_timeout: float = 20.0, sigint_timeout: float = 15.0, sigterm_timeout: float = 10.0):
+        self.command, self.cwd = list(command), cwd
+        self.quit_timeout, self.sigint_timeout, self.sigterm_timeout = quit_timeout, sigint_timeout, sigterm_timeout
+        self.proc: subprocess.Popen[str] | None = None
+        self._reader: threading.Thread | None = None
+        self._queue: queue.Queue[tuple[str | None, str] | None] = queue.Queue()
+        self.events: list[tuple[str, str]] = []
+        self.by_stream: dict[str, list[str]] = {s: [] for s in STREAMS}
+        self.untagged: list[str] = []
+        self.cursor, self.ready, self.eof, self._quit_sent = 0, False, False, False
+
+    def start(self) -> None:
+        extra = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+        self.proc = subprocess.Popen(
+            self.command, cwd=str(self.cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1, **extra,
+        )
+        self._reader = threading.Thread(target=self._read_stdout, daemon=True)
+        self._reader.start()
+
+    def _read_stdout(self) -> None:
+        assert self.proc is not None and self.proc.stdout is not None
+        try:
+            for raw in self.proc.stdout:
+                line = raw.rstrip("\r\n")
+                m = TAGGED_RE.match(line)
+                self._queue.put((m.group(1), m.group(2)) if (m and m.group(1) in self.by_stream) else (None, line))
+        finally:
+            self._queue.put(None)
+
+    def _consume(self, item: tuple[str | None, str] | None) -> None:
+        if item is None:
+            self.eof = True
+        elif item[0] is not None:
+            self.ready = True
+            self.events.append((item[0], item[1]))
+            self.by_stream[item[0]].append(item[1])
+        else:
+            self.untagged.append(item[1])
+            if item[1].startswith(("Commands:", "Local ingest ready:")):
+                self.ready = True
+
+    def pump(self, timeout: float = 0.0) -> None:
+        if timeout > 0 and not self.eof:
+            try:
+                self._consume(self._queue.get(timeout=timeout))
+            except queue.Empty:
+                return
+        while True:
+            try:
+                self._consume(self._queue.get_nowait())
+            except queue.Empty:
+                break
+
+    def _exited(self) -> bool:
+        return self.eof or (self.proc is not None and self.proc.poll() is not None)
+
+    def wait_ready(self, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        while not self.ready:
+            self.pump(timeout=min(0.1, max(0.01, deadline - time.monotonic())))
+            if self.ready:
+                return
+            if self._exited():
+                self.drain_after_exit()
+                raise StepFailure("startup", f"runner exited before ready (code {self.proc.returncode})", stream="runner")
+            if time.monotonic() >= deadline:
+                raise StepFailure("startup", f"runner did not become ready within {timeout:.0f}s", stream="runner")
+
+    def send_command(self, cmd: str, expect: str, match_re: re.Pattern[str] | None,
+                     timeout: float, deadline: float, label: str, *, is_quit: bool = False) -> str:
+        assert self.proc is not None and self.proc.stdin is not None
+        if self.proc.poll() is not None:
+            raise StepFailure(label, f"runner exited before {cmd!r} (code {self.proc.returncode})", stream="control")
+        self.pump()
+        idx = len(self.events)
+        self.cursor = max(self.cursor, idx)
+        try:
+            self.proc.stdin.write(cmd + "\n")
+            self.proc.stdin.flush()
+        except OSError as exc:
+            raise StepFailure(label, f"failed to write {cmd!r}: {exc}", stream="control") from None
+        self._quit_sent = self._quit_sent or is_quit
+        step_deadline = min(time.monotonic() + timeout, deadline)
+        while True:
+            self.pump()
+            while idx < len(self.events):
+                stream, text = self.events[idx]
+                idx += 1
+                if stream == "control":
+                    if expect != "any" and not text.startswith(expect):
+                        raise StepFailure(label, f"control reply starting with {expect!r}, got {text!r}", stream="control")
+                    if match_re and not match_re.search(text):
+                        raise StepFailure(label, f"control reply matching /{match_re.pattern}/, got {text!r}", stream="control")
+                    if is_quit:
+                        self._wait_proc(self.quit_timeout)
+                        self.drain_after_exit()
+                        if self.proc.poll() != 0:
+                            raise StepFailure(label, f"clean exit (code 0) after quit, got {self.proc.returncode}", stream="runner")
+                    return text
+            if self._exited():
+                self.drain_after_exit()
+                raise StepFailure(label, f"runner exited before control reply to {cmd!r} (code {self.proc.returncode})", stream="control")
+            if (rem := step_deadline - time.monotonic()) <= 0:
+                raise StepFailure(label, f"control reply to {cmd!r} within {timeout:.1f}s", stream="control")
+            self.pump(timeout=min(0.1, rem))
+
+    def wait_pattern(self, stream: str, pattern: re.Pattern[str], count: int,
+                     timeout: float, deadline: float, label: str) -> list[str]:
+        step_deadline, matches, idx = min(time.monotonic() + timeout, deadline), [], self.cursor
+        while True:
+            self.pump()
+            while idx < len(self.events):
+                ev_stream, text = self.events[idx]
+                idx += 1
+                if ev_stream == stream and pattern.search(text):
+                    matches.append(text)
+                    self.cursor = idx
+                    if len(matches) >= count:
+                        return matches
+            if self._exited():
+                self.drain_after_exit()
+                raise StepFailure(label, f"{count} match(es) for /{pattern.pattern}/ on {stream} (got {len(matches)}; runner exited {self.proc.returncode})", stream=stream)
+            if (rem := step_deadline - time.monotonic()) <= 0:
+                raise StepFailure(label, f"{count} match(es) for /{pattern.pattern}/ on {stream} within {timeout:.1f}s (got {len(matches)})", stream=stream)
+            self.pump(timeout=min(0.1, rem))
+
+    def sleep(self, seconds: float, deadline: float, label: str) -> None:
+        end = min(time.monotonic() + seconds, deadline)
+        while (rem := end - time.monotonic()) > 0:
+            self.pump(timeout=min(0.1, rem))
+            if not self._quit_sent and self._exited():
+                self.drain_after_exit()
+                raise StepFailure(label, f"runner exited during sleep (code {self.proc.returncode})", stream="serial")
+        self.pump()
+        if time.monotonic() > deadline + 0.05:
+            raise StepFailure(label, "scenario wall timeout exceeded during sleep", stream="serial")
+
+    def drain_after_exit(self) -> None:
+        if self._reader:
+            self._reader.join(timeout=2)
+        self.pump()
+        if self.proc and self.proc.poll() is None and self.eof:
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def tail(self, stream: str | None, limit: int = 12) -> tuple[str, list[str]]:
+        if stream and self.by_stream.get(stream):
+            return stream, self.by_stream[stream][-limit:]
+        return ("serial", self.by_stream["serial"][-limit:]) if self.by_stream["serial"] else ("output", self.untagged[-limit:])
+
+    def _wait_proc(self, timeout: float) -> None:
+        assert self.proc is not None
+        deadline = time.monotonic() + timeout
+        while self.proc.poll() is None and (rem := deadline - time.monotonic()) > 0:
+            self.pump(timeout=min(0.1, rem))
+
+    def stop(self) -> None:
+        proc = self.proc
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and self.ready and proc.stdin and not self._quit_sent:
+                try:
+                    proc.stdin.write("quit\n")
+                    proc.stdin.flush()
+                    self._quit_sent = True
+                except OSError:
+                    pass
+                self._wait_proc(self.quit_timeout)
+            sig = signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT
+            for action, wait_s in ((lambda: proc.send_signal(sig), self.sigint_timeout),
+                                   (proc.terminate, self.sigterm_timeout), (proc.kill, 5.0)):
+                if proc.poll() is not None:
+                    break
+                try:
+                    action()
+                except OSError:
+                    pass
+                self._wait_proc(wait_s)
+        finally:
+            if proc.stdin:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            self.drain_after_exit()
+            if proc.stdout:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
+
+def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None = None,
+                 tracker_dir: Path | None = None, driver_factory=RunnerDriver) -> RunResult:
+    state_dir = root / "state" / sc.board
+    cmd = [sys.executable, "-u", str(runner_script or (root / "esp-emu/run.py")),
+           "--board", sc.board, "--fresh", "--yes", "--route", str(sc.route)]
+    cmd += (["--board-sim"] if sc.board_sim else []) + (["--fast"] if sc.fast else [])
+    if tracker_dir is not None:
+        cmd += ["--tracker-dir", str(tracker_dir)]
+    driver, started, failure = driver_factory(cmd, root), time.monotonic(), None
+    checkers = {"events": check_events, "trips": check_trips, "sd": check_sd, "oled": check_oled}
+    try:
+        driver.start()
+        driver.wait_ready(sc.build_timeout)
+        deadline = time.monotonic() + sc.timeout
+        for idx, step in enumerate(sc.steps, 1):
+            action = step["action"]
+            label = (f"step {idx}: do {step['do']!r}" if action == "do" else
+                     f"step {idx}: wait {step['stream']} /{step['pattern'].pattern}/" if action == "wait" else
+                     f"step {idx}: sleep {step['sleep']}s" if action == "sleep" else f"step {idx}: check {step['check']}")
+            if action == "do":
+                driver.send_command(str(step["do"]), str(step["expect"]), step["match"],
+                                    float(step["timeout"]), deadline, label, is_quit=bool(step["is_quit"]))
+            elif action == "wait":
+                driver.wait_pattern(str(step["stream"]), step["pattern"], int(step["count"]),
+                                    float(step["timeout"]), deadline, label)
+            elif action == "sleep":
+                driver.sleep(float(step["sleep"]), deadline, label)
+            elif step["check"] == "forbid":
+                driver.pump()
+                check_forbid(driver.by_stream[str(step["stream"])], step["patterns"], str(step["stream"]), label)
+            else:
+                checkers[str(step["check"])](state_dir, step, label)
+        if sc.forbid_serial:
+            driver.pump()
+            check_forbid(driver.by_stream["serial"], sc.forbid_serial, "serial", "forbid_serial")
+    except StepFailure as exc:
+        failure = exc
+    finally:
+        driver.stop()
+
+    elapsed, log_path = time.monotonic() - started, latest_run_log(state_dir)
+    if failure is not None:
+        tail_stream, tail = driver.tail(failure.stream)
+        return RunResult(sc, "KNOWN-FAIL" if sc.known_failure else "FAIL", elapsed,
+                         failure=failure, tail=tail, tail_stream=tail_stream, log_path=log_path)
+    return RunResult(sc, "PASS", elapsed, log_path=log_path)
+
+
+def format_result(result: RunResult) -> str:
+    note = (f" -- {result.scenario.known_failure}" if result.status == "KNOWN-FAIL" else
+            f" -- known_failure resolved: {result.scenario.known_failure}" if result.scenario.known_failure else "")
+    lines = [f"{result.status:<10} {result.scenario.name} ({result.elapsed:.1f}s){note}"]
+    if result.failure is not None:
+        lines += [f"  failing step: {result.failure.step_label}", f"  expected:     {result.failure.expected}"]
+        if result.tail:
+            lines += [f"  last {result.tail_stream} lines:", *(f"    {item}" for item in result.tail)]
+        if result.log_path:
+            lines.append(f"  run log:      {result.log_path}")
+    return "\n".join(lines)
+
+
+def install_signal_handlers() -> None:
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    numbers = [getattr(signal, n) for n in ("SIGTERM", "SIGHUP") if hasattr(signal, n)]
+
+    def handle(_signum, _frame):
+        for num in numbers:
+            signal.signal(num, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
+    for num in numbers:
+        signal.signal(num, handle)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scenarios", nargs="*", type=Path, help="Scenario TOML file(s) to run")
+    parser.add_argument("--all", action="store_true", help="Run all non-slow scenarios in scenarios/")
+    parser.add_argument("--slow", action="store_true", help="Include slow scenarios with --all")
+    parser.add_argument("--scenarios-dir", type=Path, default=ROOT / "scenarios")
+    parser.add_argument("--tracker-dir", type=Path, default=None)
+    parser.add_argument("--runner", type=Path, default=None, help="Override path to esp-emu/run.py")
+    parser.add_argument("--validate-only", action="store_true", help="Validate scenario files without running")
+    args = parser.parse_args(argv)
+    try:
+        selected = select_scenarios(args.scenarios, run_all=args.all, include_slow=args.slow,
+                                    scenarios_dir=args.scenarios_dir, root=ROOT)
+    except ValidationError as exc:
+        print(f"Scenario error: {exc}", file=sys.stderr)
+        return 2
+    if args.validate_only:
+        for sc in selected:
+            print(f"VALID      {sc.name} ({len(sc.steps)} steps)")
+        return 0
+    install_signal_handlers()
+    failed = False
+    for sc in selected:
+        result = run_scenario(sc, root=ROOT, runner_script=args.runner, tracker_dir=args.tracker_dir)
+        print(format_result(result), flush=True)
+        if result.status == "FAIL":
+            failed = True
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("Scenario run interrupted.", file=sys.stderr)
+        raise SystemExit(130) from None
