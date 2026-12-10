@@ -263,11 +263,21 @@ the same runner session.
   resets: `esp-emu/gdb_wifi.py` attaches to ESP-EMU's GDB stub, sets a
   breakpoint on Arduino's `WiFiScanClass::SSID()` using addresses read from the
   build's ELF, and zeroes `WiFiScanClass::_scanCount` on each scan while off so
-  the firmware sees no matching AP until `wifi on` removes the breakpoint. The
-  flag is opt-in because ESP-EMU v1.5.0 binds `--gdb <PORT>` to `0.0.0.0` (all
-  interfaces, not loopback only), so use it only on a trusted network; if an
-  Arduino core update renames those symbols, the runner warns and falls back to
-  the next-boot SSID switch without opening GDB.
+  the firmware sees no matching AP until `wifi on` removes the breakpoint.
+  The `5001` count includes scans the firmware makes only to send diagnostics,
+  which print nothing, so it can be higher than the number of
+  `home WiFi not found` lines. If an Arduino core update renames those symbols,
+  the runner warns and falls back to the next-boot SSID switch without opening
+  the debugger port.
+
+  The flag is opt-in because ESP-EMU v1.5.0 opens its debugger port on all
+  network interfaces and can't be told to use loopback only. With WSL's default
+  NAT networking only this PC can reach it; with mirrored networking, other
+  machines on your network may too. The exposure is small: the port serves one
+  debugger at a time and the runner takes that slot about a second after each
+  start, and ESP-EMU offers no host-file or monitor commands over it, so a
+  connection reaches only the emulated chip's memory. Still, don't use the flag
+  on a network you don't trust.
 - **Power cuts keep completed writes, not torn sectors.** ESP-EMU writes SD
   sectors live to `sd.img`, but keeps flash writes (NVS and LittleFS) in memory
   and flushes `flash.bin` only on clean `SIGINT` exit. `power cut` therefore

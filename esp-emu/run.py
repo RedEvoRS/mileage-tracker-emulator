@@ -806,8 +806,9 @@ def run(args, state, config, merged, elf, lock_fd=None):
         if wifi_symbols is not None:
             session.write(
                 "runner",
-                f"WARNING: --gdb-wifi starts ESP-EMU's GDB stub on 0.0.0.0:{gdb_port} "
-                "(all interfaces; ESP-EMU --gdb accepts only a port number). Use only on a trusted network.",
+                f"WARNING: --gdb-wifi opens ESP-EMU's debugger port {gdb_port} on all interfaces "
+                "(ESP-EMU can't bind it to loopback). WSL's default NAT networking keeps it to this PC; "
+                "with mirrored networking, other machines on your network may reach it.",
             )
         elif wifi_fallback_reason:
             session.write(
@@ -913,7 +914,7 @@ def main():
     parser.add_argument("--board-sim", action="store_true", help="Use board_sim.py instead of fixed board.json")
     parser.add_argument("--gdb-wifi", action="store_true",
                         help="Enable immediate same-boot wifi off/on via ESP-EMU --gdb "
-                             "(WARNING: binds 0.0.0.0, all interfaces)")
+                             "(its debugger port listens on all interfaces; see README)")
     parser.add_argument("--until-upload", action="store_true", help="Exit after a new GPX+JSON and diagnostics snapshot")
     parser.add_argument("--timeout", type=float, default=0, help="Wall seconds; 0 keeps running until quit")
     parser.add_argument("--checkpoint-seconds", type=float,
