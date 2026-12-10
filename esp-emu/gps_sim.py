@@ -263,6 +263,14 @@ def apply_command(model, line, now):
     model.apply(*now)
 
 
+def status_reply(model, world):
+    elapsed_ms = max(0, (world.utc_ns - world.route_start_ns) // 1_000_000)
+    duration_ms = int(model.lib.gps_duration_ms(model.handle))
+    distance_m = float(model.lib.gps_distance_m(model.handle))
+    payload = dict(elapsed_ms=elapsed_ms, duration_ms=duration_ms, distance_m=round(distance_m, 1))
+    return "ok " + json.dumps(payload, separators=(",", ":"))
+
+
 def parse_control_address(value):
     host, port = value.rsplit(":", 1)
     return host, int(port)
@@ -290,11 +298,14 @@ def service_control(listener, peers, model, world, cosim=None, timeout=0):
                 raw, _, rest = peers[sock].partition(b"\n")
                 peers[sock] = bytearray(rest)
                 try:
-                    apply_command(model, raw.decode("utf-8"), world.now())
+                    line = raw.decode("utf-8")
+                    if line.strip().lower() == "status":
+                        reply = status_reply(model, world) + "\n"
+                    else:
+                        apply_command(model, line, world.now())
+                        reply = "ok\n"
                 except (ValueError, UnicodeError, RuntimeError) as exc:
                     reply = f"error {exc}\n"
-                else:
-                    reply = "ok\n"
                 sock.sendall(reply.encode("utf-8"))
         except (OSError, ConnectionError):
             peers.pop(sock, None)
