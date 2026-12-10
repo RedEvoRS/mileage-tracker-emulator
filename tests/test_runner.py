@@ -321,5 +321,139 @@ class FaultControlTests(unittest.TestCase):
         self.assertIn("threaded=False", runner.SERVER)
 
 
+class CheckpointAndRecoveryTests(unittest.TestCase):
+    @staticmethod
+    def write_timed(path, data, mtime):
+        path.write_bytes(data)
+        os.utime(path, (mtime, mtime))
+
+    def test_save_checkpoint_writes_temp_and_renames_without_touching_flash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            flash = state / runner.FLASH_NAME
+            flash.write_bytes(b"ORIG" * 16)
+            snap = b"NEW!" * 16
+            commands = []
+
+            def fake_control(cmd):
+                commands.append(cmd)
+                parts = cmd.split()
+                self.assertEqual(parts[:3], ["read-region", "0", str(len(snap))])
+                (state / parts[3]).write_bytes(snap)
+                return "ok"
+
+            result = runner.save_checkpoint(state, flash, fake_control)
+            self.assertEqual(result, state / runner.CHECKPOINT_NAME)
+            self.assertEqual(commands, [f"read-region 0 {len(snap)} {runner.CHECKPOINT_TMP_NAME}"])
+            self.assertEqual((state / runner.CHECKPOINT_NAME).read_bytes(), snap)
+            self.assertEqual(flash.read_bytes(), b"ORIG" * 16)
+            self.assertFalse((state / runner.CHECKPOINT_TMP_NAME).exists())
+
+    def test_save_checkpoint_preserves_previous_on_error_or_truncation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            flash = state / runner.FLASH_NAME
+            ckpt = state / runner.CHECKPOINT_NAME
+            flash.write_bytes(b"A" * 64)
+            ckpt.write_bytes(b"GOOD" * 16)
+
+            def fail_reply(cmd):
+                (state / cmd.split()[3]).write_bytes(b"PART")
+                return "err: busy"
+
+            with self.assertRaisesRegex(RuntimeError, "err: busy"):
+                runner.save_checkpoint(state, flash, fail_reply)
+            self.assertEqual(ckpt.read_bytes(), b"GOOD" * 16)
+            self.assertFalse((state / runner.CHECKPOINT_TMP_NAME).exists())
+
+            def truncated(cmd):
+                (state / cmd.split()[3]).write_bytes(b"SHORT")
+                return "ok"
+
+            with self.assertRaisesRegex(RuntimeError, "size did not match"):
+                runner.save_checkpoint(state, flash, truncated)
+            self.assertEqual(ckpt.read_bytes(), b"GOOD" * 16)
+            self.assertFalse((state / runner.CHECKPOINT_TMP_NAME).exists())
+
+    def test_recover_flash_does_nothing_after_clean_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_timed(state / runner.FLASH_NAME, b"CLEAN123", 1000)
+            self.write_timed(state / runner.CHECKPOINT_NAME, b"CKPT9999", 2000)
+            (state / runner.CHECKPOINT_TMP_NAME).write_bytes(b"partial")
+            self.assertIsNone(runner.recover_flash(state, now=2005))
+            self.assertEqual((state / runner.FLASH_NAME).read_bytes(), b"CLEAN123")
+            self.assertFalse((state / runner.FLASH_BACKUP_NAME).exists())
+            self.assertFalse((state / runner.CHECKPOINT_TMP_NAME).exists())
+
+    def test_recover_flash_restores_newer_checkpoint_and_backs_up_old_flash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_timed(state / runner.FLASH_NAME, b"OLDFLASH", 1000)
+            self.write_timed(state / runner.CHECKPOINT_NAME, b"NEWCKPT!", 1050)
+            (state / runner.RUNNING_MARKER_NAME).write_text("2026-01-01T00:00:00Z\n")
+            note = runner.recover_flash(state, now=1054.2)
+            self.assertIn("restored flash.bin from flash.ckpt", note)
+            self.assertIn("4.2s old", note)
+            self.assertIn("flash.bin.bak", note)
+            self.assertEqual((state / runner.FLASH_NAME).read_bytes(), b"NEWCKPT!")
+            self.assertEqual((state / runner.FLASH_BACKUP_NAME).read_bytes(), b"OLDFLASH")
+            self.assertFalse((state / runner.RUNNING_MARKER_NAME).exists())
+
+    def test_recover_flash_keeps_newer_flash_when_checkpoint_is_older(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_timed(state / runner.CHECKPOINT_NAME, b"OLDCKPT!", 1000)
+            self.write_timed(state / runner.FLASH_NAME, b"NEWFLASH", 1010)
+            (state / runner.RUNNING_MARKER_NAME).write_text("running\n")
+            note = runner.recover_flash(state, now=1020)
+            self.assertIn("newer than flash.ckpt", note)
+            self.assertEqual((state / runner.FLASH_NAME).read_bytes(), b"NEWFLASH")
+            self.assertFalse((state / runner.FLASH_BACKUP_NAME).exists())
+            self.assertFalse((state / runner.RUNNING_MARKER_NAME).exists())
+
+    def test_recover_flash_handles_missing_checkpoint_missing_flash_and_size_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_timed(state / runner.FLASH_NAME, b"ORIGDATA", 1000)
+            (state / runner.RUNNING_MARKER_NAME).write_text("running\n")
+            note = runner.recover_flash(state, now=1010)
+            self.assertIn("no flash checkpoint", note)
+            self.assertEqual((state / runner.FLASH_NAME).read_bytes(), b"ORIGDATA")
+            self.assertFalse((state / runner.RUNNING_MARKER_NAME).exists())
+
+            # Size mismatch: do not overwrite valid flash.bin.
+            self.write_timed(state / runner.CHECKPOINT_NAME, b"BAD", 1020)
+            (state / runner.RUNNING_MARKER_NAME).write_text("running\n")
+            note = runner.recover_flash(state, now=1030)
+            self.assertIn("size does not match", note)
+            self.assertEqual((state / runner.FLASH_NAME).read_bytes(), b"ORIGDATA")
+            self.assertFalse((state / runner.FLASH_BACKUP_NAME).exists())
+
+            # Missing flash.bin with valid checkpoint: restore it without creating a backup.
+            (state / runner.FLASH_NAME).unlink()
+            self.write_timed(state / runner.CHECKPOINT_NAME, b"RECOVER!", 1040)
+            (state / runner.RUNNING_MARKER_NAME).write_text("running\n")
+            note = runner.recover_flash(state, now=1165)
+            self.assertIn("restored missing flash.bin", note)
+            self.assertIn("2m 5s old", note)
+            self.assertEqual((state / runner.FLASH_NAME).read_bytes(), b"RECOVER!")
+            self.assertFalse((state / runner.FLASH_BACKUP_NAME).exists())
+
+    def test_pdeathsig_command_and_format_age(self):
+        with patch.object(runner.sys, "platform", "linux"), \
+                patch.object(runner.shutil, "which", return_value="/usr/bin/setpriv"):
+            self.assertEqual(runner.pdeathsig_command(["esp-emu", "--chip", "esp32s3"]),
+                             ["/usr/bin/setpriv", "--pdeathsig", "INT", "--", "esp-emu", "--chip", "esp32s3"])
+        with patch.object(runner.sys, "platform", "linux"), \
+                patch.object(runner.shutil, "which", return_value=None):
+            self.assertEqual(runner.pdeathsig_command(["esp-emu"]), ["esp-emu"])
+        with patch.object(runner.sys, "platform", "darwin"):
+            self.assertEqual(runner.pdeathsig_command(["esp-emu"]), ["esp-emu"])
+        self.assertEqual(runner.format_age(3.24), "3.2s")
+        self.assertEqual(runner.format_age(125), "2m 5s")
+        self.assertEqual(runner.format_age(3720), "1h 2m")
+
+
 if __name__ == "__main__":
     unittest.main()

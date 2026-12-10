@@ -141,11 +141,18 @@ stays running after the route finishes. Type `reset` for a software reset,
 `help` for fault and board commands, or `quit` to save and exit. Ctrl+C,
 closing the terminal window and `kill` also save and exit.
 
-Never stop the runner with `kill -9` (or anything else that kills it outright).
-ESP-EMU keeps the firmware's flash writes in memory until it exits cleanly, so
-a forced kill loses everything the firmware wrote to flash in that run (boot
-and trip counters, trips and diagnostics on LittleFS), while the SD card keeps
-its writes. The two then disagree on the next run.
+If the runner itself is stopped with `kill -9` on Linux or WSL, the kernel
+sends `SIGINT` to the helper processes (`setpriv --pdeathsig INT`) so ESP-EMU
+still saves `flash.bin` cleanly and no helper stays running in the background;
+the board lock stays held until those helpers finish exiting. While ESP-EMU
+runs, the runner also saves a full flash checkpoint (`flash.ckpt`) every 5 wall
+seconds via ESP-EMU's `read-region` control command (written to a temporary
+file and renamed into place; change the interval with `--checkpoint-seconds` or
+`EMU_CHECKPOINT_SECONDS`, or pass `0` to disable). If ESP-EMU itself dies
+without a clean exit (`kill -9`, a crash, `wsl --shutdown`, host power loss),
+the next start detects the unclean exit, backs up the older `flash.bin` to
+`flash.bin.bak`, and restores from `flash.ckpt` so at most the last few seconds
+of flash writes are lost. A clean exit leaves `flash.bin` as ESP-EMU saved it.
 
 Add `--fast` to drive using the co-simulation clock. Host HTTP still depends
 on wall time, so accelerated runs may need additional time for upload retries.
@@ -162,6 +169,7 @@ The default state folder is `state/emu-01/`:
 | File or folder | Purpose |
 |---|---|
 | `flash.bin` | Saved flash, including NVS, boot/trip counters and LittleFS |
+| `flash.ckpt` | Periodic flash checkpoint; restored after an unclean exit (old image saved as `flash.bin.bak`) |
 | `sd.img` | Persistent 256 MiB FAT32 SD card |
 | `run.json` | Random local token, server port and diagnostics enrollment status |
 | `data/` | Local server output: trip GPX/JSON and diagnostics database |
@@ -203,6 +211,7 @@ Configuration for other installations:
 | `ESP_EMU` / `--esp-emu` | `~/esp-emu-1.5.0/esp-emu-1.5.0-x86_64-unknown-linux-gnu/esp-emu` |
 | `SERVER_PYTHON` / `--server-python` | `~/venv-mileage/bin/python` with ingest requirements installed |
 | `EMU_TOOLS_PYTHON` / `--tools-python` | `~/venv-emu-tools/bin/python` with `ziglang`; used after `CXX`, `g++`, `clang++` |
+| `EMU_CHECKPOINT_SECONDS` / `--checkpoint-seconds` | Wall seconds between flash checkpoints (default `5`; `0` disables) |
 
 Pass WSL/Linux paths to Python's options. In PowerShell, `-TrackerDir`
 accepts a Windows path and converts it; `-Distro` chooses another WSL
@@ -256,7 +265,11 @@ the same runner session.
   and flushes `flash.bin` only on clean `SIGINT` exit. `power cut` therefore
   halts the chip immediately via `SIGINT` (the firmware gets no shutdown
   warning) so every write already finished before the cut is preserved; it
-  cannot simulate a half-written flash page or torn SD sector.
+  cannot simulate a half-written flash page or torn SD sector. On a forced kill
+  of ESP-EMU, recovery uses the latest periodic `flash.ckpt` instead (losing at
+  most the last checkpoint interval of flash writes, while SD writes up to the
+  kill remain); a checkpoint taken while the firmware is mid-write acts like a
+  real power cut at that moment, which NVS and LittleFS are built to survive.
 - **A power cut leaves the clock running.** The simulated PCF8563 keeps its
   time through `power cut`, as if its backup supply held, so the firmware
   boots with a valid clock. A real cut of all power (battery disconnected and

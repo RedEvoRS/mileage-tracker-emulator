@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -28,6 +29,12 @@ DEFAULT_ROUTE = ROOT / "routes/quick_trip.route"
 FQBN = "esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashSize=8M,PSRAM=enabled"
 SSID, SSID_OFF, PASSWORD = "emu-wifi", "emu-wifi-off", "emu-wifi-pass"
 WRONG_TOKEN = "emu-wrong-token"
+FLASH_NAME = "flash.bin"
+CHECKPOINT_NAME = "flash.ckpt"
+CHECKPOINT_TMP_NAME = "flash.ckpt.tmp"
+FLASH_BACKUP_NAME = "flash.bin.bak"
+RUNNING_MARKER_NAME = "flash.running"
+DEFAULT_CHECKPOINT_SECONDS = 5.0
 BOARD_COMMANDS = frozenset({"usb", "boot", "battery", "battery-mv", "die", "air", "rtc"})
 SERVER = """
 import json, os, sys
@@ -201,6 +208,102 @@ def install_firmware(merged, flash):
     temporary.replace(flash)
 
 
+def format_age(seconds):
+    seconds = max(0.0, float(seconds))
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, rem = divmod(int(round(seconds)), 60)
+    if minutes < 60:
+        return f"{minutes}m {rem}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes}m"
+
+
+def save_checkpoint(state, flash, emu_control):
+    """Snapshot running flash via ESP-EMU read-region into flash.ckpt atomically."""
+    size = flash.stat().st_size
+    if size <= 0:
+        raise RuntimeError(f"{FLASH_NAME} is empty")
+    tmp = state / CHECKPOINT_TMP_NAME
+    target = state / CHECKPOINT_NAME
+    tmp.unlink(missing_ok=True)
+    try:
+        # Pass a relative filename (ESP-EMU runs with cwd=state) so spaces in
+        # parent directories do not break ESP-EMU's whitespace-split control channel.
+        reply = emu_control(f"read-region 0 {size} {tmp.name}")
+        if not reply.startswith("ok"):
+            raise RuntimeError(reply or "no reply from ESP-EMU")
+        if not tmp.is_file() or tmp.stat().st_size != size:
+            raise RuntimeError(f"checkpoint size did not match {FLASH_NAME}")
+        tmp.replace(target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def recover_flash(state, *, now=None):
+    """Restore flash.bin from flash.ckpt if the previous run ended uncleanly."""
+    for leftover in (CHECKPOINT_TMP_NAME, f"{FLASH_NAME}.tmp", f"{FLASH_BACKUP_NAME}.tmp"):
+        (state / leftover).unlink(missing_ok=True)
+    marker = state / RUNNING_MARKER_NAME
+    if not marker.exists():
+        return None
+    flash = state / FLASH_NAME
+    checkpoint = state / CHECKPOINT_NAME
+    backup = state / FLASH_BACKUP_NAME
+    flash_stat = flash.stat() if flash.is_file() else None
+    has_flash = bool(flash_stat and flash_stat.st_size > 0)
+    if not checkpoint.is_file() or checkpoint.stat().st_size == 0:
+        marker.unlink(missing_ok=True)
+        action = f"keeping {FLASH_NAME}" if has_flash else "starting from built firmware"
+        return f"Previous run ended uncleanly, but no flash checkpoint was found; {action}."
+    ckpt_stat = checkpoint.stat()
+    if has_flash:
+        if ckpt_stat.st_mtime_ns <= flash_stat.st_mtime_ns:
+            marker.unlink(missing_ok=True)
+            return f"Previous run ended uncleanly, but {FLASH_NAME} is newer than {CHECKPOINT_NAME}; keeping {FLASH_NAME}."
+        if ckpt_stat.st_size != flash_stat.st_size:
+            marker.unlink(missing_ok=True)
+            return (f"Previous run ended uncleanly, but {CHECKPOINT_NAME} size does not match {FLASH_NAME}; "
+                    f"keeping {FLASH_NAME}.")
+        backup_tmp = state / f"{FLASH_BACKUP_NAME}.tmp"
+        shutil.copy2(flash, backup_tmp)
+        backup_tmp.replace(backup)
+    flash_tmp = state / f"{FLASH_NAME}.tmp"
+    shutil.copyfile(checkpoint, flash_tmp)
+    flash_tmp.replace(flash)
+    marker.unlink(missing_ok=True)
+    age = format_age((time.time() if now is None else now) - ckpt_stat.st_mtime)
+    if has_flash:
+        return (f"Previous run ended uncleanly; restored {FLASH_NAME} from {CHECKPOINT_NAME} "
+                f"({age} old; old {FLASH_NAME} backed up to {FLASH_BACKUP_NAME}).")
+    return f"Previous run ended uncleanly; restored missing {FLASH_NAME} from {CHECKPOINT_NAME} ({age} old)."
+
+
+def pdeathsig_command(command):
+    """Ask Linux to send SIGINT to a helper if the runner dies abruptly."""
+    if sys.platform.startswith("linux"):
+        setpriv = shutil.which("setpriv")
+        if setpriv:
+            return [setpriv, "--pdeathsig", "INT", "--", *command]
+    return list(command)
+
+
+def acquire_board_lock(lock_file, wait_seconds=3.0):
+    """Acquire the per-board lock, waiting briefly for dying helpers to finish saving."""
+    import fcntl
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def stop(process):
     if process and process.poll() is None:
         process.send_signal(signal.SIGINT)
@@ -239,23 +342,27 @@ def stop_on_signals():
         signal.signal(number, interrupt)
 
 
-def send_command(port, command):
-    with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+def send_command(port, command, timeout=2):
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
         sock.sendall(command.encode("utf-8") + b"\n")
         return sock.makefile().readline().strip()
 
 
 class Session:
-    def __init__(self, state, token):
+    def __init__(self, state, token, lock_fd=None):
         self.events = queue.Queue()
         self.processes = []
         self.readers = []
         self.token = token
+        self.lock_fd = lock_fd
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
         self.log = (state / "logs" / f"{stamp}.log").open("a", encoding="utf-8")
 
     def start(self, name, command, **kwargs):
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        # Must be called from the main thread: PR_SET_PDEATHSIG tracks the spawning thread.
+        if self.lock_fd is not None and os.name != "nt":
+            kwargs["pass_fds"] = (*kwargs.get("pass_fds", ()), self.lock_fd)
+        process = subprocess.Popen(pdeathsig_command(command), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    text=True, bufsize=1, start_new_session=True, **kwargs)
         self.processes.append(process)
 
@@ -527,25 +634,25 @@ class Controller:
         return f"error unknown command: {head} (type 'help' for commands)"
 
 
-def run(args, state, config, merged, elf):
-    data, flash = state / "data", state / "flash.bin"
-    install_firmware(merged, flash)
+def run(args, state, config, merged, elf, lock_fd=None):
+    data, flash, marker = state / "data", state / FLASH_NAME, state / RUNNING_MARKER_NAME
     sd = state / "sd.img"
-    if not sd.exists():
-        subprocess.run([sys.executable, str(ROOT / "esp-emu/mkfat32.py"), "create",
-                        str(sd), "--size-mib", "256"], check=True)
-    data.mkdir(exist_ok=True)
     ports = set()
     while len(ports) < 5:
         candidate = free_port()
         if candidate != config["port"]:
             ports.add(candidate)
     uart, control, cosim, board_control, gps_control = sorted(ports)
-    session = Session(state, config["token"])
+    session = Session(state, config["token"], lock_fd=lock_fd)
     server = board = emu = gps = None
-    previous = set(data.rglob("*.gpx"))
-    start = time.monotonic()
+    next_checkpoint = 0.0
     uploaded_at = None
+
+    def mark_running():
+        marker.write_text(f"{datetime.now(timezone.utc).isoformat(timespec='milliseconds')}\n", encoding="utf-8")
+
+    def clear_running():
+        marker.unlink(missing_ok=True)
 
     def start_server(token_ok=True, error_status=0):
         nonlocal server
@@ -573,18 +680,33 @@ def run(args, state, config, merged, elf):
         nonlocal emu, gps
         old_emu, old_gps = emu, gps
         emu = gps = None
+        emu_clean = False
         try:
-            session.stop_process(old_emu)
+            if old_emu is not None:
+                was_alive = old_emu.poll() is None
+                session.stop_process(old_emu)
+                emu_clean = was_alive and old_emu.returncode == 0
         finally:
-            session.stop_process(old_gps)
+            try:
+                if emu_clean:
+                    clear_running()
+            finally:
+                session.stop_process(old_gps)
 
     def boot():
+        nonlocal next_checkpoint
         gps_process = session.start("gps", gps_command(args, state, uart, cosim, gps_control,
                                                        controller.gps_state))
-        emu_process = session.start("serial", emu_command(args, state, flash, elf, sd, uart, control,
-                                                          cosim, sd_inserted=controller.sd_inserted,
-                                                          wifi_on=controller.wifi_on),
-                                    stdin=subprocess.DEVNULL)
+        mark_running()
+        try:
+            emu_process = session.start("serial", emu_command(args, state, flash, elf, sd, uart, control,
+                                                              cosim, sd_inserted=controller.sd_inserted,
+                                                              wifi_on=controller.wifi_on),
+                                        cwd=str(state), stdin=subprocess.DEVNULL)
+        except Exception:
+            clear_running()
+            raise
+        next_checkpoint = time.monotonic() + args.checkpoint_seconds
         return emu_process, gps_process
 
     def do_power_cut():
@@ -607,6 +729,16 @@ def run(args, state, config, merged, elf):
     )
 
     try:
+        recovery_note = recover_flash(state)
+        if recovery_note:
+            session.write("runner", recovery_note)
+        install_firmware(merged, flash)
+        if not sd.exists():
+            subprocess.run([sys.executable, str(ROOT / "esp-emu/mkfat32.py"), "create",
+                            str(sd), "--size-mib", "256"], check=True)
+        data.mkdir(exist_ok=True)
+        previous = set(data.rglob("*.gpx"))
+        start = time.monotonic()
         start_server()
         print(f"Local ingest ready: http://{address(config['port'])}; trips: {data}", flush=True)
         if args.board_sim:
@@ -653,6 +785,13 @@ def run(args, state, config, merged, elf):
                 raise RuntimeError(f"ESP-EMU exited ({emu.returncode}); see the run log")
             if gps and gps.poll() not in (None, 0):
                 raise RuntimeError("GPS process failed; see the run log")
+            if emu and args.checkpoint_seconds > 0 and time.monotonic() >= next_checkpoint:
+                try:
+                    save_checkpoint(state, flash, lambda cmd: send_command(control, cmd, timeout=10))
+                except (OSError, RuntimeError) as error:
+                    if emu.poll() is None:
+                        session.write("runner", f"Flash checkpoint failed: {error}")
+                next_checkpoint = time.monotonic() + args.checkpoint_seconds
             complete = [p for p in set(data.rglob("*.gpx")) - previous if p.with_suffix(".json").is_file()]
             if args.until_upload and complete and enrolled(data):
                 uploaded_at = uploaded_at or time.monotonic()
@@ -663,7 +802,10 @@ def run(args, state, config, merged, elf):
                 raise RuntimeError("Run timeout reached before quit/upload completion")
     finally:
         try:
-            session.close()
+            try:
+                stop_chip()
+            finally:
+                session.close()
         finally:
             if enrolled(data):
                 config["enrolled"] = True
@@ -683,12 +825,17 @@ def main():
     parser.add_argument("--board-sim", action="store_true", help="Use board_sim.py instead of fixed board.json")
     parser.add_argument("--until-upload", action="store_true", help="Exit after a new GPX+JSON and diagnostics snapshot")
     parser.add_argument("--timeout", type=float, default=0, help="Wall seconds; 0 keeps running until quit")
+    parser.add_argument("--checkpoint-seconds", type=float,
+                        default=os.environ.get("EMU_CHECKPOINT_SECONDS", str(int(DEFAULT_CHECKPOINT_SECONDS))),
+                        help="Wall seconds between flash checkpoints; 0 disables (default: 5)")
     parser.add_argument("--arduino-cli", default=os.environ.get("ARDUINO_CLI", "arduino-cli"))
     parser.add_argument("--server-python", type=Path, default=os.environ.get("SERVER_PYTHON", Path.home() / "venv-mileage/bin/python"))
     parser.add_argument("--esp-emu", type=Path, default=os.environ.get("ESP_EMU", Path.home() / "esp-emu-1.5.0/esp-emu-1.5.0-x86_64-unknown-linux-gnu/esp-emu"))
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", args.board):
         parser.error("--board must use 1-32 lowercase letters, digits, underscores or hyphens")
+    if not math.isfinite(args.checkpoint_seconds) or args.checkpoint_seconds < 0:
+        parser.error("--checkpoint-seconds must be 0 or greater")
     if args.board_sim and not (ROOT / "esp-emu/board_sim.py").is_file():
         parser.error("board_sim.py is not installed yet")
     args.tracker_dir = args.tracker_dir.expanduser().resolve()
@@ -706,13 +853,12 @@ def main():
             parser.error("Set ARDUINO_CLI or --arduino-cli to the compiler executable")
     state = ROOT / "state" / args.board
     # Lock outside the deletable state tree: two sessions must never share flash.
-    import fcntl
     state.parent.mkdir(exist_ok=True)
     with (state.parent / f".{args.board}.lock").open("w") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquire_board_lock(lock)
         except BlockingIOError:
-            parser.error("This board is already running; choose another --board")
+            parser.error("This board is already running (or an earlier helper is still exiting); choose another --board")
         if state.is_symlink() or (ROOT / "build" / args.board).is_symlink():
             parser.error("State/build board folders must not be symlinks")
         if args.fresh and state.exists():
@@ -736,7 +882,7 @@ def main():
         gps_module = runpy.run_path(str(ROOT / "esp-emu/gps_sim.py"))
         args.gps_library = gps_module["build_library"](args.tools_python)
         merged, elf = build(args, config)
-        run(args, state, config, merged, elf)
+        run(args, state, config, merged, elf, lock_fd=lock.fileno())
     return 0
 
 
