@@ -2,6 +2,7 @@
 
 import importlib.util
 import argparse
+import os
 from pathlib import Path
 import struct
 import tempfile
@@ -80,6 +81,7 @@ class RunnerTests(unittest.TestCase):
                 runner.install_firmware(merged, flash)
             self.assertEqual(flash.read_bytes(), saved)
 
+    @unittest.skipIf(os.name == "nt", "run.py runs in WSL or Linux; its board lock uses fcntl")
     def test_fresh_requires_confirmation_before_deletion(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
