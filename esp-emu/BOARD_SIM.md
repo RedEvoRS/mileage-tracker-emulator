@@ -1,6 +1,6 @@
 # Supreme board co-simulation
 
-`board_sim.py` supplies the power chip, backup clock and air thermometer while
+`board_sim.py` supplies the power chip, backup clock, air thermometer and OLED while
 ESP-EMU runs the real Stage 4 firmware. It uses Python 3's standard library and
 opens TCP sockets only. Register tests run on Windows or Linux without ESP-EMU.
 
@@ -24,12 +24,13 @@ Run ESP-EMU with `--cosim-tcp 127.0.0.1:<cosim-port>` and **omit
 | AXP2101 | I2C 1 / 0x34 | 41 / 42 |
 | PCF8563 | I2C 1 / 0x51 | 41 / 42 |
 | BME280 | I2C 0 / 0x77 | 18 / 17 |
-| OLED placeholder | I2C 0 / 0x3c | 18 / 17 |
+| SH1106 OLED | I2C 0 / 0x3c | 18 / 17 |
 
-GPIO 40 is also claimed as a driven input, and EN is claimed for startup and
-power-off. The OLED entry ACKs writes so the
-firmware can boot; it does not draw anything. A future OLED consumer must
-replace this claim. Once a part claims a bus, unclaimed addresses on that bus
+GPIO 40 (PMU IRQ) and GPIO 0 (BOOT) are driven inputs, and EN is claimed for
+startup and power-off. The OLED decoder publishes `oled.txt` and `oled.png`
+beside the board state. Run `python esp-emu/oled_view.py <state-directory>`
+to watch the display; see [the OLED guide](../world/OLED.md).
+Once a part claims a bus, unclaimed addresses on that bus
 NACK and ESP-EMU's built-in register files no longer answer there.
 
 The board retries connection every 200 ms. An ESP-EMU disconnect saves state
@@ -74,6 +75,7 @@ connection. These unauthenticated sockets are intended for a local runner.
 |---|---|
 | `usb on` / `usb off` | Change VBUS presence; latch insert/remove IRQ |
 | `power short` / `power long` | Latch POWER short/long IRQ while on |
+| `boot hold` / `boot release` | Drive GPIO 0 low/high; hold is refused while off |
 | `battery <percent>` | Set 0..100 percent; crossing configured warning levels latches IRQs |
 | `battery-mv <mV>` | Set battery voltage, 2500..4500 mV; independent of percent |
 | `die <C>` | Set PMU die temperature, -40..125 C |
@@ -115,6 +117,12 @@ USB removal alone does not immediately power off idle firmware: Stage 4 waits
 its normal ten-minute battery-idle interval. A POWER long press requests the
 firmware's normal shutdown path. A simulated button event is an IRQ, rather
 than a forced emulator reset or a forced cut of power.
+
+To toggle debug mode, `boot hold`, wait at least 40 ms of emulated time for
+the firmware debounce, `power short`, then `boot release`. BOOT is released
+automatically before board-driven EN transitions, on chip reset, on an
+external EN-low notification and at power-off. It cannot stay held into the
+next boot. POWER short without BOOT requests the production status card.
 
 ## Clock and GPS integration
 
@@ -167,8 +175,7 @@ Every I2C `BusRequest`, including probes and write-only requests, gets a
 `BusReply` with the correlation ID and `BUS_OP_I2C`. Read continuations retain
 the device's register pointer. Firmware waits for the reply without emulated
 time advancing. `GpioDrive` sets GPIO 40 low while any enabled PMU IRQ is
-latched; W1C clearing releases it. GPIO 0 can use the same upstream mechanism,
-but this board model does not claim or control BOOT yet.
+latched; W1C clearing releases it. The same mechanism drives GPIO 0 for BOOT.
 
 There is no stop-process message in this co-simulation contract. A clock
 holder can withhold grants to pause progress. This model uses EN to hold the
