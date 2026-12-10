@@ -31,6 +31,13 @@ The parts of the board outside the chip are simulated by this project:
 the firmware sends to the display into a picture (terminal view or PNG). It
 isn't connected to ESP-EMU yet.
 
+`world/gps_receiver.*` is a fuller model of the MAX-M10S than `gps_sim.py`.
+It follows route files in `routes/` (drives, turns and parks from a
+whole-degree starting point), answers the firmware's configuration messages,
+reports antenna status, and paces its output at the real 9,600-baud UART
+speed. Its tests check the distance it drives against the real TinyGPSPlus
+library. It isn't connected to ESP-EMU yet; see the GPS issue.
+
 ## What it can't tell you
 
 - **Real-world hardware:** GPS reception, antenna problems, power draw, battery
@@ -79,7 +86,8 @@ uploading it. A one-command runner is planned; see the open issues.
 
 ```
 esp-emu/       ESP-EMU board config and the GPS and SD card helpers
-world/         Models of board parts (OLED controller)
+world/         Models of board parts (OLED controller, GPS receiver)
+routes/        Route files for the GPS receiver model
 tests/         Tests for the models (run locally)
 docs/          The ESP-EMU trial report and how-to
 tools/         check_pii.py: personal-information scan, run before every push

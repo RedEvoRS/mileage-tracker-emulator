@@ -1,0 +1,35 @@
+# Synthetic ~10-minute town drive ending with a 6-minute park.
+# Uses a whole-degree origin only (no decimal coordinates).
+origin 45 -93 260
+
+# Initial idle before pulling out
+park 5
+
+# Neighborhood street north, then right onto main avenue east
+drive 0 350m 25
+turn 90 20 15
+drive 90 1400m 35
+
+# Red light stop
+park 25
+
+# Continue east, then left onto northbound arterial
+drive 90 1200m 35
+turn -90 25 15
+drive 0 1800m 40
+
+# Gentle right curve onto northeast diagonal
+turn 45 120 30
+drive 45 1100m 35
+
+# Traffic stop before turning southeast
+park 30
+turn 90 20 15
+drive 135 1200m 30
+
+# Turn east onto side street into destination lot
+turn -45 25 15
+drive 90 350m 20
+
+# Six-minute park (exceeds the firmware's 5-minute trip cooldown)
+park 360

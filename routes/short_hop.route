@@ -1,0 +1,11 @@
+# Synthetic ~2-minute short neighborhood hop.
+# Uses a whole-degree origin only (no decimal coordinates).
+origin 45 -93 260
+
+park 5
+drive 90 400m 25
+turn 90 20 15
+drive 180 450m 30
+turn -90 20 15
+drive 90 150m 20
+park 5

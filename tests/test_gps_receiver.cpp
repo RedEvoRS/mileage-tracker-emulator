@@ -1,0 +1,799 @@
+// Host unit tests for world/gps_receiver.{h,cpp} using real
+// TinyGPSPlus 1.0.3 and the Stage 4 firmware's pure GPS parser headers.
+#include "gps_receiver.h"
+
+#include <TinyGPS++.h>
+#include "debug_gsv.h"
+#include "debug_rf.h"
+#include "gps_antenna.h"
+#include "gps_utc.h"
+
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+static uint32_t g_testMillis = 0;
+uint32_t millis() { return g_testMillis; }
+
+namespace {
+
+using namespace emu;
+
+constexpr int64_t kBaseUtcMs = 1776177000000LL; // 2026-04-14T14:30:00Z
+
+std::vector<uint8_t> buildUbx(uint8_t cls, uint8_t id, const std::vector<uint8_t>& p) {
+    std::vector<uint8_t> f;
+    f.reserve(p.size() + 8);
+    f.push_back(0xB5); f.push_back(0x62);
+    f.push_back(cls); f.push_back(id);
+    f.push_back(static_cast<uint8_t>(p.size() & 0xFF));
+    f.push_back(static_cast<uint8_t>(p.size() >> 8));
+    f.insert(f.end(), p.begin(), p.end());
+    uint8_t a = 0, b = 0;
+    for (size_t i = 2; i < f.size(); ++i) {
+        a = static_cast<uint8_t>(a + f[i]);
+        b = static_cast<uint8_t>(b + a);
+    }
+    f.push_back(a); f.push_back(b);
+    return f;
+}
+
+// Exact 52-byte CFG-VALSET sent by 04_trip_logger.ino::sendGpsConfigCommand().
+std::vector<uint8_t> sketchValset() {
+    return buildUbx(0x06, 0x8A, {
+        0x00, 0x01, 0x00, 0x00,
+        0xCA, 0x00, 0x91, 0x20, 0, // GLL off
+        0xC0, 0x00, 0x91, 0x20, 0, // GSA off
+        0xB1, 0x00, 0x91, 0x20, 0, // VTG off
+        0xC5, 0x00, 0x91, 0x20, 5, // GSV every 5 epochs
+        0xAC, 0x00, 0x91, 0x20, 1, // RMC every epoch
+        0xBB, 0x00, 0x91, 0x20, 1, // GGA every epoch
+        0x07, 0x00, 0x91, 0x20, 1, // NAV-PVT every epoch
+        0x21, 0x00, 0x11, 0x20, 4, // DYNMODEL = automotive
+    });
+}
+
+struct UbxPacket {
+    uint8_t cls = 0, id = 0;
+    std::vector<uint8_t> payload;
+};
+
+// Strict byte-level stream verifier: every byte must belong to either a
+// checksum-valid UBX frame or a checksum-valid NMEA sentence ending in CRLF.
+struct StreamVerifier {
+    enum class Mode { Idle, Nmea, Ubx } mode = Mode::Idle;
+    std::string curNmea;
+    std::vector<uint8_t> curUbx;
+    uint16_t ubxLen = 0;
+
+    std::vector<std::string> nmeaLines;
+    std::vector<UbxPacket> ubxPackets;
+    std::map<std::string, int> nmeaCounts;
+    int badNmea = 0, badUbx = 0, strayBytes = 0;
+
+    static bool verifyNmea(const std::string& line) {
+        if (line.size() < 6 || line[0] != '$') return false;
+        const size_t star = line.find('*');
+        if (star == std::string::npos || star + 3 != line.size()) return false;
+        uint8_t sum = 0;
+        for (size_t i = 1; i < star; ++i) sum ^= static_cast<uint8_t>(line[i]);
+        char expected[4];
+        std::snprintf(expected, sizeof(expected), "%02X", static_cast<unsigned>(sum) & 0xFFU);
+        return line[star + 1] == expected[0] && line[star + 2] == expected[1];
+    }
+
+    void feed(const uint8_t* data, size_t n) {
+        for (size_t i = 0; i < n; ++i) feedByte(data[i]);
+    }
+
+    void feedByte(uint8_t c) {
+        if (mode == Mode::Idle) {
+            if (c == '$') {
+                mode = Mode::Nmea;
+                curNmea.assign(1, '$');
+            } else if (c == 0xB5) {
+                mode = Mode::Ubx;
+                curUbx.assign(1, 0xB5);
+                ubxLen = 0;
+            } else {
+                ++strayBytes;
+            }
+            return;
+        }
+        if (mode == Mode::Nmea) {
+            if (c == '\n') {
+                if (!curNmea.empty() && curNmea.back() == '\r') curNmea.pop_back();
+                if (verifyNmea(curNmea)) {
+                    const size_t comma = curNmea.find(',');
+                    if (comma != std::string::npos && comma > 1) {
+                        nmeaCounts[curNmea.substr(1, comma - 1)]++;
+                    }
+                    nmeaLines.push_back(curNmea);
+                } else {
+                    ++badNmea;
+                }
+                curNmea.clear();
+                mode = Mode::Idle;
+            } else {
+                curNmea.push_back(static_cast<char>(c));
+            }
+            return;
+        }
+        // Mode::Ubx
+        curUbx.push_back(c);
+        if (curUbx.size() == 2 && c != 0x62) { ++badUbx; curUbx.clear(); mode = Mode::Idle; return; }
+        if (curUbx.size() == 6) {
+            ubxLen = static_cast<uint16_t>(curUbx[4] | (static_cast<uint16_t>(curUbx[5]) << 8));
+        }
+        if (curUbx.size() >= 6 && curUbx.size() == static_cast<size_t>(ubxLen) + 8) {
+            uint8_t a = 0, b = 0;
+            for (size_t i = 2; i < curUbx.size() - 2; ++i) {
+                a = static_cast<uint8_t>(a + curUbx[i]);
+                b = static_cast<uint8_t>(b + a);
+            }
+            if (a == curUbx[curUbx.size() - 2] && b == curUbx[curUbx.size() - 1]) {
+                UbxPacket pkt;
+                pkt.cls = curUbx[2];
+                pkt.id = curUbx[3];
+                pkt.payload.assign(curUbx.begin() + 6, curUbx.end() - 2);
+                ubxPackets.push_back(std::move(pkt));
+            } else {
+                ++badUbx;
+            }
+            curUbx.clear();
+            mode = Mode::Idle;
+        }
+    }
+
+    bool clean() const {
+        return mode == Mode::Idle && badNmea == 0 && badUbx == 0 && strayBytes == 0;
+    }
+};
+
+uint32_t readLe32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint16_t readLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+void drainAt(GpsReceiver& rx, const WorldClock& now, StreamVerifier& sv) {
+    uint8_t buf[256];
+    for (;;) {
+        const size_t n = rx.toFirmware(buf, sizeof(buf), now);
+        if (n == 0) break;
+        sv.feed(buf, n);
+    }
+}
+
+void testRouteParsingAndKinematics() {
+    std::string err;
+    GpsRoute r;
+
+    // Validation failures
+    assert(!GpsRoute::parse("park 10\n", r, err));
+    assert(!GpsRoute::parse("origin 45.1 -93\n", r, err));       // decimal origin forbidden
+    assert(!GpsRoute::parse("origin 45 -93.2\n", r, err));       // decimal origin forbidden
+    assert(!GpsRoute::parse("origin 91 -93\n", r, err));         // out of range
+    assert(!GpsRoute::parse("origin 45 -93\norigin 45 -93\n", r, err));
+    assert(!GpsRoute::parse("origin 45 -93\npark 0\n", r, err));
+    assert(!GpsRoute::parse("origin 45 -93\ndrive 90 -5 25\n", r, err));
+    assert(!GpsRoute::parse("origin 45 -93\nturn 0 20 15\n", r, err));
+    assert(!GpsRoute::parse("origin 45 -93\nbogus 1 2\n", r, err));
+
+    // Valid route with smooth accel/brake and unit suffixes
+    const std::string text =
+        "# Sample route\n"
+        "origin 45 -93 260\n"
+        "park 2\n"
+        "drive 0 0.5mi 35mph\n"
+        "turn 90 25m 15\n"
+        "drive 90 0.5km 30\n"
+        "park 3\n";
+    assert(GpsRoute::parse(text, r, err));
+    assert(err.empty());
+    const double expectedDist = 0.5 * 1609.344 + (3.14159265358979323846 / 2.0) * 25.0 + 500.0;
+    assert(std::fabs(r.distanceM() - expectedDist) < 0.01);
+    assert(r.at(0).speedMps == 0.0);
+    assert(r.at(r.durationMs()).speedMps == 0.0);
+    assert(r.at(r.durationMs() + 60000).speedMps == 0.0);
+
+    // Verify bounded acceleration/braking (no 0->35 mph jumps)
+    double prevV = 0.0;
+    for (uint64_t ms = 0; ms <= r.durationMs(); ms += 500) {
+        const auto s = r.at(ms);
+        const double dv = std::fabs(s.speedMps - prevV);
+        assert(dv <= 1.35); // <= 2.5 m/s^2 * 0.5 s + rounding margin
+        prevV = s.speedMps;
+    }
+    std::puts("PASS: route parsing and kinematics");
+}
+
+void testDefaultsBootAndTimeToFix() {
+    GpsReceiver rx;
+    GpsSettings s;
+    s.timeToFixMs = 3000;
+    rx.apply(s, {0, kBaseUtcMs});
+
+    StreamVerifier sv;
+    for (uint64_t ms = 10; ms <= 5950; ms += 10) {
+        drainAt(rx, {ms, kBaseUtcMs + static_cast<int64_t>(ms)}, sv);
+    }
+    assert(sv.clean());
+    // Boot TXT lines present
+    assert(sv.nmeaCounts["GNTXT"] >= 3);
+    // All default MAX-M10S NMEA types present, NMEA 4.x talkers, NO NAV-PVT
+    assert(sv.nmeaCounts["GNRMC"] == 5);
+    assert(sv.nmeaCounts["GNGGA"] == 5);
+    assert(sv.nmeaCounts["GNVTG"] == 5);
+    assert(sv.nmeaCounts["GNGLL"] == 5);
+    assert(sv.nmeaCounts["GNGSA"] == 20); // 4 constellations * 5 epochs
+    assert(sv.nmeaCounts["GPGSV"] == 10); // 2 msgs * 5 epochs
+    assert(sv.nmeaCounts["GLGSV"] == 5);
+    assert(sv.nmeaCounts["GAGSV"] == 5);
+    assert(sv.nmeaCounts["GBGSV"] == 5);
+    assert(sv.ubxPackets.empty());
+
+    // First 2 epochs (monoMs 1000, 2000 < 3000) have no fix ('V'); epochs 3..5 have fix ('A')
+    int rmcIdx = 0;
+    for (const auto& line : sv.nmeaLines) {
+        if (line.rfind("$GNRMC,", 0) != 0) continue;
+        const size_t c1 = line.find(',', 7);
+        assert(c1 != std::string::npos && c1 + 1 < line.size());
+        const char status = line[c1 + 1];
+        assert(status == (rmcIdx < 2 ? 'V' : 'A'));
+        ++rmcIdx;
+    }
+    assert(rmcIdx == 5);
+
+    // Cold start delay (33 s)
+    GpsReceiver cold;
+    GpsSettings cs;
+    cs.timeToFixMs = 33000;
+    cold.apply(cs, {0, kBaseUtcMs});
+    StreamVerifier csv;
+    for (uint64_t ms = 100; ms <= 35950; ms += 50) {
+        drainAt(cold, {ms, kBaseUtcMs + static_cast<int64_t>(ms)}, csv);
+    }
+    assert(csv.clean());
+    int rmcBefore = 0, rmcFix = 0, idx = 0;
+    for (const auto& line : csv.nmeaLines) {
+        if (line.rfind("$GNRMC,", 0) != 0) continue;
+        const size_t c1 = line.find(',', 7);
+        const char status = line[c1 + 1];
+        if (idx < 32) { assert(status == 'V'); ++rmcBefore; }
+        else { assert(status == 'A'); ++rmcFix; }
+        ++idx;
+    }
+    assert(rmcBefore == 32 && rmcFix >= 3);
+    std::puts("PASS: default output, boot TXT, and hot/cold time-to-fix");
+}
+
+void testValsetAckNakSilentAndRates() {
+    const auto valset = sketchValset();
+    assert(valset.size() == 52);
+
+    // 1) Silent mode: no reply, defaults unchanged
+    {
+        GpsReceiver rx;
+        GpsSettings s; s.ackMode = GpsAckMode::Silent;
+        rx.apply(s, {0, kBaseUtcMs});
+        StreamVerifier sv;
+        rx.fromFirmware(valset.data(), valset.size(), {500, kBaseUtcMs + 500});
+        for (uint64_t ms = 500; ms <= 3950; ms += 25) {
+            drainAt(rx, {ms, kBaseUtcMs + static_cast<int64_t>(ms)}, sv);
+        }
+        assert(sv.clean());
+        assert(sv.ubxPackets.empty());
+        assert(rx.dynamicModel() == 0);
+        assert(sv.nmeaCounts["GNGLL"] == 3 && sv.nmeaCounts["GNVTG"] == 3);
+    }
+
+    // 2) NAK mode: ACK-NAK (05 00, payload 06 8A), defaults unchanged
+    {
+        GpsReceiver rx;
+        GpsSettings s; s.ackMode = GpsAckMode::Nak;
+        rx.apply(s, {0, kBaseUtcMs});
+        StreamVerifier sv;
+        rx.fromFirmware(valset.data(), valset.size(), {500, kBaseUtcMs + 500});
+        for (uint64_t ms = 500; ms <= 3950; ms += 25) {
+            drainAt(rx, {ms, kBaseUtcMs + static_cast<int64_t>(ms)}, sv);
+        }
+        assert(sv.clean());
+        assert(sv.ubxPackets.size() == 1);
+        assert(sv.ubxPackets[0].cls == 0x05 && sv.ubxPackets[0].id == 0x00);
+        assert(sv.ubxPackets[0].payload == std::vector<uint8_t>({0x06, 0x8A}));
+        assert(rx.dynamicModel() == 0);
+        assert(sv.nmeaCounts["GNGLL"] == 3);
+    }
+
+    // 3) Bad checksum ignored + Ack mode applies configured rates & automotive model
+    {
+        GpsReceiver rx;
+        GpsSettings s; s.ackMode = GpsAckMode::Ack;
+        rx.apply(s, {0, kBaseUtcMs});
+        StreamVerifier sv;
+
+        auto corrupt = valset;
+        corrupt.back() ^= 1;
+        rx.fromFirmware(corrupt.data(), corrupt.size(), {200, kBaseUtcMs + 200});
+        drainAt(rx, {400, kBaseUtcMs + 400}, sv);
+        assert(sv.ubxPackets.empty() && rx.dynamicModel() == 0);
+
+        // Malformed VALSET (truncated key) -> ACK-NAK, no change
+        auto malformed = buildUbx(0x06, 0x8A, {0x00, 0x01, 0x00, 0x00, 0xAC, 0x00});
+        rx.fromFirmware(malformed.data(), malformed.size(), {420, kBaseUtcMs + 420});
+        for (uint64_t ms = 420; ms <= 490; ms += 10) {
+            drainAt(rx, {ms, kBaseUtcMs + static_cast<int64_t>(ms)}, sv);
+        }
+        assert(sv.ubxPackets.size() == 1 && sv.ubxPackets[0].cls == 0x05 && sv.ubxPackets[0].id == 0x00);
+        assert(rx.dynamicModel() == 0);
+
+        // Valid VALSET preceded by noise + repeated 0xB5 sync byte, fed 1 byte at a time
+        const uint8_t noise[] = {0x00, 0xFF, 0xB5, 0xB5};
+        rx.fromFirmware(noise, sizeof(noise), {495, kBaseUtcMs + 495});
+        for (size_t i = 0; i < valset.size(); ++i) {
+            rx.fromFirmware(&valset[i], 1, {500, kBaseUtcMs + 500});
+        }
+        for (uint64_t ms = 500; ms <= 900; ms += 10) {
+            drainAt(rx, {ms, kBaseUtcMs + static_cast<int64_t>(ms)}, sv);
+        }
+        assert(sv.ubxPackets.size() == 2 && sv.ubxPackets[1].cls == 0x05 && sv.ubxPackets[1].id == 0x01);
+        assert(sv.ubxPackets[1].payload == std::vector<uint8_t>({0x06, 0x8A}));
+        assert(rx.dynamicModel() == 4);
+
+        // Observe 15 configured epochs (1000..15000 ms)
+        StreamVerifier post;
+        for (uint64_t ms = 910; ms <= 15900; ms += 10) {
+            drainAt(rx, {ms, kBaseUtcMs + static_cast<int64_t>(ms)}, post);
+        }
+        assert(post.clean());
+        assert(post.nmeaCounts["GNRMC"] == 15);
+        assert(post.nmeaCounts["GNGGA"] == 15);
+        assert(post.nmeaCounts["GNGLL"] == 0);
+        assert(post.nmeaCounts["GNGSA"] == 0);
+        assert(post.nmeaCounts["GNVTG"] == 0);
+        // GSV every 5th epoch: epochs 0, 5, 10 -> 3 bursts (GP=2 msgs/burst, others 1/burst)
+        assert(post.nmeaCounts["GPGSV"] == 6);
+        assert(post.nmeaCounts["GLGSV"] == 3);
+        assert(post.nmeaCounts["GAGSV"] == 3);
+        assert(post.nmeaCounts["GBGSV"] == 3);
+
+        int navPvtCount = 0;
+        for (const auto& pkt : post.ubxPackets) {
+            assert(pkt.cls == 0x01 && pkt.id == 0x07 && pkt.payload.size() == 92);
+            ++navPvtCount;
+        }
+        assert(navPvtCount == 15);
+    }
+    std::puts("PASS: CFG-VALSET ACK/NAK/Silent, checksums, and configured rates");
+}
+
+void testNavPvtConsistencyAndDeterminism() {
+    GpsRoute route;
+    std::string err;
+    assert(GpsRoute::parse("origin 45 -93 260\ndrive 45 600m 35\n", route, err));
+
+    auto runOnce = [&]() -> std::vector<uint8_t> {
+        GpsReceiver rx;
+        rx.setRoute(&route, kBaseUtcMs);
+        rx.apply(GpsSettings{}, {0, kBaseUtcMs});
+        const auto vs = sketchValset();
+        rx.fromFirmware(vs.data(), vs.size(), {300, kBaseUtcMs + 300});
+        std::vector<uint8_t> stream;
+        uint8_t buf[256];
+        for (uint64_t ms = 10; ms <= 12500; ms += 10) {
+            for (;;) {
+                size_t n = rx.toFirmware(buf, sizeof(buf), {ms, kBaseUtcMs + static_cast<int64_t>(ms)});
+                if (n == 0) break;
+                stream.insert(stream.end(), buf, buf + n);
+            }
+        }
+        return stream;
+    };
+
+    const auto s1 = runOnce();
+    const auto s2 = runOnce();
+    assert(s1 == s2 && !s1.empty()); // deterministic PRNG
+
+    // Cross-check NAV-PVT fields against real TinyGPSPlus RMC/GGA in each epoch
+    StreamVerifier sv;
+    sv.feed(s1.data(), s1.size());
+    assert(sv.clean());
+
+    TinyGPSPlus gps;
+    TinyGPSCustom rmcStatus(gps, "GNRMC", 2);
+    TinyGPSCustom rmcTime(gps, "GNRMC", 1);
+    TinyGPSCustom rmcDate(gps, "GNRMC", 9);
+    size_t pvtIdx = 0;
+    size_t nmeaIdx = 0;
+    int checkedFixEpochs = 0;
+
+    // Collect NAV-PVT packets in order and correlate with each epoch's RMC+GGA
+    std::vector<UbxPacket> pvts;
+    for (const auto& pkt : sv.ubxPackets) {
+        if (pkt.cls == 0x01 && pkt.id == 0x07) pvts.push_back(pkt);
+    }
+    assert(pvts.size() == 12);
+
+    while (nmeaIdx < sv.nmeaLines.size()) {
+        const std::string& line = sv.nmeaLines[nmeaIdx++];
+        if (line.rfind("$GNTXT,", 0) == 0) continue;
+        for (char c : line) gps.encode(c);
+        gps.encode('\r'); gps.encode('\n');
+        if (line.rfind("$GNGGA,", 0) != 0) continue;
+
+        assert(pvtIdx < pvts.size());
+        const auto& p = pvts[pvtIdx++].payload;
+        assert(p.size() == 92);
+        const uint8_t fixType = p[20];
+        const uint8_t flags = p[21];
+        const uint8_t numSv = p[23];
+        const uint32_t hAcc = readLe32(p.data() + 40);
+        const uint32_t sAcc = readLe32(p.data() + 68);
+
+        if (fixType == 3) {
+            assert((flags & 1) == 1);
+            assert(p[11] == 0x07);
+            assert(numSv == 12 && gps.satellites.value() == 12);
+            assert(hAcc >= 2000 && hAcc <= 4000);
+            assert(sAcc >= 200 && sAcc <= 400);
+            const double pvtLon = static_cast<int32_t>(readLe32(p.data() + 24)) * 1e-7;
+            const double pvtLat = static_cast<int32_t>(readLe32(p.data() + 28)) * 1e-7;
+            const double pvtAlt = static_cast<int32_t>(readLe32(p.data() + 36)) * 1e-3;
+            const double pvtSpd = static_cast<int32_t>(readLe32(p.data() + 60)) * 1e-3;
+            const double pvtCog = static_cast<int32_t>(readLe32(p.data() + 64)) * 1e-5;
+            assert(std::fabs(pvtLat - gps.location.lat()) < 1e-5);
+            assert(std::fabs(pvtLon - gps.location.lng()) < 1e-5);
+            assert(std::fabs(pvtAlt - gps.altitude.meters()) < 0.2);
+            assert(std::fabs(pvtSpd - gps.speed.mps()) < 0.05);
+            assert(std::fabs(pvtCog - gps.course.deg()) < 0.1 || std::fabs(pvtCog - gps.course.deg()) > 359.9);
+            assert(readLe16(p.data() + 4) == gps.date.year());
+            assert(p[6] == gps.date.month() && p[7] == gps.date.day());
+            assert(p[8] == gps.time.hour() && p[9] == gps.time.minute() && p[10] == gps.time.second());
+            assert(rmcTime.isValid() && std::strlen(rmcTime.value()) == 9);
+            assert(rmcDate.isValid() && std::strlen(rmcDate.value()) == 6);
+            struct tm tmv = {};
+            tmv.tm_year = gps.date.year() - 1900;
+            tmv.tm_mon = gps.date.month() - 1;
+            tmv.tm_mday = gps.date.day();
+            tmv.tm_hour = gps.time.hour();
+            tmv.tm_min = gps.time.minute();
+            tmv.tm_sec = gps.time.second();
+            assert(gps_utc::validRmcCalendar(tmv));
+            ++checkedFixEpochs;
+        }
+    }
+    assert(checkedFixEpochs == 11); // epoch 1 at 1000 ms is < 2000 ms timeToFixMs; epochs 2..12 have fix
+    assert(gps.failedChecksum() == 0);
+    std::puts("PASS: NAV-PVT consistency with NMEA and deterministic PRNG");
+}
+
+void testMonRfSkyVisibleAndAntennaCheck() {
+    GpsReceiver rx;
+    GpsSettings s;
+    s.timeToFixMs = 1000;
+    rx.apply(s, {0, kBaseUtcMs});
+    const auto vs = sketchValset();
+    const auto pollRf = buildUbx(0x0A, 0x38, {});
+    rx.fromFirmware(vs.data(), vs.size(), {300, kBaseUtcMs + 300});
+
+    TinyGPSPlus gps;
+    TinyGPSCustom rmcStatus(gps, "GNRMC", 2);
+    DebugGsv debugGsv;
+    GpsAntenna antenna;
+    DebugRf lastRf;
+    uint8_t lastFixType = 0xFF;
+    char lastRmcStatus = 0;
+
+    auto stepTo = [&](uint64_t& ms, uint64_t targetMs, StreamVerifier& sv) {
+        while (ms < targetMs) {
+            ms += 50;
+            if (ms > targetMs) ms = targetMs;
+            g_testMillis = static_cast<uint32_t>(ms);
+            size_t prevNmea = sv.nmeaLines.size();
+            size_t prevUbx = sv.ubxPackets.size();
+            drainAt(rx, {ms, kBaseUtcMs + static_cast<int64_t>(ms)}, sv);
+            for (size_t i = prevNmea; i < sv.nmeaLines.size(); ++i) {
+                for (char c : sv.nmeaLines[i]) {
+                    debugGsv.encode(c);
+                    if (gps.encode(c)) debugGsv.update(g_testMillis);
+                }
+                debugGsv.encode('\r'); debugGsv.encode('\n');
+                if (gps.encode('\r')) debugGsv.update(g_testMillis);
+                if (gps.encode('\n')) debugGsv.update(g_testMillis);
+                if (rmcStatus.isUpdated()) lastRmcStatus = rmcStatus.value()[0];
+            }
+            for (size_t i = prevUbx; i < sv.ubxPackets.size(); ++i) {
+                const auto& pkt = sv.ubxPackets[i];
+                if (pkt.cls == 0x0A && pkt.id == 0x38) {
+                    assert(parseDebugMonRf(pkt.payload.data(), pkt.payload.size(), lastRf));
+                } else if (pkt.cls == 0x01 && pkt.id == 0x07 && pkt.payload.size() == 92) {
+                    lastFixType = pkt.payload[20];
+                }
+            }
+        }
+    };
+
+    StreamVerifier sv;
+    uint64_t ms = 300;
+    // 1) Open sky + connected antenna: healthy
+    stepTo(ms, 5500, sv);
+    rx.fromFirmware(pollRf.data(), pollRf.size(), {ms, kBaseUtcMs + static_cast<int64_t>(ms)});
+    stepTo(ms, 6000, sv);
+    assert(sv.clean());
+    assert(lastRmcStatus == 'A' && lastFixType == 3);
+    assert(lastRf.valid && lastRf.antenna == 2 && lastRf.power == 1 && lastRf.agcPct <= 50);
+    auto sig = debugGsv.signal(g_testMillis);
+    assert(sig.heard == 17 && sig.strong >= 12 && sig.maxCno >= 40);
+    antenna.update(g_testMillis, lastRf.valid, lastRf.agcPct, sig);
+    assert(antenna.observed() && !antenna.active());
+
+    // 2) Garage/tunnel (skyVisible=false, antennaConnected=true): fix lost, sentences continue, antenna healthy
+    s.skyVisible = false;
+    rx.apply(s, {ms, kBaseUtcMs + static_cast<int64_t>(ms)});
+    const size_t nmeaBefore = sv.nmeaLines.size();
+    stepTo(ms, ms + 6000, sv);
+    assert(sv.nmeaLines.size() > nmeaBefore + 8);
+    assert(lastRmcStatus == 'V' && lastFixType == 0);
+    lastRf = DebugRf{};
+    rx.fromFirmware(pollRf.data(), pollRf.size(), {ms, kBaseUtcMs + static_cast<int64_t>(ms)});
+    stepTo(ms, ms + 1000, sv);
+    assert(lastRf.valid && lastRf.antenna == 2 && lastRf.agcPct <= 50);
+    sig = debugGsv.signal(g_testMillis);
+    assert(sig.heard >= 0 && sig.strong == 0);
+    antenna.update(g_testMillis, lastRf.valid, lastRf.agcPct, sig);
+    assert(antenna.observed() && !antenna.active());
+
+    // 3) Unplugged antenna (antennaConnected=false): firmware's GpsAntenna raises warning after 120 s hold
+    s.skyVisible = true;
+    s.antennaConnected = false;
+    rx.apply(s, {ms, kBaseUtcMs + static_cast<int64_t>(ms)});
+    stepTo(ms, ms + 6000, sv);
+    assert(lastRmcStatus == 'V' && lastFixType == 0);
+    for (int poll = 0; poll < 5; ++poll) { // 5 polls * 30 s = 120 s elapsed from first suspect
+        lastRf = DebugRf{};
+        rx.fromFirmware(pollRf.data(), pollRf.size(), {ms, kBaseUtcMs + static_cast<int64_t>(ms)});
+        stepTo(ms, ms + 1000, sv);
+        assert(lastRf.valid && lastRf.antenna == 4 && lastRf.power == 1 && lastRf.agcPct >= 70);
+        sig = debugGsv.signal(g_testMillis);
+        assert(sig.heard > 0 && sig.strong == 0 && sig.maxCno <= 20);
+        antenna.update(g_testMillis, lastRf.valid, lastRf.agcPct, sig);
+        if (poll < 4) assert(!antenna.active());
+        else assert(antenna.observed() && antenna.active());
+        if (poll < 4) stepTo(ms, ms + 29000, sv);
+    }
+
+    // 4) Reconnect antenna: fix returns and GpsAntenna clears warning
+    s.antennaConnected = true;
+    rx.apply(s, {ms, kBaseUtcMs + static_cast<int64_t>(ms)});
+    stepTo(ms, ms + 6000, sv);
+    lastRf = DebugRf{};
+    rx.fromFirmware(pollRf.data(), pollRf.size(), {ms, kBaseUtcMs + static_cast<int64_t>(ms)});
+    stepTo(ms, ms + 1000, sv);
+    assert(lastRmcStatus == 'A' && lastFixType == 3);
+    assert(lastRf.valid && lastRf.antenna == 2 && lastRf.agcPct <= 50);
+    antenna.update(g_testMillis, lastRf.valid, lastRf.agcPct, debugGsv.signal(g_testMillis));
+    assert(antenna.observed() && !antenna.active());
+    assert(sv.clean() && gps.failedChecksum() == 0);
+    std::puts("PASS: MON-RF, skyVisible loss, and firmware GpsAntenna detection/recovery");
+}
+
+void testPacingPowerOffAndMidDriveReboot() {
+    // 1) Strict 960 B/s pacing and exact nextByteMonoMs() wakeup prediction
+    {
+        GpsReceiver rx;
+        rx.apply(GpsSettings{}, {0, kBaseUtcMs});
+        std::vector<size_t> perMs(6001, 0);
+        StreamVerifier sv;
+        uint8_t buf[64];
+        for (uint64_t ms = 0; ms <= 6000; ++ms) {
+            const uint64_t nextDue = rx.nextByteMonoMs();
+            size_t got = 0;
+            for (;;) {
+                size_t n = rx.toFirmware(buf, sizeof(buf), {ms, kBaseUtcMs + static_cast<int64_t>(ms)});
+                if (n == 0) break;
+                sv.feed(buf, n);
+                got += n;
+            }
+            perMs[ms] = got;
+            if (ms < nextDue) assert(got == 0);
+            if (ms == nextDue) assert(got >= 1);
+            assert(got <= 1); // at 960 B/s (< 1 B/ms), never > 1 byte per 1 ms step
+        }
+        assert(sv.clean());
+        // Check EVERY 1000 ms window has <= 960 bytes and every 25 ms window <= 24 bytes
+        for (size_t t = 0; t + 1000 < perMs.size(); ++t) {
+            size_t sum1000 = 0;
+            for (size_t k = 1; k <= 1000; ++k) sum1000 += perMs[t + k];
+            assert(sum1000 <= 960);
+        }
+        for (size_t t = 0; t + 25 < perMs.size(); ++t) {
+            size_t sum25 = 0;
+            for (size_t k = 1; k <= 25; ++k) sum25 += perMs[t + k];
+            assert(sum25 <= 24);
+        }
+    }
+
+    // 1b) Non-aligned UTC start still aligns epochs to UTC whole seconds & nullptr route parks
+    {
+        GpsReceiver rx;
+        rx.setRoute(nullptr, 0);
+        const int64_t oddUtc = kBaseUtcMs + 370;
+        GpsSettings ns; ns.timeToFixMs = 1000;
+        rx.apply(ns, {0, oddUtc});
+        StreamVerifier sv;
+        for (uint64_t ms = 10; ms <= 3500; ms += 10) {
+            drainAt(rx, {ms, oddUtc + static_cast<int64_t>(ms)}, sv);
+        }
+        assert(sv.clean());
+        // Whole UTC seconds in (oddUtc, oddUtc+3500] are +1000, +2000, +3000 -> 3 epochs
+        assert(sv.nmeaCounts["GNRMC"] == 3);
+        TinyGPSPlus gps;
+        for (const auto& line : sv.nmeaLines) {
+            for (char c : line) gps.encode(c);
+            gps.encode('\r'); gps.encode('\n');
+        }
+        assert(gps.location.isValid() && gps.speed.mps() < 0.2);
+        assert(gps.time.centisecond() == 0);
+    }
+
+    // 2) Power-off silence, RAM-only config loss, and mid-drive reboot route continuation
+    {
+        GpsRoute route;
+        std::string err;
+        assert(GpsRoute::parse("origin 45 -93 260\ndrive 90 1500m 35\n", route, err));
+
+        GpsReceiver rx;
+        rx.setRoute(&route, kBaseUtcMs);
+        GpsSettings off; off.powered = false;
+        rx.apply(off, {0, kBaseUtcMs});
+        assert(rx.nextByteMonoMs() == UINT64_MAX);
+        uint8_t buf[64];
+        const auto vs = sketchValset();
+        rx.fromFirmware(vs.data(), vs.size(), {500, kBaseUtcMs + 500});
+        assert(rx.toFirmware(buf, sizeof(buf), {5000, kBaseUtcMs + 5000}) == 0);
+        assert(rx.dynamicModel() == 0);
+
+        // Power on, configure, drive for 20 s
+        GpsSettings on; on.powered = true; on.timeToFixMs = 2000;
+        rx.apply(on, {0, kBaseUtcMs});
+        rx.fromFirmware(vs.data(), vs.size(), {300, kBaseUtcMs + 300});
+        StreamVerifier sv1;
+        for (uint64_t ms = 100; ms <= 20500; ms += 100) {
+            drainAt(rx, {ms, kBaseUtcMs + static_cast<int64_t>(ms)}, sv1);
+        }
+        assert(sv1.clean() && rx.dynamicModel() == 4);
+
+        // Power off at UTC + 21 s, then reboot with monoMs reset to 0 at UTC + 30 s
+        rx.apply(off, {21000, kBaseUtcMs + 21000});
+        assert(rx.nextByteMonoMs() == UINT64_MAX);
+        assert(rx.dynamicModel() == 0);
+        assert(rx.toFirmware(buf, sizeof(buf), {25000, kBaseUtcMs + 25000}) == 0);
+
+        const int64_t rebootUtc = kBaseUtcMs + 30000;
+        rx.apply(on, {0, rebootUtc});
+        StreamVerifier sv2;
+        for (uint64_t ms = 100; ms <= 4950; ms += 50) {
+            drainAt(rx, {ms, rebootUtc + static_cast<int64_t>(ms)}, sv2);
+        }
+        assert(sv2.clean());
+        // Config lost on power-off -> back to default NMEA (GLL/VTG present, no NAV-PVT)
+        assert(sv2.nmeaCounts["GNTXT"] >= 3);
+        assert(sv2.nmeaCounts["GNGLL"] == 4 && sv2.nmeaCounts["GNVTG"] == 4);
+        assert(sv2.ubxPackets.empty());
+        // Position after reboot (~UTC + 34 s) matches route.at(34000), not route.at(4000)
+        TinyGPSPlus gps;
+        for (const auto& line : sv2.nmeaLines) {
+            for (char c : line) gps.encode(c);
+            gps.encode('\r'); gps.encode('\n');
+        }
+        assert(gps.location.isValid());
+        const auto expected = route.at(34000);
+        const double errM = TinyGPSPlus::distanceBetween(
+            gps.location.lat(), gps.location.lng(), expected.latDeg, expected.lonDeg);
+        assert(errM < 10.0);
+    }
+    std::puts("PASS: 960 B/s pacing, power-off silence, RAM config reset, and reboot continuation");
+}
+
+void testExampleRouteThroughTinyGps(const std::string& path, double minDurSec, double maxDurSec) {
+    GpsRoute route;
+    std::string err;
+    assert(GpsRoute::load(path, route, err));
+    const double durSec = static_cast<double>(route.durationMs()) / 1000.0;
+    assert(durSec >= minDurSec && durSec <= maxDurSec);
+    assert(route.distanceM() > 500.0);
+
+    // Check smooth acceleration/braking across the committed route
+    double prevV = 0.0;
+    for (uint64_t ms = 0; ms <= route.durationMs(); ms += 1000) {
+        const auto s = route.at(ms);
+        assert(std::fabs(s.speedMps - prevV) <= 2.6);
+        prevV = s.speedMps;
+    }
+
+    GpsReceiver rx;
+    // Start route slightly after power-on so hot-start fix is acquired during initial park
+    rx.setRoute(&route, kBaseUtcMs);
+    GpsSettings settings;
+    settings.timeToFixMs = 2000;
+    rx.apply(settings, {0, kBaseUtcMs});
+    const auto vs = sketchValset();
+    rx.fromFirmware(vs.data(), vs.size(), {300, kBaseUtcMs + 300});
+
+    TinyGPSPlus gps;
+    TinyGPSCustom rmcStatus(gps, "GNRMC", 2);
+    StreamVerifier sv;
+
+    bool havePrev = false;
+    double prevLat = 0.0, prevLon = 0.0;
+    double prevSpeedMps = 0.0;
+    double movingDistM = 0.0;
+    double totalDistM = 0.0;
+    int fixEpochs = 0;
+
+    const uint64_t totalMs = ((route.durationMs() + 3000) / 1000) * 1000 + 950;
+    uint8_t buf[512];
+    for (uint64_t ms = 50; ms <= totalMs; ms += 50) {
+        g_testMillis = static_cast<uint32_t>(ms);
+        size_t prevNmea = sv.nmeaLines.size();
+        for (;;) {
+            const size_t n = rx.toFirmware(buf, sizeof(buf), {ms, kBaseUtcMs + static_cast<int64_t>(ms)});
+            if (n == 0) break;
+            sv.feed(buf, n);
+        }
+        for (size_t i = prevNmea; i < sv.nmeaLines.size(); ++i) {
+            const std::string& line = sv.nmeaLines[i];
+            for (char c : line) gps.encode(c);
+            gps.encode('\r'); gps.encode('\n');
+            if (rmcStatus.isUpdated() && rmcStatus.value()[0] == 'A' && gps.location.isValid()) {
+                const double lat = gps.location.lat();
+                const double lon = gps.location.lng();
+                const double spd = gps.speed.isValid() ? gps.speed.mps() : 0.0;
+                if (havePrev) {
+                    const double step = TinyGPSPlus::distanceBetween(prevLat, prevLon, lat, lon);
+                    totalDistM += step;
+                    // Moving step rule matching firmware/server (> 2 mph = 0.894 m/s at either end)
+                    if (spd > 0.894 || prevSpeedMps > 0.894) movingDistM += step;
+                }
+                prevLat = lat; prevLon = lon; prevSpeedMps = spd; havePrev = true;
+                ++fixEpochs;
+            }
+        }
+    }
+
+    assert(sv.clean());
+    assert(gps.failedChecksum() == 0);
+    assert(fixEpochs > 100);
+    const double movingRelErr = std::fabs(movingDistM - route.distanceM()) / route.distanceM();
+    const double totalRelErr = std::fabs(totalDistM - route.distanceM()) / route.distanceM();
+    std::printf("PASS: %s (dur=%.0fs, route=%.1fm, tinygps_moving=%.1fm [%.3f%%], total=%.1fm [%.3f%%])\n",
+                path.c_str(), durSec, route.distanceM(),
+                movingDistM, movingRelErr * 100.0, totalDistM, totalRelErr * 100.0);
+    assert(movingRelErr < 0.01);
+    assert(totalRelErr < 0.01);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::string routeDir = argc > 1 ? argv[1] : "routes";
+    testRouteParsingAndKinematics();
+    testDefaultsBootAndTimeToFix();
+    testValsetAckNakSilentAndRates();
+    testNavPvtConsistencyAndDeterminism();
+    testMonRfSkyVisibleAndAntennaCheck();
+    testPacingPowerOffAndMidDriveReboot();
+    testExampleRouteThroughTinyGps(routeDir + "/town_drive.route", 900.0, 1050.0);
+    testExampleRouteThroughTinyGps(routeDir + "/short_hop.route", 100.0, 160.0);
+    std::puts("ALL GPS RECEIVER TESTS PASSED");
+    return 0;
+}
