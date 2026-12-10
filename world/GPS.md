@@ -32,6 +32,9 @@ Route files are plain UTF-8 text (LF or CRLF). Blank lines and `#` comments
 
 ### Example Routes
 
+- `routes/quick_trip.route` — default short 300 m drive, with an initial park
+  long enough for first-boot setup. The bridge keeps emitting parked fixes
+  after the route ends, including the firmware's full five-minute cooldown.
 - `routes/town_drive.route` — ~10-minute town drive (~7.6 km) with
   turns and brief traffic stops, ending in a 6-minute park (long enough to clear
   the firmware's 5-minute trip cooldown).
@@ -72,3 +75,50 @@ Route files are plain UTF-8 text (LF or CRLF). Blank lines and `#` comments
 - **UART pacing:** Exact rational pacing at 960 bytes per 1,000 ms of virtual
   time (9,600 baud 8N1). Epochs align to UTC whole seconds, and bursts queue
   behind in-flight traffic without ever exceeding 960 B/s.
+
+## ESP-EMU bridge and world clock
+
+`esp-emu/gps_sim.py` contains transport and timekeeping, with no second GPS
+receiver implementation. `world/gps_capi.cpp` exposes create/destroy, route
+loading and metrics, settings, UART input/output, next-byte timing and clock
+rebasing. Exceptions become Python errors. The runner builds the shared
+library into gitignored `build/gps_model/` using `CXX`, g++, clang++, or
+`EMU_TOOLS_PYTHON -m ziglang c++`; `--tools-python` can select that venv.
+The runner and bridge use Python's standard library only.
+
+The bridge always attaches to `--cosim-tcp`, including at normal speed. With
+`--fast` it claims the clock and grants 25 ms at a time. Each pump passes
+`monoMs = sim_time_ns / 1000000` and independent world UTC to the model.
+UART batches contain only bytes whose 9,600-baud wire deadlines are due.
+An ESP reset rebases pending byte deadlines and time-to-fix age, retaining
+the external receiver's configuration and route position.
+
+`state/<board>/world.json` saves world UTC, host save time and route start,
+once per host second and on clean exit. Between runs it adds nonnegative host
+elapsed time, like the board RTC. It never uses a reset's zero timestamp as
+UTC. Route time remains world UTC minus its original start; changing route
+contents starts a new route without resetting world time. A completed route
+stays parked indefinitely. To repeat a route, use another `--board` or
+`--fresh`, which resets all that board's state.
+
+The `GpsModel.settings` dictionary is the future control seam for antenna,
+sky, power and ACK settings; no GPS control socket is provided yet.
+
+To run Python bridge tests after a runner has built a native library:
+
+```bash
+python3 -m unittest discover -s tests -p test_gps_bridge.py
+```
+
+They skip native-model tests if no library is built for that operating system;
+world-clock tests still run. `GPS_LIBRARY` can select an explicit native
+library. To build one without starting ESP-EMU, run from the repository root:
+
+```bash
+python3 -c "import runpy; runpy.run_path('esp-emu/gps_sim.py')['build_library']()"
+```
+
+On Windows, set `EMU_TOOLS_PYTHON` to a Windows Python with `ziglang` for that
+command; a WSL `.so` cannot be loaded by Windows Python. The C++ model tests
+remain `bash tests/run_gps_tests.sh`. In WSL, if TinyGPSPlus is installed in
+Windows Arduino's library folder, set `TINYGPS_DIR` to its WSL path first.

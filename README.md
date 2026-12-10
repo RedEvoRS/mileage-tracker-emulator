@@ -31,12 +31,13 @@ The parts of the board outside the chip are simulated by this project:
 the firmware sends to the display into a picture (terminal view or PNG). It
 isn't connected to ESP-EMU yet.
 
-`world/gps_receiver.*` is a fuller model of the MAX-M10S than `gps_sim.py`.
-It follows route files in `routes/` (drives, turns and parks from a
+`world/gps_receiver.*` is the MAX-M10S model used by `gps_sim.py` through a
+small C interface and Python's standard-library `ctypes`. It follows route
+files in `routes/` (drives, turns and parks from a
 whole-degree starting point), answers the firmware's configuration messages,
 reports antenna status, and paces its output at the real 9,600-baud UART
 speed. Its tests check the distance it drives against the real TinyGPSPlus
-library. It isn't connected to ESP-EMU yet; see the GPS issue.
+library. Python carries the model's bytes over ESP-EMU's UART1 TCP socket.
 
 ## What it can't tell you
 
@@ -61,6 +62,8 @@ Bench and road checks on a real board are still the evidence for those.
   firmware from it and runs its ingest server.
 - **Python 3**, plus the tracker's `server/mileage-ingest/requirements.txt` in
   a virtual environment for the local server.
+- **A C++20 compiler** for the GPS shared library: `CXX`, `g++`, `clang++`, or
+  Zig's C++ driver in a tools virtual environment (no system installation needed).
 
 ## Getting started
 
@@ -71,6 +74,24 @@ server's dependencies in a WSL/Linux virtual environment:
 ```bash
 python3 -m venv ~/venv-mileage
 ~/venv-mileage/bin/python -m pip install -r ../esp32-gps-mileage-tracker/server/mileage-ingest/requirements.txt
+```
+
+If WSL has no compiler and you cannot use sudo, install Zig in a separate
+tools environment outside both repositories:
+
+```bash
+python3 -m venv ~/venv-emu-tools
+~/venv-emu-tools/bin/python -m pip install ziglang
+```
+
+If `venv` reports that `ensurepip` is unavailable, bootstrap pip into that
+environment instead (these commands do not install anything system-wide):
+
+```bash
+python3 -m venv --without-pip ~/venv-emu-tools
+curl -fL https://bootstrap.pypa.io/get-pip.py -o ~/venv-emu-tools/get-pip.py
+~/venv-emu-tools/bin/python ~/venv-emu-tools/get-pip.py
+~/venv-emu-tools/bin/python -m pip install ziglang
 ```
 
 From this repository on **Windows**, run in PowerShell:
@@ -90,9 +111,11 @@ python3 esp-emu/run.py --until-upload
 
 This copies Stage 4 into `build/` without opening or copying any `secrets.h`,
 writes disposable WiFi and local-server settings, stamps the firmware version,
-and compiles. It creates an SD image, boots the firmware and drives the GPS
-helper's default synthetic route: 5 seconds idle, 25 seconds driving, then
-315 seconds parked. Allow about six minutes after compilation. The server
+and compiles. It also builds the GPS C++ shared library into `build/`, caching
+it by source, compiler and flags. It creates an SD image, boots the firmware
+and drives `routes/quick_trip.route`: an initial park, a 300 m drive, then
+indefinite parked GPS fixes so the firmware can finish its five-minute
+cooldown. Allow about six minutes after compilation at normal speed. The server
 listens only on `127.0.0.1`; the firmware reaches it through ESP-EMU's
 `10.0.2.1` gateway. `--until-upload` exits after a new trip's GPX and JSON
 exist and a diagnostics snapshot has been accepted. Without it, the emulator
@@ -104,6 +127,11 @@ on wall time, so accelerated runs may need additional time for upload retries.
 Use `--timeout 240` for a wall-time limit (a timeout exits with an error).
 The firmware's serial output appears with UTC timestamps and is saved.
 
+Select a longer route with `--route routes/town_drive.route` (7,616 m moving
+distance). `--route` accepts a WSL/Linux path; a relative path is relative to
+the directory where you start the runner. Routes use the format described in
+[world/GPS.md](world/GPS.md).
+
 The default state folder is `state/emu-01/`:
 
 | File or folder | Purpose |
@@ -114,6 +142,7 @@ The default state folder is `state/emu-01/`:
 | `data/` | Local server output: trip GPX/JSON and diagnostics database |
 | `logs/` | Timestamped console/helper output and ESP-EMU logs |
 | `board.json` | Retained board-model state when `--board-sim` is used |
+| `world.json` | GPS world UTC and the selected route's original start time |
 
 Run the same command again to keep this state. The first successful diagnostics
 snapshot completes enrollment; subsequent builds omit the enrollment defines.
@@ -122,6 +151,15 @@ arrives. A rebuild updates only the application partition in saved flash;
 a changed bootloader or partition layout requires a new state. The build cache
 includes copied inputs, generated settings/version and Arduino CLI/core/library
 versions. Changing between enrollment and normal firmware requires one rebuild.
+
+GPS world time advances with emulated time while attached, and by elapsed host
+time between boots/runs. Resetting the chip re-anchors its zero-based clock
+without rewinding world time. A reboot mid-drive continues from the route's
+current point. After the route ends, GPS keeps sending parked fixes and `--fast`
+keeps holding the clock until shutdown. Restarting a completed route on the
+same board therefore starts parked; use `--fresh` or another board name to
+drive it again. Selecting different route contents starts that route at the
+current world time. Abruptly killing GPS can lose its last second of saved time.
 
 To start over, add `--fresh`. It asks before deleting this board's flash, SD,
 token, logs and server data. `--fresh --yes` skips the question. To keep several
@@ -139,6 +177,7 @@ Configuration for other installations:
 | `ARDUINO_CLI` / `--arduino-cli` | `arduino-cli` on `PATH`, or Windows Arduino IDE's bundled CLI in WSL |
 | `ESP_EMU` / `--esp-emu` | `~/esp-emu-1.5.0/esp-emu-1.5.0-x86_64-unknown-linux-gnu/esp-emu` |
 | `SERVER_PYTHON` / `--server-python` | `~/venv-mileage/bin/python` with ingest requirements installed |
+| `EMU_TOOLS_PYTHON` / `--tools-python` | `~/venv-emu-tools/bin/python` with `ziglang`; used after `CXX`, `g++`, `clang++` |
 
 Pass WSL/Linux paths to Python's options. In PowerShell, `-TrackerDir`
 accepts a Windows path and converts it; `-Distro` chooses another WSL
@@ -152,13 +191,13 @@ its local control socket. The board process stays alive when it emits
 `power_on` event after `usb on` or `power short`. On reboot it reuses the
 same co-simulation port and saved flash/SD. For accelerated operation, GPS
 holds the clock; the board connects as a separate co-simulation client.
-The GPS helper remains one subprocess in the runner's `boot()` function so
-the newer route model can replace it later.
+The GPS bridge remains one subprocess in the runner's `boot()` function.
 
 Local runner checks (no emulator or real board):
 
 ```bash
 python3 -m unittest discover -s tests -p test_runner.py
+python3 -m unittest discover -s tests -p test_gps_bridge.py
 python3 -m ruff check --select F,E9,B esp-emu/run.py tests/test_runner.py
 ```
 
