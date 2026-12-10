@@ -2,9 +2,11 @@
 import importlib.util
 import os
 from pathlib import Path
+import socket
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -78,6 +80,58 @@ class ClockTests(unittest.TestCase):
         frame = sock.sendall.call_args.args[0][4:]
         claim = gps._decode_pb(gps._decode_pb(frame)[4])[3]
         self.assertIn(23, gps._decode_pb(claim))
+
+    def test_apply_command_updates_settings_and_rejects_invalid_input(self):
+        model = Mock(settings=dict(powered=True, antenna=True, sky=True, ack=0, fix_ms=2000))
+        gps.apply_command(model, "sky off", (100, BASE))
+        self.assertFalse(model.settings["sky"])
+        gps.apply_command(model, "antenna off", (200, BASE))
+        self.assertFalse(model.settings["antenna"])
+        gps.apply_command(model, "ack off", (300, BASE))
+        self.assertEqual(model.settings["ack"], 2)
+        gps.apply_command(model, "ack on", (400, BASE))
+        self.assertEqual(model.settings["ack"], 0)
+        gps.apply_command(model, "SKY ON", (500, BASE))
+        self.assertTrue(model.settings["sky"])
+        self.assertEqual(model.apply.call_count, 5)
+        for bad in ("", "sky", "sky maybe", "power off", "ack nak", "sky on extra"):
+            with self.assertRaises(ValueError):
+                gps.apply_command(model, bad, (600, BASE))
+
+    def test_control_socket_replies_and_applies_to_model(self):
+        model = Mock(settings=dict(powered=True, antenna=True, sky=True, ack=0, fix_ms=2000))
+        world = Mock()
+        world.now.return_value = (1000, BASE)
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.setblocking(False)
+        self.addCleanup(listener.close)
+        port = listener.getsockname()[1]
+        peers = {}
+        replies = []
+
+        def client():
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+                sock.sendall(b"antenna off\nbad cmd\nack off\n")
+                reader = sock.makefile()
+                for _ in range(3):
+                    replies.append(reader.readline().strip())
+
+        thread = threading.Thread(target=client)
+        thread.start()
+        for _ in range(50):
+            gps.service_control(listener, peers, model, world, timeout=0.05)
+            if len(replies) == 3:
+                break
+        thread.join(timeout=2)
+        for peer in list(peers):
+            peer.close()
+        self.assertEqual(replies[0], "ok")
+        self.assertTrue(replies[1].startswith("error "))
+        self.assertEqual(replies[2], "ok")
+        self.assertFalse(model.settings["antenna"])
+        self.assertEqual(model.settings["ack"], 2)
 
 
 @unittest.skipUnless(LIBRARY and Path(LIBRARY).is_file(), "Build the native GPS shared library first")
@@ -156,6 +210,24 @@ class BridgeTests(unittest.TestCase):
                 gps.serve(args)
             self.assertEqual(clock.grant.call_count, 2)
             self.assertGreater(len(uart.sendall.call_args.args[0]), 0)
+
+    def test_initial_fault_flags_apply_and_control_changes_live_output(self):
+        self.model.settings.update(sky=False, antenna=False, ack=2)
+        self.model.apply(0, BASE)
+        self.model.from_firmware(ubx(6, 0x8A, b"\x00\x01\x00\x00" + struct.pack("<IB", 0x20910007, 1)), 100, BASE + 100)
+        self.model.from_firmware(ubx(10, 0x38), 100, BASE + 100)
+        stream = self.drain(125, 5000)
+        self.assertNotIn(ubx(5, 1, b"\x06\x8a"), stream)
+        self.assertIn(b",V,", stream)
+        mon = stream[stream.index(b"\xb5\x62\x0a\x38"):]
+        self.assertEqual(mon[6 + 4 + 2], 4)  # antStatus=OPEN
+        gps.apply_command(self.model, "antenna on", (5000, BASE + 5000))
+        gps.apply_command(self.model, "sky on", (5000, BASE + 5000))
+        gps.apply_command(self.model, "ack on", (5000, BASE + 5000))
+        self.model.from_firmware(ubx(6, 0x8A, b"\x00\x01\x00\x00" + struct.pack("<IB", 0x20910007, 1)), 5025, BASE + 5025)
+        recovered = self.drain(5050, 9000)
+        self.assertIn(ubx(5, 1, b"\x06\x8a"), recovered)
+        self.assertIn(b",A,", recovered)
 
 
 if __name__ == "__main__":

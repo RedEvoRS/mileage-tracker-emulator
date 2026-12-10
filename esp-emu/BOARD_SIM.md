@@ -75,6 +75,7 @@ connection. These unauthenticated sockets are intended for a local runner.
 |---|---|
 | `usb on` / `usb off` | Change VBUS presence; latch insert/remove IRQ |
 | `power short` / `power long` | Latch POWER short/long IRQ while on |
+| `power cut` | Reset PMU registers and `off_source` to power-on defaults and blank the OLED without emitting `power_on` (used by the runner's `power cut`) |
 | `boot hold` / `boot release` | Drive GPIO 0 low/high; hold is refused while off |
 | `battery <percent>` | Set 0..100 percent; crossing configured warning levels latches IRQs |
 | `battery-mv <mV>` | Set battery voltage, 2500..4500 mV; independent of percent |

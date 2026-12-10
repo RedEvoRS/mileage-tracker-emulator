@@ -310,6 +310,34 @@ class TransportTests(unittest.TestCase):
             text = (Path(directory) / "oled.txt").read_text(encoding="utf-8")
             self.assertFalse(text.strip())
 
+    def test_power_cut_resets_pmu_and_oled_while_keeping_rtc_and_environment(self):
+        events = []
+        with tempfile.TemporaryDirectory() as directory:
+            board = sim.Board(Path(directory) / "board.json", emit=events.append, wall_time=lambda: 1000.0)
+            board.command("battery 42")
+            board.command("air 19")
+            board.command("boot hold")
+            write(board.rtc, 2, 0, 0, 12, 1, 4, 1, 0x26)
+            rtc_before = board.rtc.utc_ns
+            write(board.pmu, 0x95, 28)
+            write(board.pmu, 0x10, 1)  # sets off_source = 2 and powered = False
+            board.oled.transact(bytes.fromhex("00a1c8af"))
+            board.oled.transact(bytes.fromhex("00b01002"))
+            board.oled.transact(bytes.fromhex("40ff"))
+            events.clear()
+
+            board.command("power cut")
+
+            self.assertTrue(board.pmu.powered)
+            self.assertFalse(board.boot_held)
+            self.assertEqual(read(board.pmu, 0x21), b"\0")
+            self.assertEqual(read(board.pmu, 0x95), b"\0")
+            self.assertEqual(board.pmu.percent, 42)
+            self.assertEqual(board.air.air_c, 19)
+            self.assertEqual(board.rtc.utc_ns, rtc_before)
+            self.assertFalse(any(board.oled.pixels()))
+            self.assertEqual(events, [])
+
 
 if __name__ == "__main__":
     unittest.main()

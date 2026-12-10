@@ -137,8 +137,8 @@ cooldown. Allow about six minutes after compilation at normal speed. The server
 listens only on `127.0.0.1`; the firmware reaches it through ESP-EMU's
 `10.0.2.1` gateway. `--until-upload` exits after a new trip's GPX and JSON
 exist and a diagnostics snapshot has been accepted. Without it, the emulator
-stays running after the route finishes. Type `reset` for a software reset or
-`quit` to save and exit; Ctrl+C also stops the child processes.
+stays running after the route finishes. Type `reset` for a software reset, `help` for fault and board commands, or `quit`
+to save and exit; Ctrl+C also stops the child processes.
 
 Add `--fast` to drive using the co-simulation clock. Host HTTP still depends
 on wall time, so accelerated runs may need additional time for upload retries.
@@ -203,13 +203,53 @@ distribution. Environment variables for the WSL programs can be set inside
 WSL; `TRACKER_DIR` is also accepted by the PowerShell launcher.
 
 `--board-sim` starts `esp-emu/board_sim.py`, replacing the fixed I2C register
-board. Typed commands other than `reset` and `quit` go to its local control
-socket. The board process stays alive when it emits
-`power_off`; the runner saves and stops ESP-EMU, then waits for the board's
-`power_on` event after `usb on` or `power short`. On reboot it reuses the
-same co-simulation port and saved flash/SD. For accelerated operation, GPS
+board. Board commands (`usb`, `power short`/`long`, `boot`, `battery`,
+`battery-mv`, `die`, `air`, `rtc`) go to its local control socket, alongside the
+runner's fault and reset commands below. The board process stays alive when it
+emits `power_off`; the runner saves and stops ESP-EMU, then waits for the
+board's `power_on` event after `usb on` or `power short`. On reboot it reuses
+the same co-simulation port and saved flash/SD. For accelerated operation, GPS
 holds the clock; the board connects as a separate co-simulation client.
 The GPS bridge remains one subprocess in the runner's `boot()` function.
+
+## Breaking things on purpose
+
+While the runner is running, type fault commands into the same console as
+`reset` and `quit` (type `help` for a one-line reminder). Each command prints
+one reply line starting with `ok` or `error`; unknown or malformed commands
+print an error and never stop the run.
+
+| Command | What it does | What the firmware should show |
+|---|---|---|
+| `sd out` / `sd in` | Ejects or re-inserts the board's microSD image (`cs=47`) | Mid-trip `sd out` fails the write (`E4006`), marks SD unavailable (`E4001`), and switches new trips to LittleFS so they still record and upload. After `sd in`, the next reboot remounts SD, clears `E4001`, and repairs any interrupted SD trip |
+| `wifi off` / `wifi on` | Switches the emulated home AP (`emu-wifi`) off or on for the next ESP-EMU restart | While off, finished trips stay queued (`home WiFi not found "emu-wifi"`). After `wifi on` and a restart, queued trips upload |
+| `server down` / `server up` | Stops or restarts the throwaway local ingest server on `127.0.0.1` | Uploads fail (`HTTP -1`, `E5003`) and stay queued; after `server up`, retries succeed with `HTTP 200` and clear `E5003` |
+| `server token wrong` / `server token right` | Restarts the local server with a mismatched throwaway token or restores the board's token (the firmware keeps its own) | Uploads fail with `HTTP 401` (`E5004`); after `server token right`, retries upload with `HTTP 200` and clear `E5004`. Diagnostics `/v1/device-events` keeps a 60-minute backoff after a 401 until that time elapses or a `reset` clears it |
+| `server error on` / `server error off` | Makes the local server return `HTTP 503` for uploads and diagnostics (`/health` stays `200`), then restores normal replies | Uploads fail with `HTTP 503` (`E5008`) and stay queued; `server error off` lets retries succeed with `HTTP 200` |
+| `gps sky off` / `gps sky on` | Removes or restores GPS fixes while keeping the antenna healthy | Prevents trips from starting (`E3002` after 2 minutes idle) or ends an active trip after 5 minutes without a fix (`E3005`, `"No GPS fix for 5 min during trip -- finalizing."`) |
+| `gps antenna off` / `gps antenna on` | Simulates an unplugged GPS antenna (high AGC and weak satellite signals) | After the firmware's 2-minute check window, raises `E3009` (`GPS_ANTENNA_SUSPECT`); `gps antenna on` clears it on the next RF check |
+| `gps ack off` / `gps ack on` | Stops or restores `UBX-CFG-VALSET` replies from the GPS receiver | Applies at the next boot or reset: five retries time out (`E3004`, `"GPS not configured after 5 attempts"`), and after a `power cut` the firmware falls back to RMC speed |
+| `reset` | Sends ESP-EMU `reset --soft` inside the running emulator process | Software reset; RAM clears while the external GPS keeps its settings |
+| `power cut` | Stops ESP-EMU abruptly without the firmware's clean shutdown, resets the simulated PMU/OLED (`--board-sim`), and boots again as from power-on | Cold boot (`rst:0x1 (POWERON)`, `power-off source 0x00`). Mid-trip cuts leave the open GPX unclosed so the next boot repairs it (`fsck: repaired ...`, `E4010`) and uploads it without losing earlier trips |
+
+SD presence, WiFi state and GPS fault settings stay active across reboots inside
+the same runner session.
+
+**Limits of emulated faults:**
+
+- **WiFi is fixed per ESP-EMU process.** ESP-EMU v1.5.0 has no runtime AP
+  switch; `--wifi-ssid` is chosen when ESP-EMU starts. `wifi off` and `wifi on`
+  therefore take effect on the next ESP-EMU restart (`power cut` or a PMU
+  `power long` / `power short` cycle), not immediately and not across a soft
+  `reset`. Because the firmware's `5001` (`HOME_AP_ABSENT`) counter lives in RAM
+  for the current boot only, restarting ESP-EMU to restore WiFi resets that
+  counter before the next server check-in.
+- **Power cuts keep completed writes, not torn sectors.** ESP-EMU writes SD
+  sectors live to `sd.img`, but keeps flash writes (NVS and LittleFS) in memory
+  and flushes `flash.bin` only on clean `SIGINT` exit. `power cut` therefore
+  halts the chip immediately via `SIGINT` (the firmware gets no shutdown
+  warning) so every write already finished before the cut is preserved; it
+  cannot simulate a half-written flash page or torn SD sector.
 
 ## Checks
 

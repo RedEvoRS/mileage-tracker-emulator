@@ -101,8 +101,11 @@ contents starts a new route without resetting world time. A completed route
 stays parked indefinitely. To repeat a route, use another `--board` or
 `--fresh`, which resets all that board's state.
 
-The `GpsModel.settings` dictionary is the future control seam for antenna,
-sky, power and ACK settings; no GPS control socket is provided yet.
+`gps_sim.py` exposes `GpsModel.settings` through an optional loopback control
+socket (`--control 127.0.0.1:<port>`) accepting newline-delimited
+`sky|antenna|ack on|off` commands (`ok` / `error <reason>`), plus matching
+`--sky`, `--antenna` and `--ack` startup flags so settings survive reboots
+within a runner session.
 
 To run Python bridge tests after a runner has built a native library:
 

@@ -249,7 +249,60 @@ class CosimClock:
         return bytes(buf)
 
 
-def connect_with_retry(host, port, timeout_s):
+def apply_command(model, line, now):
+    words = line.strip().lower().split()
+    if len(words) != 2 or words[1] not in ("on", "off"):
+        raise ValueError("expected: sky|antenna|ack on|off")
+    name, value = words
+    if name in ("sky", "antenna"):
+        model.settings[name] = value == "on"
+    elif name == "ack":
+        model.settings["ack"] = 0 if value == "on" else 2
+    else:
+        raise ValueError("expected: sky|antenna|ack on|off")
+    model.apply(*now)
+
+
+def parse_control_address(value):
+    host, port = value.rsplit(":", 1)
+    return host, int(port)
+
+
+def service_control(listener, peers, model, world, cosim=None, timeout=0):
+    watched = ([cosim] if cosim is not None else []) + [listener, *peers]
+    readable, _, _ = select.select(watched, [], [], timeout)
+    for sock in readable:
+        if sock is cosim:
+            continue
+        if sock is listener:
+            peer, _ = listener.accept()
+            peer.settimeout(1.0)
+            peers[peer] = bytearray()
+            continue
+        try:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("closed")
+            peers[sock].extend(chunk)
+            if len(peers[sock]) > 8192:
+                raise ConnectionError("command too long")
+            while b"\n" in peers[sock]:
+                raw, _, rest = peers[sock].partition(b"\n")
+                peers[sock] = bytearray(rest)
+                try:
+                    apply_command(model, raw.decode("utf-8"), world.now())
+                except (ValueError, UnicodeError, RuntimeError) as exc:
+                    reply = f"error {exc}\n"
+                else:
+                    reply = "ok\n"
+                sock.sendall(reply.encode("utf-8"))
+        except (OSError, ConnectionError):
+            peers.pop(sock, None)
+            sock.close()
+    return cosim is not None and cosim in readable
+
+
+def connect_with_retry(host, port, timeout_s, on_wait=None):
     deadline = time.monotonic() + timeout_s
     while True:
         try:
@@ -259,26 +312,47 @@ def connect_with_retry(host, port, timeout_s):
         except OSError:
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"Could not connect to {host}:{port}") from None
-            time.sleep(0.05)
+            if on_wait:
+                on_wait()
+            else:
+                time.sleep(0.05)
 
 
 def serve(args):
     world = WorldClock(args.world_state, args.route)
     model = GpsModel(args.library, args.route, world.route_start_ns // 1_000_000)
-    uart = cosim = None
+    if getattr(args, "sky", None) == "off":
+        model.settings["sky"] = False
+    if getattr(args, "antenna", None) == "off":
+        model.settings["antenna"] = False
+    if getattr(args, "ack", None) == "off":
+        model.settings["ack"] = 2
+    uart = cosim = listener = None
+    peers = {}
     sent = 0
     parked_at = -1
     saved_at = time.monotonic()
     try:
-        uart = connect_with_retry(args.host, args.port, args.connect_timeout)
+        control = getattr(args, "control", None)
+        if isinstance(control, str) and control:
+            listener = socket.socket()
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(parse_control_address(control))
+            listener.listen()
+            listener.setblocking(False)
+        on_wait = (lambda: service_control(listener, peers, model, world, timeout=0.05)) if listener else None
+        uart = connect_with_retry(args.host, args.port, args.connect_timeout, on_wait)
         host, port = args.cosim.rsplit(":", 1)
-        cosim = connect_with_retry(host, int(port), args.connect_timeout)
+        cosim = connect_with_retry(host, int(port), args.connect_timeout, on_wait)
         cosim.settimeout(None)
         clock = CosimClock(cosim, args.fast)
         model.apply(*world.now())
         duration = model.lib.gps_duration_ms(model.handle)
         print(f"C++ GPS: route={args.route.name}, moving={model.lib.gps_distance_m(model.handle):.1f} m, duration={duration/1000:.1f}s; world UTC={utc_text(world.utc_ns)}", flush=True)
         while True:
+            if listener is not None:
+                while not service_control(listener, peers, model, world, cosim=cosim, timeout=0.1):
+                    pass
             _, payload = clock.recv_frame()
             if payload is None:
                 break
@@ -313,7 +387,7 @@ def serve(args):
     finally:
         world.save()
         model.close()
-        for sock in (uart, cosim):
+        for sock in (uart, cosim, listener, *list(peers)):
             if sock:
                 sock.close()
         print(f"GPS stopped: sent={sent} B; world UTC={utc_text(world.utc_ns)}", flush=True)
@@ -334,7 +408,13 @@ def main():
     parser.add_argument("--route", type=Path, default=ROOT / "routes/quick_trip.route")
     parser.add_argument("--world-state", type=Path, required=True)
     parser.add_argument("--library", type=Path, required=True)
+    parser.add_argument("--control", help="optional loopback HOST:PORT for runtime fault control")
+    parser.add_argument("--sky", choices=("on", "off"), default="on")
+    parser.add_argument("--antenna", choices=("on", "off"), default="on")
+    parser.add_argument("--ack", choices=("on", "off"), default="on")
     args = parser.parse_args()
+    if args.control and parse_control_address(args.control)[0] != "127.0.0.1":
+        parser.error("--control must bind 127.0.0.1")
     if not 0 < args.quantum_ms <= 1000:
         parser.error("--quantum-ms must be greater than 0 and at most 1000")
     serve(args)

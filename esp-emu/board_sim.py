@@ -310,6 +310,13 @@ class Board:
             # Only a VBUS insert edge powers the PMU on; USB left in does not.
             if not self.pmu.powered and inserted:
                 self.wake("usb")
+        elif command == "power" and value == "cut":
+            self.boot_held = False
+            self.oled.power_off()
+            self.oled.power_on()
+            self.publish()
+            self.pmu.off_source = 0
+            self.pmu.power_on()
         elif command == "power" and value in ("short", "long"):
             if not self.pmu.powered and value == "short":
                 self.wake("power")

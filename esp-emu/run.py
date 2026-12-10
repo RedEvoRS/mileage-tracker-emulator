@@ -26,14 +26,26 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ROUTE = ROOT / "routes/quick_trip.route"
 FQBN = "esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashSize=8M,PSRAM=enabled"
-SSID, PASSWORD = "emu-wifi", "emu-wifi-pass"
+SSID, SSID_OFF, PASSWORD = "emu-wifi", "emu-wifi-off", "emu-wifi-pass"
+WRONG_TOKEN = "emu-wrong-token"
+BOARD_COMMANDS = frozenset({"usb", "boot", "battery", "battery-mv", "die", "air", "rtc"})
 SERVER = """
 import json, os, sys
 c = json.load(sys.stdin)
 os.environ.update(INGEST_AUTH_TOKEN=c['token'], DISPLAY_TZ='UTC', INGEST_DATA_ROOT=c['data'])
 sys.path.insert(0, c['app'])
 import app
-app.app.run(host='127.0.0.1', port=c['port'], debug=False, threaded=True, use_reloader=False)
+if c.get('error_status'):
+    from flask import request
+    code = int(c['error_status'])
+    @app.app.before_request
+    def _fault_error():
+        if request.path != '/health':
+            request.get_data(cache=False)
+            return ('simulated server error', code)
+# Single-threaded so ingest's SIGALRM-bounded body drain runs on the main thread
+# (matching Gunicorn sync workers) and 401 replies do not reset large uploads.
+app.app.run(host='127.0.0.1', port=c['port'], debug=False, threaded=False, use_reloader=False)
 """
 
 
@@ -241,6 +253,13 @@ class Session:
         self.log.write(text + "\n")
         self.log.flush()
 
+    def stop_process(self, process):
+        try:
+            stop(process)
+        finally:
+            if process in self.processes:
+                self.processes.remove(process)
+
     def close(self):
         errors = []
         for process in reversed(self.processes):
@@ -283,6 +302,205 @@ def enrolled(data):
         return False  # Server may still be creating its schema or writing a snapshot.
 
 
+def server_payload(config, data, app_dir, token_ok=True, error_status=0):
+    return dict(token=config["token"] if token_ok else WRONG_TOKEN,
+                data=str(data), port=config["port"], app=str(app_dir),
+                error_status=int(error_status))
+
+
+def gps_command(args, state, uart, cosim, gps_control, gps_state):
+    command = [sys.executable, "-u", str(ROOT / "esp-emu/gps_sim.py"),
+               "--port", str(uart), "--connect-timeout", "60", "--cosim", address(cosim),
+               "--control", address(gps_control),
+               "--sky", gps_state["sky"], "--antenna", gps_state["antenna"], "--ack", gps_state["ack"],
+               "--route", str(args.route), "--library", str(args.gps_library),
+               "--world-state", str(state / "world.json")]
+    if args.fast:
+        command += ["--fast"]
+    return command
+
+
+def emu_command(args, state, flash, elf, sd, uart, control, cosim, *, sd_inserted=True, wifi_on=True):
+    command = [str(args.esp_emu), "--chip", "esp32s3", "--firmware", str(flash),
+               "--elf", str(elf), "--save-state", "--no-panic-intercept", "--psram-size", "8M",
+               "--console", "usb-jtag", "--net", "user,net=10.0.2.0/24",
+               "--wifi-ssid", SSID if wifi_on else SSID_OFF, "--wifi-password", PASSWORD,
+               "--uart1-tcp", address(uart), "--control-tcp", address(control),
+               "--log-file", str(state / "logs/esp-emu.log"), "--cosim-tcp", address(cosim)]
+    if sd_inserted:
+        command += ["--sd", f"{sd},cs=47"]
+    if not args.board_sim:
+        command += ["--cosim-board", str(ROOT / "esp-emu/board.json")]
+    return command
+
+
+class Controller:
+    """Typed runner command handler shared by the console and future web UI."""
+
+    def __init__(self, *, sd_path, has_board, emu_running, emu_control, gps_control,
+                 board_control, stop_server, start_server, power_cut):
+        self.sd_path = Path(sd_path)
+        self.has_board = bool(has_board)
+        self._emu_running = emu_running
+        self._emu_control = emu_control
+        self._gps_control = gps_control
+        self._board_control = board_control
+        self._stop_server = stop_server
+        self._start_server = start_server
+        self._power_cut = power_cut
+        self.sd_inserted = True
+        self.wifi_on = True
+        self.server_up = True
+        self.server_token_ok = True
+        self.server_error = False
+        self.gps_state = {"sky": "on", "antenna": "on", "ack": "on"}
+        self.quit_requested = False
+
+    def _server_note(self):
+        notes = []
+        if not self.server_token_ok:
+            notes.append("token=wrong")
+        if self.server_error:
+            notes.append("error=503")
+        return f" ({', '.join(notes)})" if notes else ""
+
+    def _restart_server(self):
+        try:
+            self._stop_server()
+        finally:
+            self.server_up = False
+        self._start_server(self.server_token_ok, 503 if self.server_error else 0)
+        self.server_up = True
+
+    def execute(self, raw_line):
+        text = (raw_line or "").strip()
+        if not text:
+            return ""
+        words = text.lower().split()
+        try:
+            return self._dispatch(words)
+        except (OSError, RuntimeError, ValueError) as error:
+            return f"error {error}"
+
+    def _dispatch(self, words):
+        head = words[0]
+        if head == "quit":
+            if len(words) != 1:
+                return "error usage: quit"
+            self.quit_requested = True
+            return "ok quitting"
+        if head == "help":
+            if len(words) != 1:
+                return "error usage: help"
+            board_help = "; board: usb, power short|long, boot, battery, battery-mv, die, air, rtc" if self.has_board else ""
+            return ("ok commands: sd out|in, wifi off|on, server down|up|token wrong|right|error on|off, "
+                    f"gps sky|antenna|ack off|on, reset, power cut, quit{board_help}")
+        if head == "reset":
+            if len(words) != 1:
+                return "error usage: reset"
+            if not self._emu_running():
+                return "error chip is powered off"
+            reply = self._emu_control("reset --soft")
+            return "ok soft reset" if reply.startswith("ok") else f"error {reply or 'no reply from ESP-EMU'}"
+        if head == "power":
+            if words == ["power", "cut"]:
+                if not self._emu_running():
+                    return "error chip is powered off"
+                self._power_cut()
+                notes = (["sd=out"] if not self.sd_inserted else []) + (["wifi=off"] if not self.wifi_on else [])
+                suffix = f" ({', '.join(notes)})" if notes else ""
+                return f"ok power cut; rebooted{suffix}"
+            if len(words) == 2 and words[1] in ("short", "long"):
+                if not self.has_board:
+                    return "error power short/long require --board-sim"
+                return self._board_control(" ".join(words)) or "error no reply from board"
+            return "error usage: power cut" + (" | power short | power long" if self.has_board else "")
+        if head == "sd":
+            if words == ["sd", "out"]:
+                if not self.sd_inserted:
+                    return "ok sd already out"
+                if not self._emu_running():
+                    self.sd_inserted = False
+                    return "ok sd out (card will stay out at next boot)"
+                reply = self._emu_control("sd eject")
+                if not reply.startswith("ok"):
+                    return f"error {reply or 'no reply from ESP-EMU'}"
+                self.sd_inserted = False
+                return "ok sd out"
+            if words == ["sd", "in"]:
+                if self.sd_inserted:
+                    return "ok sd already in"
+                if not self._emu_running():
+                    self.sd_inserted = True
+                    return "ok sd in (card will be present at next boot)"
+                reply = self._emu_control(f"sd insert {self.sd_path},cs=47")
+                if not reply.startswith("ok"):
+                    return f"error {reply or 'no reply from ESP-EMU'}"
+                self.sd_inserted = True
+                return "ok sd in (firmware remounts on reboot)"
+            return "error usage: sd out | sd in"
+        if head == "wifi":
+            if len(words) == 2 and words[1] in ("off", "on"):
+                self.wifi_on = words[1] == "on"
+                if self._emu_running():
+                    return (f"ok wifi {words[1]} (applies on next ESP-EMU restart: "
+                            "power cut or power off/on; soft reset keeps current AP)")
+                return f"ok wifi {words[1]} (applies at next boot)"
+            return "error usage: wifi off | wifi on"
+        if head == "server":
+            if words == ["server", "down"]:
+                if not self.server_up:
+                    return "ok server already down"
+                self._stop_server()
+                self.server_up = False
+                return "ok server down"
+            if words == ["server", "up"]:
+                if self.server_up:
+                    return "ok server already up"
+                self._start_server(self.server_token_ok, 503 if self.server_error else 0)
+                self.server_up = True
+                return f"ok server up{self._server_note()}"
+            if len(words) == 3 and words[1] == "token" and words[2] in ("wrong", "right"):
+                want_ok = words[2] == "right"
+                if self.server_token_ok == want_ok:
+                    return f"ok server token already {words[2]}"
+                self.server_token_ok = want_ok
+                if self.server_up:
+                    self._restart_server()
+                    return f"ok server token {words[2]} (server restarted)"
+                return f"ok server token {words[2]} (server is down; applies on server up)"
+            if len(words) == 3 and words[1] == "error" and words[2] in ("on", "off"):
+                want_err = words[2] == "on"
+                if self.server_error == want_err:
+                    return f"ok server error already {words[2]}"
+                self.server_error = want_err
+                if self.server_up:
+                    self._restart_server()
+                    note = "HTTP 503 on uploads/events" if want_err else "normal responses"
+                    return f"ok server error {words[2]} ({note}; server restarted)"
+                return f"ok server error {words[2]} (server is down; applies on server up)"
+            return "error usage: server down | server up | server token wrong|right | server error on|off"
+        if head == "gps":
+            if len(words) == 3 and words[1] in ("sky", "antenna", "ack") and words[2] in ("on", "off"):
+                kind, state = words[1], words[2]
+                if self._emu_running():
+                    reply = self._gps_control(f"{kind} {state}")
+                    if not reply.startswith("ok"):
+                        return f"error {reply or 'no reply from GPS'}"
+                    self.gps_state[kind] = state
+                    if kind == "ack":
+                        return f"ok gps ack {state} (applies to next GPS configuration on boot/reset)"
+                    return f"ok gps {kind} {state}"
+                self.gps_state[kind] = state
+                return f"ok gps {kind} {state} (saved for next boot)"
+            return "error usage: gps sky|antenna|ack off|on"
+        if head in BOARD_COMMANDS:
+            if not self.has_board:
+                return f"error {head} requires --board-sim"
+            return self._board_control(" ".join(words)) or "error no reply from board"
+        return f"error unknown command: {head} (type 'help' for commands)"
+
+
 def run(args, state, config, merged, elf):
     data, flash = state / "data", state / "flash.bin"
     install_firmware(merged, flash)
@@ -292,43 +510,78 @@ def run(args, state, config, merged, elf):
                         str(sd), "--size-mib", "256"], check=True)
     data.mkdir(exist_ok=True)
     ports = set()
-    while len(ports) < 4:
+    while len(ports) < 5:
         candidate = free_port()
         if candidate != config["port"]:
             ports.add(candidate)
-    uart, control, cosim, board_control = sorted(ports)
+    uart, control, cosim, board_control, gps_control = sorted(ports)
     session = Session(state, config["token"])
-    board = emu = gps = None
+    server = board = emu = gps = None
     previous = set(data.rglob("*.gpx"))
     start = time.monotonic()
     uploaded_at = None
 
+    def start_server(token_ok=True, error_status=0):
+        nonlocal server
+        proc = session.start("server", [str(args.server_python), "-B", "-u", "-c", SERVER],
+                             stdin=subprocess.PIPE, cwd=str(ROOT))
+        json.dump(server_payload(config, data, args.tracker_dir / "server/mileage-ingest",
+                                 token_ok=token_ok, error_status=error_status), proc.stdin)
+        proc.stdin.close()
+        try:
+            wait_health(proc, config["port"])
+        except Exception:
+            try:
+                session.stop_process(proc)
+            except RuntimeError:
+                pass
+            raise
+        server = proc
+
+    def stop_server():
+        nonlocal server
+        old, server = server, None
+        session.stop_process(old)
+
+    def stop_chip():
+        nonlocal emu, gps
+        old_emu, old_gps = emu, gps
+        emu = gps = None
+        try:
+            session.stop_process(old_emu)
+        finally:
+            session.stop_process(old_gps)
+
     def boot():
-        gps_args = [sys.executable, "-u", str(ROOT / "esp-emu/gps_sim.py"),
-                    "--port", str(uart), "--connect-timeout", "60", "--cosim", address(cosim),
-                    "--route", str(args.route), "--library", str(args.gps_library),
-                    "--world-state", str(state / "world.json")]
-        if args.fast:
-            gps_args += ["--fast"]
-        gps_process = session.start("gps", gps_args)
-        command = [str(args.esp_emu), "--chip", "esp32s3", "--firmware", str(flash),
-                   "--elf", str(elf), "--save-state", "--no-panic-intercept", "--psram-size", "8M",
-                   "--console", "usb-jtag", "--net", "user,net=10.0.2.0/24",
-                   "--wifi-ssid", SSID, "--wifi-password", PASSWORD, "--sd", f"{sd},cs=47",
-                   "--uart1-tcp", address(uart), "--control-tcp", address(control),
-                   "--log-file", str(state / "logs/esp-emu.log")]
-        command += ["--cosim-tcp", address(cosim)]
-        if not args.board_sim:
-            command += ["--cosim-board", str(ROOT / "esp-emu/board.json")]
-        return session.start("serial", command, stdin=subprocess.DEVNULL), gps_process
+        gps_process = session.start("gps", gps_command(args, state, uart, cosim, gps_control,
+                                                       controller.gps_state))
+        emu_process = session.start("serial", emu_command(args, state, flash, elf, sd, uart, control,
+                                                          cosim, sd_inserted=controller.sd_inserted,
+                                                          wifi_on=controller.wifi_on),
+                                    stdin=subprocess.DEVNULL)
+        return emu_process, gps_process
+
+    def do_power_cut():
+        nonlocal emu, gps
+        stop_chip()
+        if board:
+            reply = send_command(board_control, "power cut")
+            if not reply.startswith("ok"):
+                raise RuntimeError(f"board power cut failed: {reply}")
+        emu, gps = boot()
+
+    controller = Controller(
+        sd_path=sd, has_board=args.board_sim,
+        emu_running=lambda: emu is not None,
+        emu_control=lambda cmd: send_command(control, cmd),
+        gps_control=lambda cmd: send_command(gps_control, cmd),
+        board_control=lambda cmd: send_command(board_control, cmd),
+        stop_server=stop_server, start_server=start_server,
+        power_cut=do_power_cut,
+    )
 
     try:
-        server = session.start("server", [str(args.server_python), "-B", "-u", "-c", SERVER],
-                               stdin=subprocess.PIPE, cwd=str(ROOT))
-        json.dump(dict(token=config["token"], data=str(data), port=config["port"],
-                       app=str(args.tracker_dir / "server/mileage-ingest")), server.stdin)
-        server.stdin.close()
-        wait_health(server, config["port"])
+        start_server()
         print(f"Local ingest ready: http://{address(config['port'])}; trips: {data}", flush=True)
         if args.board_sim:
             command = [sys.executable, "-u", str(ROOT / "esp-emu/board_sim.py"),
@@ -342,24 +595,21 @@ def run(args, state, config, merged, elf):
                 session.events.put(("input", line.strip()))
 
         threading.Thread(target=keyboard, daemon=True).start()
-        print("Commands: reset, quit" + (", or board commands (usb off/on, power short)." if board else "."), flush=True)
+        print("Commands: sd out|in, wifi off|on, server down|up|token|error, gps sky|antenna|ack, "
+              "reset, power cut, help, quit" + (", or board commands." if board else "."), flush=True)
         while True:
             try:
                 name, line = session.events.get(timeout=0.2)
             except queue.Empty:
                 name, line = "", ""
             if name == "input":
-                if line == "quit":
+                if not line:
+                    continue
+                reply = controller.execute(line)
+                if reply:
+                    session.write("control", reply)
+                if controller.quit_requested:
                     break
-                try:
-                    if line == "reset" and emu:
-                        session.write("control", send_command(control, "reset --soft"))
-                    elif board and line:
-                        session.write("control", send_command(board_control, line))
-                    elif line:
-                        session.write("control", "No board process for this command.")
-                except OSError as error:
-                    session.write("control", f"Command failed: {error}")
             elif name:
                 session.write(name, line)
                 if name == "board":
@@ -368,12 +618,10 @@ def run(args, state, config, merged, elf):
                     except (ValueError, AttributeError):
                         event = None
                     if event == "power_off" and emu:
-                        stop(emu)
-                        stop(gps)
-                        emu = gps = None
+                        stop_chip()
                     elif event == "power_on" and emu is None:
                         emu, gps = boot()
-            if server.poll() is not None or (board and board.poll() is not None):
+            if (server and server.poll() is not None) or (board and board.poll() is not None):
                 raise RuntimeError("A required helper exited; see the run log")
             if emu and emu.poll() is not None:
                 raise RuntimeError(f"ESP-EMU exited ({emu.returncode}); see the run log")

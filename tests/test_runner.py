@@ -126,5 +126,164 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(compile_call.call_count, 3)
 
 
+class FaultControlTests(unittest.TestCase):
+    def make_controller(self, *, has_board=True, running=True):
+        self.running = running
+        self.calls = []
+        self.emu_replies = {}
+        self.gps_replies = {}
+        self.board_replies = {}
+
+        def emu_control(cmd):
+            self.calls.append(("emu", cmd))
+            return self.emu_replies.get(cmd, "ok")
+
+        def gps_control(cmd):
+            self.calls.append(("gps", cmd))
+            return self.gps_replies.get(cmd, "ok")
+
+        def board_control(cmd):
+            self.calls.append(("board", cmd))
+            return self.board_replies.get(cmd, "ok")
+
+        def stop_server():
+            self.calls.append(("server", "stop"))
+
+        def start_server(token_ok, error_status):
+            self.calls.append(("server", "start", token_ok, error_status))
+
+        def power_cut():
+            self.calls.append(("power_cut",))
+
+        return runner.Controller(
+            sd_path=Path("/tmp/sd.img"),
+            has_board=has_board,
+            emu_running=lambda: self.running,
+            emu_control=emu_control,
+            gps_control=gps_control,
+            board_control=board_control,
+            stop_server=stop_server,
+            start_server=start_server,
+            power_cut=power_cut,
+        )
+
+    def test_sd_out_and_in_track_state_and_honor_emu_errors(self):
+        ctl = self.make_controller()
+        self.assertEqual(ctl.execute("sd out"), "ok sd out")
+        self.assertFalse(ctl.sd_inserted)
+        self.assertEqual(self.calls[-1], ("emu", "sd eject"))
+        self.assertEqual(ctl.execute("sd out"), "ok sd already out")
+        self.assertEqual(len(self.calls), 1)
+        reply = ctl.execute("sd in")
+        self.assertTrue(reply.startswith("ok sd in"))
+        self.assertTrue(ctl.sd_inserted)
+        self.assertEqual(self.calls[-1], ("emu", f"sd insert {Path('/tmp/sd.img')},cs=47"))
+
+        self.emu_replies["sd eject"] = "err: busy"
+        self.assertEqual(ctl.execute("sd out"), "error err: busy")
+        self.assertTrue(ctl.sd_inserted)
+
+        self.running = False
+        self.assertIn("next boot", ctl.execute("sd out"))
+        self.assertFalse(ctl.sd_inserted)
+        self.assertIn("next boot", ctl.execute("sd in"))
+        self.assertTrue(ctl.sd_inserted)
+
+    def test_wifi_sets_next_boot_flag_and_documents_limit_in_reply(self):
+        ctl = self.make_controller()
+        reply = ctl.execute("wifi off")
+        self.assertFalse(ctl.wifi_on)
+        self.assertIn("restart", reply)
+        self.assertIn("soft reset", reply)
+        reply = ctl.execute("wifi on")
+        self.assertTrue(ctl.wifi_on)
+        self.assertTrue(reply.startswith("ok wifi on"))
+
+    def test_server_down_up_token_and_error_controls(self):
+        ctl = self.make_controller()
+        self.assertEqual(ctl.execute("server down"), "ok server down")
+        self.assertFalse(ctl.server_up)
+        self.assertEqual(ctl.execute("server down"), "ok server already down")
+        self.assertIn("applies on server up", ctl.execute("server token wrong"))
+        self.assertIn("applies on server up", ctl.execute("server error on"))
+        self.assertEqual(ctl.execute("server up"), "ok server up (token=wrong, error=503)")
+        self.assertTrue(ctl.server_up)
+        self.assertEqual(self.calls[-1], ("server", "start", False, 503))
+
+        self.assertIn("restarted", ctl.execute("server token right"))
+        self.assertEqual(self.calls[-2:], [("server", "stop"), ("server", "start", True, 503)])
+        self.assertIn("restarted", ctl.execute("server error off"))
+        self.assertEqual(self.calls[-2:], [("server", "stop"), ("server", "start", True, 0)])
+
+    def test_gps_controls_forward_live_and_persist_when_off(self):
+        ctl = self.make_controller()
+        self.assertEqual(ctl.execute("gps sky off"), "ok gps sky off")
+        self.assertEqual(ctl.execute("gps antenna off"), "ok gps antenna off")
+        self.assertIn("next GPS configuration", ctl.execute("gps ack off"))
+        self.assertEqual(ctl.gps_state, {"sky": "off", "antenna": "off", "ack": "off"})
+        self.assertEqual(self.calls, [("gps", "sky off"), ("gps", "antenna off"), ("gps", "ack off")])
+
+        self.running = False
+        self.assertIn("next boot", ctl.execute("gps sky on"))
+        self.assertEqual(ctl.gps_state["sky"], "on")
+        self.assertEqual(len(self.calls), 3)
+
+    def test_reset_power_cut_board_passthrough_and_errors(self):
+        ctl = self.make_controller(has_board=True)
+        self.assertEqual(ctl.execute("reset"), "ok soft reset")
+        self.assertEqual(self.calls[-1], ("emu", "reset --soft"))
+        self.assertEqual(ctl.execute("power cut"), "ok power cut; rebooted")
+        self.assertEqual(self.calls[-1], ("power_cut",))
+        self.assertEqual(ctl.execute("power short"), "ok")
+        self.assertEqual(self.calls[-1], ("board", "power short"))
+        self.assertEqual(ctl.execute("usb off"), "ok")
+        self.assertEqual(self.calls[-1], ("board", "usb off"))
+
+        self.running = False
+        self.assertEqual(ctl.execute("reset"), "error chip is powered off")
+        self.assertEqual(ctl.execute("power cut"), "error chip is powered off")
+
+        no_board = self.make_controller(has_board=False)
+        self.assertIn("--board-sim", no_board.execute("usb off"))
+        self.assertIn("--board-sim", no_board.execute("power long"))
+
+        for bad in ("sd", "sd toggle", "wifi maybe", "server", "server token", "server error 500",
+                    "gps sky", "gps power off", "reset now", "power", "power maybe", "nonsense", "quit now"):
+            self.assertTrue(ctl.execute(bad).startswith("error "), bad)
+        self.assertEqual(ctl.execute("   "), "")
+        self.assertEqual(ctl.execute("quit"), "ok quitting")
+        self.assertTrue(ctl.quit_requested)
+
+    def test_command_builders_and_server_payload_reflect_fault_state(self):
+        args = argparse.Namespace(
+            esp_emu=Path("/bin/esp-emu"), route=Path("/tmp/r.route"),
+            gps_library=Path("/tmp/libgps.so"), fast=True, board_sim=True,
+        )
+        emu_off = runner.emu_command(args, Path("/tmp/st"), Path("/tmp/f.bin"), Path("/tmp/fw.elf"),
+                                     Path("/tmp/sd.img"), 1, 2, 3, sd_inserted=False, wifi_on=False)
+        self.assertNotIn("--sd", emu_off)
+        self.assertEqual(emu_off[emu_off.index("--wifi-ssid") + 1], runner.SSID_OFF)
+
+        emu_on = runner.emu_command(args, Path("/tmp/st"), Path("/tmp/f.bin"), Path("/tmp/fw.elf"),
+                                    Path("/tmp/sd.img"), 1, 2, 3, sd_inserted=True, wifi_on=True)
+        self.assertIn("--sd", emu_on)
+        self.assertEqual(emu_on[emu_on.index("--wifi-ssid") + 1], runner.SSID)
+
+        gps_cmd = runner.gps_command(args, Path("/tmp/st"), 1, 3, 5,
+                                     {"sky": "off", "antenna": "off", "ack": "off"})
+        self.assertIn("--control", gps_cmd)
+        self.assertEqual(gps_cmd[gps_cmd.index("--control") + 1], "127.0.0.1:5")
+        self.assertEqual(gps_cmd[gps_cmd.index("--sky") + 1], "off")
+        self.assertEqual(gps_cmd[gps_cmd.index("--antenna") + 1], "off")
+        self.assertEqual(gps_cmd[gps_cmd.index("--ack") + 1], "off")
+
+        cfg = dict(port=8123, token="secret-fixture")
+        self.assertEqual(runner.server_payload(cfg, Path("/tmp/d"), Path("/tmp/a"), token_ok=False, error_status=503),
+                         dict(token=runner.WRONG_TOKEN, data=str(Path("/tmp/d")), port=8123,
+                              app=str(Path("/tmp/a")), error_status=503))
+        self.assertIn("host='127.0.0.1'", runner.SERVER)
+        self.assertIn("threaded=False", runner.SERVER)
+
+
 if __name__ == "__main__":
     unittest.main()
