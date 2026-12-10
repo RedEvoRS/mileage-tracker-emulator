@@ -56,6 +56,7 @@ class AXP2101(Regfile):
         self.percent = 85
         self.battery_mv = 4050
         self.die_c = 30.0
+        self.off_source = 0  # register 0x21 after the next power-on; kept while off
         self.powered = True
         self.power_on()
 
@@ -64,6 +65,7 @@ class AXP2101(Regfile):
         for reg, value in {3: 0x4A, 0x1A: 0x55, 0x90: 0x14, 0x96: 13}.items():
             self.regs[reg] = value
         self.regs[0x20] = 4 if self.usb else 1
+        self.regs[0x21] = self.off_source
         self.powered = True
         self.pointer = 0
         self.refresh()
@@ -119,6 +121,7 @@ class AXP2101(Regfile):
             self.regs[reg] = value
         if reg == 0x10 and value & 1 and self.powered:
             self.powered = False
+            self.off_source = 2  # bit 1: switched off by software
             self.regs[reg] &= ~1
             self.emit({"event": "power_off", "reason": "pmu_shutdown"})
         self.report_charging(before)
@@ -242,6 +245,7 @@ class Board:
             self.rtc.advance(max(0, round((self.wall_time() - state["saved_wall"]) * NS)))
             for name in ("usb", "percent", "battery_mv", "die_c"):
                 setattr(self.pmu, name, state["pmu"][name])
+            self.pmu.off_source = state["pmu"].get("off_source", 0)
             self.pmu.power_on()
             self.air.air_c = state["air_c"]
 
@@ -283,7 +287,8 @@ class Board:
             return
         self.offline_tick()
         state = {"version": 1, "saved_wall": self.wall_time(), "rtc": self.rtc.snapshot(),
-                 "pmu": {k: getattr(self.pmu, k) for k in ("usb", "percent", "battery_mv", "die_c")},
+                 "pmu": {k: getattr(self.pmu, k)
+                         for k in ("usb", "percent", "battery_mv", "die_c", "off_source")},
                  "air_c": self.air.air_c}
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.state_path.with_name(self.state_path.name + ".tmp")

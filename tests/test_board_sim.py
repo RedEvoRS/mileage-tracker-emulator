@@ -75,6 +75,19 @@ class PowerTests(unittest.TestCase):
         self.assertTrue(board.pmu.powered)
         self.assertIn({"event": "power_on", "reason": "power"}, self.events)
         self.assertEqual(read(board.pmu, 0x49), b"\0")
+        self.assertEqual(read(board.pmu, 0x21), b"\2")  # software power-off source
+
+    def test_power_off_source_survives_a_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "board.json"
+            board = sim.Board(state_path=path, emit=self.events.append)
+            self.assertEqual(read(board.pmu, 0x21), b"\0")  # fresh board
+            write(board.pmu, 0x10, 1)
+            board.save()
+            restored = sim.Board(state_path=path, emit=self.events.append)
+            self.assertEqual(read(restored.pmu, 0x21), b"\2")
+            write(restored.pmu, 0x21, 0)  # read-only on the real chip
+            self.assertEqual(read(restored.pmu, 0x21), b"\2")
 
     def test_battery_threshold_irq(self):
         write(self.pmu, 0x40, 0xC0)

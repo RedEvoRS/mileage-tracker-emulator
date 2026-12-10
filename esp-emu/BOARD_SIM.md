@@ -112,6 +112,9 @@ on` while USB is already present changes nothing. If ESP-EMU connects while
 the PMU is off, the board keeps EN low instead of pulsing it, so the chip
 cannot run until `power_on`. RTC time and the externally
 set battery/temperature values survive. Chip-only resets keep PMU registers.
+Register 0x21 (power-off source) also survives: after a software power-off it
+reads 0x02 at the next power-on, as on the real chip, so the firmware's boot
+log shows `power-off source 0x02`. A fresh board reads 0x00.
 
 USB removal alone does not immediately power off idle firmware: Stage 4 waits
 its normal ten-minute battery-idle interval. A POWER long press requests the
