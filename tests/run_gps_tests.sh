@@ -11,6 +11,7 @@
 #   TINYGPS_DIR  TinyGPSPlus src/ folder
 #                (default: ~/Documents/Arduino/libraries/TinyGPSPlus/src)
 #   CXX          C++20 compiler command (default: g++, clang++, or `python -m ziglang c++`)
+#   EMU_TOOLS_PYTHON Python with ziglang (default: ~/venv-emu-tools/bin/python)
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -28,9 +29,10 @@ fi
 if [ -n "${CXX:-}" ]; then cxx=($CXX)
 elif command -v g++ >/dev/null 2>&1; then cxx=(g++)
 elif command -v clang++ >/dev/null 2>&1; then cxx=(clang++)
-elif python -m ziglang version >/dev/null 2>&1; then cxx=(python -m ziglang c++)
+elif "${EMU_TOOLS_PYTHON:-$HOME/venv-emu-tools/bin/python}" -m ziglang version >/dev/null 2>&1; then
+    cxx=("${EMU_TOOLS_PYTHON:-$HOME/venv-emu-tools/bin/python}" -m ziglang c++)
 else
-    echo "No C++ compiler found: set CXX, install g++/clang++, or pip install ziglang" >&2
+    echo "No C++ compiler found: set CXX or install ziglang in EMU_TOOLS_PYTHON (see README)" >&2
     exit 2
 fi
 

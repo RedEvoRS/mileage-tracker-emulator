@@ -1,0 +1,7 @@
+# Short synthetic drive. Parked fixes continue indefinitely after the last leg.
+origin 45 -93 260
+
+# Leave time for a fresh flash's first boot and GPS configuration.
+park 15
+drive 0 300m 25
+park 1

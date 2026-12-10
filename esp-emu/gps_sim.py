@@ -1,152 +1,149 @@
 #!/usr/bin/env python3
-"""Minimal u-blox MAX-M10S GPS simulator for ESP-EMU's --uart1-tcp bridge.
-
-Generates synthetic coordinates at runtime (no baked-in real locations), sends
-1 Hz NMEA RMC+GGA (plus GSV every 5 epochs), answers UBX CFG-VALSET (06 8A)
-with ACK-ACK (05 01), emits UBX NAV-PVT (01 07) once configured, and answers
-UBX MON-RF (0A 38) polls.
-
-Optionally connects to ESP-EMU's --cosim-tcp socket as a clock holder
-(--cosim-clock HOST:PORT) to run faster than wall-clock time while keeping
-1 Hz GPS epochs locked to emulated time.
-"""
+"""C++ MAX-M10S model over ESP-EMU UART1, paced by its co-simulation clock."""
 
 import argparse
-from datetime import datetime, timedelta, timezone
+import ctypes as ct
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
 import select
+import shlex
+import shutil
 import socket
 import struct
+import subprocess
+import sys
 import time
 
-
-def nmea_sentence(body: str) -> bytes:
-    ck = 0
-    for ch in body.encode("ascii"):
-        ck ^= ch
-    return f"${body}*{ck:02X}\r\n".encode("ascii")
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def ubx_frame(cls: int, msg_id: int, payload: bytes) -> bytes:
-    hdr = struct.pack("<BBBBH", 0xB5, 0x62, cls, msg_id, len(payload))
-    cka = 0
-    ckb = 0
-    for b in hdr[2:] + payload:
-        cka = (cka + b) & 0xFF
-        ckb = (ckb + cka) & 0xFF
-    return hdr + payload + bytes((cka, ckb))
+def compiler(tools_python=None):
+    if os.environ.get("CXX"):
+        return shlex.split(os.environ["CXX"], posix=os.name != "nt")
+    for name in ("g++", "clang++"):
+        if shutil.which(name):
+            return [name]
+    python = str(Path(tools_python or os.environ.get("EMU_TOOLS_PYTHON", Path.home() / "venv-emu-tools/bin/python")).expanduser())
+    if Path(python).is_file() and subprocess.run([python, "-m", "ziglang", "version"],
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        return [python, "-m", "ziglang", "c++"]
+    raise RuntimeError("No C++ compiler: set CXX or install ziglang in EMU_TOOLS_PYTHON (see README)")
 
 
-def fmt_nmea_deg(val: float, is_lat: bool) -> tuple[str, str]:
-    hemi = ("N" if val >= 0 else "S") if is_lat else ("E" if val >= 0 else "W")
-    a = abs(val)
-    deg = int(a)
-    minutes = (a - deg) * 60.0
-    width = 2 if is_lat else 3
-    return f"{deg:0{width}d}{minutes:07.4f}", hemi
+def build_library(tools_python=None):
+    cxx = compiler(tools_python)
+    sources = [ROOT / "world" / name for name in ("gps_receiver.h", "gps_receiver.cpp", "gps_capi.cpp")]
+    flags = ["-std=c++20", "-O2", "-shared"] + ([] if os.name == "nt" else ["-fPIC"])
+    identity = subprocess.check_output([*cxx, "--version"], stderr=subprocess.STDOUT)
+    digest = hashlib.sha256(identity + repr((cxx, flags)).encode())
+    for source in sources:
+        digest.update(source.read_bytes())
+    folder = ROOT / "build/gps_model"
+    folder.mkdir(parents=True, exist_ok=True)
+    key = digest.hexdigest()
+    target = folder / (key + (".dll" if os.name == "nt" else ".so"))
+    if not target.exists():
+        temporary = target.with_name(target.stem + f".{os.getpid()}.tmp" + target.suffix)
+        print("Building C++ GPS shared library.", flush=True)
+        subprocess.run([*cxx, *flags, *(str(p) for p in sources[1:]), "-o", str(temporary)], check=True)
+        temporary.replace(target)
+    (folder / f"library-path-{sys.platform}.txt").write_text(str(target.resolve()), encoding="utf-8")
+    return target
 
 
-def build_epoch(
-    dt: datetime,
-    lat: float,
-    lon: float,
-    speed_mps: float,
-    course_deg: float,
-    epoch_idx: int,
-    include_nav_pvt: bool,
-) -> bytes:
-    out = bytearray()
-    t_str = dt.strftime("%H%M%S.00")
-    d_str = dt.strftime("%d%m%y")
-    lat_s, ns = fmt_nmea_deg(lat, True)
-    lon_s, ew = fmt_nmea_deg(lon, False)
-    knots = speed_mps * 1.94384449
+class GpsModel:
+    """Receiver settings live here so a later control socket can call apply()."""
+    def __init__(self, library, route, route_start_ms):
+        self.lib = ct.CDLL(str(library))
+        definitions = {
+            "create": ([], ct.c_void_p), "destroy": ([ct.c_void_p], None),
+            "error": ([ct.c_void_p], ct.c_char_p),
+            "load_route": ([ct.c_void_p, ct.c_char_p, ct.c_int64], ct.c_int),
+            "apply": ([ct.c_void_p, *([ct.c_int] * 4), ct.c_uint32, ct.c_uint64, ct.c_int64], ct.c_int),
+            "rebase": ([ct.c_void_p, ct.c_uint64, ct.c_int64], ct.c_int),
+            "from_firmware": ([ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_uint64, ct.c_int64], ct.c_int),
+            "to_firmware": ([ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_uint64, ct.c_int64], ct.c_int),
+            "next_byte_ms": ([ct.c_void_p], ct.c_uint64),
+            "duration_ms": ([ct.c_void_p], ct.c_uint64), "distance_m": ([ct.c_void_p], ct.c_double),
+        }
+        for name, (arguments, result) in definitions.items():
+            function = getattr(self.lib, "gps_" + name)
+            function.argtypes, function.restype = arguments, result
+        self.handle = self.lib.gps_create()
+        if not self.handle:
+            raise RuntimeError("Cannot allocate GPS model")
+        self.settings = dict(powered=True, antenna=True, sky=True, ack=0, fix_ms=2000)
+        self.buffer = ct.create_string_buffer(4096)
+        try:
+            self.check(self.lib.gps_load_route(self.handle, os.fsencode(route), route_start_ms))
+        except Exception:
+            self.close()
+            raise
 
-    # Construct sentences dynamically so no literal position strings exist in source.
-    rmc_body = ",".join([
-        "GNRMC", t_str, "A", lat_s, ns, lon_s, ew,
-        f"{knots:.2f}", f"{course_deg:.1f}", d_str, "", "", "A",
-    ])
-    gga_body = ",".join([
-        "GNGGA", t_str, lat_s, ns, lon_s, ew,
-        "1", "08", "1.0", "100.0", "M", "0.0", "M", "", "",
-    ])
-    out.extend(nmea_sentence(rmc_body))
-    out.extend(nmea_sentence(gga_body))
+    def check(self, result):
+        if result <= 0:
+            raise RuntimeError(self.lib.gps_error(self.handle).decode("utf-8", errors="replace"))
 
-    if epoch_idx % 5 == 0:
-        gsv_body = "GPGSV,1,1,04,01,60,045,42,02,45,135,40,03,35,225,39,04,50,315,41"
-        out.extend(nmea_sentence(gsv_body))
+    def apply(self, mono_ms, utc_ms):
+        s = self.settings
+        self.check(self.lib.gps_apply(self.handle, s["powered"], s["antenna"], s["sky"], s["ack"], s["fix_ms"], mono_ms, utc_ms))
 
-    if include_nav_pvt:
-        # UBX-NAV-PVT (class 0x01, id 0x07), 92-byte payload.
-        payload = bytearray(92)
-        sec_of_week = ((dt.weekday() + 1) % 7) * 86400 + dt.hour * 3600 + dt.minute * 60 + dt.second
-        itow = sec_of_week * 1000
-        struct.pack_into("<IHBBBBB", payload, 0,
-                         itow, dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
-        payload[11] = 0x07  # validDate | validTime | fullyResolved
-        payload[20] = 3     # 3D fix
-        payload[21] = 0x01  # gnssFixOK
-        payload[23] = 8     # numSV
-        struct.pack_into("<ii", payload, 24, int(round(lon * 1e7)), int(round(lat * 1e7)))
-        struct.pack_into("<I", payload, 40, 2500)  # hAcc = 2.5 m (<= 5 m arm limit)
-        struct.pack_into("<i", payload, 60, int(round(speed_mps * 1000.0)))  # gSpeed mm/s
-        struct.pack_into("<I", payload, 68, 200)   # sAcc = 0.2 m/s (<= 0.5 m/s arm limit)
-        out.extend(ubx_frame(0x01, 0x07, bytes(payload)))
+    def rebase(self, mono_ms, utc_ms):
+        self.check(self.lib.gps_rebase(self.handle, mono_ms, utc_ms))
 
-    return bytes(out)
+    def from_firmware(self, data, mono_ms, utc_ms):
+        self.check(self.lib.gps_from_firmware(self.handle, data, len(data), mono_ms, utc_ms))
 
+    def to_firmware(self, mono_ms, utc_ms):
+        size = self.lib.gps_to_firmware(self.handle, self.buffer, len(self.buffer), mono_ms, utc_ms)
+        if size < 0:
+            self.check(0)
+        return self.buffer.raw[:size]
 
-def build_mon_rf() -> bytes:
-    payload = bytearray(28)
-    payload[0] = 0  # version
-    payload[1] = 1  # nBlocks
-    b = 4
-    payload[b + 1] = 1  # jammingState = ok
-    payload[b + 2] = 2  # antStatus = OK
-    payload[b + 3] = 1  # antPower = ON
-    struct.pack_into("<H", payload, b + 12, 80)    # noisePerMS
-    struct.pack_into("<H", payload, b + 14, 2457)  # agcCnt (~30%)
-    payload[b + 16] = 0                            # cwSuppress
-    return ubx_frame(0x0A, 0x38, bytes(payload))
+    def close(self):
+        if self.handle:
+            self.lib.gps_destroy(self.handle)
+            self.handle = None
 
 
-class UbxParser:
-    def __init__(self) -> None:
-        self.buf = bytearray()
+class WorldClock:
+    """Emulated time while attached; nonnegative host elapsed time between runs."""
+    def __init__(self, path, route, wall_ns=time.time_ns):
+        self.path, self.wall_ns = Path(path), wall_ns
+        wall = wall_ns()
+        key = hashlib.sha256(Path(route).read_bytes()).hexdigest()
+        self.utc_ns, self.route_start_ns = wall, wall
+        if self.path.exists():
+            state = json.loads(self.path.read_text())
+            if state["version"] != 1:
+                raise ValueError("Unsupported GPS world state version")
+            self.utc_ns = state["utc_ns"] + max(0, wall - state["saved_wall_ns"])
+            self.route_start_ns = state["route_start_ns"] if key == state["route_key"] else self.utc_ns
+        self.route_key = key
+        self.last_sim_ns = None
+        self.save()
 
-    def feed(self, data: bytes) -> list[tuple[int, int, bytes]]:
-        self.buf.extend(data)
-        frames = []
-        while len(self.buf) >= 8:
-            idx = self.buf.find(b"\xB5\x62")
-            if idx < 0:
-                if self.buf and self.buf[-1] == 0xB5:
-                    del self.buf[:-1]
-                else:
-                    self.buf.clear()
-                break
-            if idx > 0:
-                del self.buf[:idx]
-            if len(self.buf) < 6:
-                break
-            length = struct.unpack_from("<H", self.buf, 4)[0]
-            total = 6 + length + 2
-            if length > 1024:
-                del self.buf[:2]
-                continue
-            if len(self.buf) < total:
-                break
-            frame = bytes(self.buf[:total])
-            del self.buf[:total]
-            cka = 0
-            ckb = 0
-            for b in frame[2:-2]:
-                cka = (cka + b) & 0xFF
-                ckb = (ckb + cka) & 0xFF
-            if cka == frame[-2] and ckb == frame[-1]:
-                frames.append((frame[2], frame[3], frame[6:-2]))
-        return frames
+    def tick(self, sim_ns, reset=False):
+        rebased = self.last_sim_ns is not None and (reset or sim_ns < self.last_sim_ns)
+        if self.last_sim_ns is None or rebased:
+            self.utc_ns += sim_ns
+        else:
+            self.utc_ns += sim_ns - self.last_sim_ns
+        self.last_sim_ns = sim_ns
+        return rebased
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(dict(version=1, utc_ns=self.utc_ns, saved_wall_ns=self.wall_ns(),
+                                              route_start_ns=self.route_start_ns, route_key=self.route_key)) + "\n")
+        temporary.replace(self.path)
+
+    def now(self):
+        return (self.last_sim_ns or 0) // 1_000_000, self.utc_ns // 1_000_000
 
 
 # --- Minimal protobuf helpers for ESP-EMU --cosim-tcp clock holder ---
@@ -217,10 +214,12 @@ def _decode_pb(buf: bytes) -> dict[int, object]:
 
 
 class CosimClock:
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(self, sock: socket.socket, hold_clock=True) -> None:
         self.sock = sock
         # Register with Claim.time (field 23)
-        reg = _field(1, _varint(1)) + _ld(2, b"gps-clock") + _ld(3, _ld(23, b""))
+        reg = _field(1, _varint(1)) + _ld(2, b"gps-clock")
+        if hold_clock:
+            reg += _ld(3, _ld(23, b""))
         self.send(_ld(4, reg))
 
     def send(self, msg: bytes) -> None:
@@ -250,176 +249,102 @@ class CosimClock:
         return bytes(buf)
 
 
-def parse_schedule(spec: str) -> list[tuple[int, float]]:
-    out = []
-    for item in spec.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        dur_s, speed_s = item.split(":", 1)
-        out.append((int(dur_s), float(speed_s)))
-    if not out:
-        raise ValueError("Empty schedule")
-    return out
-
-
-def connect_with_retry(host: str, port: int, timeout_s: float, blocking: bool) -> socket.socket:
+def connect_with_retry(host, port, timeout_s):
     deadline = time.monotonic() + timeout_s
-    last_err = None
-    while time.monotonic() < deadline:
-        try:
-            sock = socket.create_connection((host, port), timeout=2.0)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.setblocking(blocking)
-            return sock
-        except OSError as exc:
-            last_err = exc
-            time.sleep(0.05)
-    raise RuntimeError(f"Could not connect to {host}:{port}: {last_err}")
-
-
-def handle_uart_rx(sock: socket.socket, parser: UbxParser, state: dict) -> bool:
-    """Drain any available bytes from firmware UART1 TX; returns False on EOF."""
     while True:
-        r, _, _ = select.select([sock], [], [], 0.0)
-        if not r:
-            return True
-        chunk = sock.recv(4096)
-        if not chunk:
-            return False
-        for cls, msg_id, payload in parser.feed(chunk):
-            if cls == 0x06 and msg_id == 0x8A:
-                sock.sendall(ubx_frame(0x05, 0x01, bytes((cls, msg_id))))
-                state["configured"] = True
-                print(
-                    f"[gps_sim] Received CFG-VALSET ({len(payload)} B) -> sent ACK-ACK; NAV-PVT enabled.",
-                    flush=True,
-                )
-            elif cls == 0x0A and msg_id == 0x38:
-                sock.sendall(build_mon_rf())
-                print("[gps_sim] Answered MON-RF poll.", flush=True)
+        try:
+            sock = socket.create_connection((host, port), timeout=2)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return sock
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Could not connect to {host}:{port}") from None
+            time.sleep(0.05)
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="MAX-M10S GPS simulator over ESP-EMU --uart1-tcp")
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=5561)
-    ap.add_argument("--cosim-clock", default="",
-                    help="Optional HOST:PORT of ESP-EMU --cosim-tcp to accelerate emulated time")
-    ap.add_argument("--quantum-ms", type=float, default=20.0,
-                    help="Emulated-time grant per step with --cosim-clock (default: 20 ms)")
-    ap.add_argument("--connect-timeout", type=float, default=15.0)
-    ap.add_argument("--lat", type=float, default=10.0, help="Starting latitude (synthetic)")
-    ap.add_argument("--lon", type=float, default=20.0, help="Starting longitude (synthetic)")
-    ap.add_argument(
-        "--schedule",
-        default="5:0,25:15,315:0",
-        help="Comma-separated secs:mps phases (default: 5s idle, 25s @ 15 m/s, 315s parked)",
-    )
-    ap.add_argument("--epoch-period", type=float, default=1.0,
-                    help="Wall-clock seconds per 1 Hz GPS epoch when not using --cosim-clock")
-    ap.add_argument("--start-utc", default="",
-                    help="ISO UTC start time (YYYY-MM-DDTHH:MM:SSZ); default is current UTC")
-    args = ap.parse_args()
-
-    schedule = parse_schedule(args.schedule)
-    if args.start_utc:
-        sim_dt = datetime.strptime(args.start_utc, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    else:
-        sim_dt = datetime.now(timezone.utc).replace(microsecond=0)
-
-    uart_sock = connect_with_retry(args.host, args.port, args.connect_timeout, blocking=False)
-    print(f"[gps_sim] Connected to UART1 {args.host}:{args.port}, schedule={schedule}", flush=True)
-
-    parser = UbxParser()
-    state = {"configured": False}
-    lat = args.lat
-    lon = args.lon
-    course_deg = 0.0
-    epoch_idx = 0
-    total_epochs = sum(d for d, _ in schedule)
-    phase_idx = 0
-    phase_elapsed = 0
-
-    def send_next_epoch() -> None:
-        nonlocal lat, epoch_idx, phase_idx, phase_elapsed, sim_dt
-        dur, speed_mps = schedule[phase_idx]
-        if speed_mps > 0:
-            lat += speed_mps / 111320.0
-        pkt = build_epoch(sim_dt, lat, lon, speed_mps, course_deg, epoch_idx, state["configured"])
-        uart_sock.sendall(pkt)
-        if phase_elapsed == 0:
-            print(
-                f"[gps_sim] Phase {phase_idx}: {dur}s at {speed_mps:.1f} m/s "
-                f"(t={sim_dt.strftime('%H:%M:%SZ')}, nav_pvt={state['configured']})",
-                flush=True,
-            )
-        epoch_idx += 1
-        phase_elapsed += 1
-        if phase_elapsed >= dur:
-            phase_idx += 1
-            phase_elapsed = 0
-        sim_dt += timedelta(seconds=1)
-
-    wall_t0 = time.monotonic()
+def serve(args):
+    world = WorldClock(args.world_state, args.route)
+    model = GpsModel(args.library, args.route, world.route_start_ns // 1_000_000)
+    uart = cosim = None
+    sent = 0
+    parked_at = -1
+    saved_at = time.monotonic()
     try:
-        if args.cosim_clock:
-            c_host, c_port_s = args.cosim_clock.rsplit(":", 1)
-            cosim_sock = connect_with_retry(c_host, int(c_port_s), args.connect_timeout, blocking=True)
-            clock = CosimClock(cosim_sock)
-            quantum_ns = int(args.quantum_ms * 1e6)
-            next_epoch_ns = 3_000_000_000  # let boot finish before first GPS epoch
-            last_at_ns = 0
-            print(f"[gps_sim] Holding cosim clock on {args.cosim_clock} (quantum={args.quantum_ms} ms)", flush=True)
-            try:
-                while True:
-                    _topic, payload = clock.recv_frame()
-                    if payload is None:
-                        break
-                    msg = _decode_pb(payload)
-                    if 41 in msg:  # TimeWaiting
-                        at_ns = int(msg.get(1, 0))
-                        if at_ns < last_at_ns:
-                            # Chip reset resets sim_time_ns; re-anchor next epoch.
-                            next_epoch_ns = at_ns + 3_000_000_000
-                        last_at_ns = at_ns
-                        if not handle_uart_rx(uart_sock, parser, state):
-                            break
-                        if epoch_idx < total_epochs and at_ns >= next_epoch_ns:
-                            send_next_epoch()
-                            next_epoch_ns = at_ns + 1_000_000_000
-                        elif epoch_idx >= total_epochs:
-                            # Release clock so firmware finishes any post-trip tasks freely.
-                            elapsed = time.monotonic() - wall_t0
-                            print(
-                                f"[gps_sim] Schedule done at sim={at_ns/1e9:.1f}s in {elapsed:.1f}s wall "
-                                f"({(at_ns/1e9)/max(elapsed, 0.001):.2f}x real-time); releasing clock.",
-                                flush=True,
-                            )
-                            clock.grant(1 << 62)
-                            break
-                        clock.grant(quantum_ns)
-            finally:
-                cosim_sock.close()
-        else:
-            next_tick = time.monotonic()
-            while epoch_idx < total_epochs:
-                now = time.monotonic()
-                wait = max(0.0, min(0.05, next_tick - now))
-                r, _, _ = select.select([uart_sock], [], [], wait)
-                if r and not handle_uart_rx(uart_sock, parser, state):
-                    print("[gps_sim] Peer closed UART1 TCP socket.", flush=True)
+        uart = connect_with_retry(args.host, args.port, args.connect_timeout)
+        host, port = args.cosim.rsplit(":", 1)
+        cosim = connect_with_retry(host, int(port), args.connect_timeout)
+        cosim.settimeout(None)
+        clock = CosimClock(cosim, args.fast)
+        model.apply(*world.now())
+        duration = model.lib.gps_duration_ms(model.handle)
+        print(f"C++ GPS: route={args.route.name}, moving={model.lib.gps_distance_m(model.handle):.1f} m, duration={duration/1000:.1f}s; world UTC={utc_text(world.utc_ns)}", flush=True)
+        while True:
+            _, payload = clock.recv_frame()
+            if payload is None:
+                break
+            message = _decode_pb(payload)
+            if 1 not in message and 41 not in message and 9 not in message:
+                continue
+            sim_ns = int(message.get(1, 0))
+            if world.tick(sim_ns, reset=9 in message):
+                model.rebase(*world.now())
+                print(f"GPS timeline rebased; world UTC={utc_text(world.utc_ns)}", flush=True)
+            now = world.now()
+            while select.select([uart], [], [], 0)[0]:
+                incoming = uart.recv(4096)
+                if not incoming:
+                    return
+                model.from_firmware(incoming, *now)
+            while True:
+                outgoing = model.to_firmware(*now)
+                if not outgoing:
                     break
-                if time.monotonic() >= next_tick:
-                    send_next_epoch()
-                    next_tick += args.epoch_period
-    except BrokenPipeError:
-        print("[gps_sim] Broken pipe (emulator exited).", flush=True)
+                uart.sendall(outgoing)
+                sent += len(outgoing)
+            route_ms = (world.utc_ns - world.route_start_ns) // 1_000_000
+            if route_ms >= duration and route_ms // 30000 != parked_at:
+                parked_at = route_ms // 30000
+                print(f"Parked GPS continues: sim={sim_ns/1e9:.1f}s, UART sent={sent} B, world UTC={utc_text(world.utc_ns)}; clock {'held' if args.fast else 'observed'}", flush=True)
+            if time.monotonic() - saved_at >= 1:
+                world.save()
+                saved_at = time.monotonic()
+            if 41 in message and args.fast:
+                clock.grant(int(args.quantum_ms * 1_000_000))
     finally:
-        uart_sock.close()
-    print(f"[gps_sim] Finished after {epoch_idx} epochs (configured={state['configured']}).", flush=True)
-    return 0
+        world.save()
+        model.close()
+        for sock in (uart, cosim):
+            if sock:
+                sock.close()
+        print(f"GPS stopped: sent={sent} B; world UTC={utc_text(world.utc_ns)}", flush=True)
+
+
+def utc_text(ns):
+    return datetime.fromtimestamp(ns / 1e9, timezone.utc).isoformat(timespec="milliseconds")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--cosim", required=True, help="ESP-EMU HOST:PORT (also used at normal speed)")
+    parser.add_argument("--fast", action="store_true")
+    parser.add_argument("--quantum-ms", type=float, default=25)
+    parser.add_argument("--connect-timeout", type=float, default=60)
+    parser.add_argument("--route", type=Path, default=ROOT / "routes/quick_trip.route")
+    parser.add_argument("--world-state", type=Path, required=True)
+    parser.add_argument("--library", type=Path, required=True)
+    args = parser.parse_args()
+    if not 0 < args.quantum_ms <= 1000:
+        parser.error("--quantum-ms must be greater than 0 and at most 1000")
+    serve(args)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"GPS: {error}", file=sys.stderr)
+        raise SystemExit(1) from None

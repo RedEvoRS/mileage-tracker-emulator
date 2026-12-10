@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_ROUTE = ROOT / "routes/quick_trip.route"
 FQBN = "esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashSize=8M,PSRAM=enabled"
 SSID, PASSWORD = "emu-wifi", "emu-wifi-pass"
 SERVER = """
@@ -304,9 +305,11 @@ def run(args, state, config, merged, elf):
 
     def boot():
         gps_args = [sys.executable, "-u", str(ROOT / "esp-emu/gps_sim.py"),
-                    "--port", str(uart), "--connect-timeout", "60"]
+                    "--port", str(uart), "--connect-timeout", "60", "--cosim", address(cosim),
+                    "--route", str(args.route), "--library", str(args.gps_library),
+                    "--world-state", str(state / "world.json")]
         if args.fast:
-            gps_args += ["--cosim-clock", address(cosim), "--quantum-ms", "25"]
+            gps_args += ["--fast"]
         gps_process = session.start("gps", gps_args)
         command = [str(args.esp_emu), "--chip", "esp32s3", "--firmware", str(flash),
                    "--elf", str(elf), "--save-state", "--no-panic-intercept", "--psram-size", "8M",
@@ -314,8 +317,7 @@ def run(args, state, config, merged, elf):
                    "--wifi-ssid", SSID, "--wifi-password", PASSWORD, "--sd", f"{sd},cs=47",
                    "--uart1-tcp", address(uart), "--control-tcp", address(control),
                    "--log-file", str(state / "logs/esp-emu.log")]
-        if args.fast or args.board_sim:
-            command += ["--cosim-tcp", address(cosim)]
+        command += ["--cosim-tcp", address(cosim)]
         if not args.board_sim:
             command += ["--cosim-board", str(ROOT / "esp-emu/board.json")]
         return session.start("serial", command, stdin=subprocess.DEVNULL), gps_process
@@ -401,6 +403,9 @@ def main():
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--yes", action="store_true", help="Confirm --fresh deletion")
     parser.add_argument("--fast", action="store_true", help="Use the co-simulation clock for GPS epochs")
+    parser.add_argument("--route", type=Path, default=DEFAULT_ROUTE)
+    parser.add_argument("--tools-python", type=Path, default=os.environ.get("EMU_TOOLS_PYTHON"),
+                        help="Python venv with ziglang when no system C++ compiler is installed")
     parser.add_argument("--board-sim", action="store_true", help="Use board_sim.py instead of fixed board.json")
     parser.add_argument("--until-upload", action="store_true", help="Exit after a new GPX+JSON and diagnostics snapshot")
     parser.add_argument("--timeout", type=float, default=0, help="Wall seconds; 0 keeps running until quit")
@@ -413,6 +418,9 @@ def main():
     if args.board_sim and not (ROOT / "esp-emu/board_sim.py").is_file():
         parser.error("board_sim.py is not installed yet")
     args.tracker_dir = args.tracker_dir.expanduser().resolve()
+    args.route = args.route.expanduser().resolve()
+    if not args.route.is_file():
+        parser.error("--route must name an existing route file")
     # Resolving the venv's Python symlink would bypass its site-packages.
     args.server_python = Path(os.path.abspath(args.server_python.expanduser()))
     args.esp_emu = args.esp_emu.expanduser().resolve()
@@ -451,6 +459,8 @@ def main():
         with socket.socket() as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(("127.0.0.1", config["port"]))
+        gps_module = runpy.run_path(str(ROOT / "esp-emu/gps_sim.py"))
+        args.gps_library = gps_module["build_library"](args.tools_python)
         merged, elf = build(args, config)
         run(args, state, config, merged, elf)
     return 0

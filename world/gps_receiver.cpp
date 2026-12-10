@@ -301,7 +301,7 @@ void GpsReceiver::setRoute(const GpsRoute* route, int64_t routeStartUtcMs) { rou
 
 void GpsReceiver::initPowerOn(const WorldClock& now) {
     clockSynced_ = true; everHadFix_ = false;
-    powerOnMonoMs_ = lastMonoMs_ = now.monoMs; lastUtcMs_ = now.utcMs;
+    powerOnMonoMs_ = lastMonoMs_ = now.monoMs; lastUtcMs_ = now.utcMs; powerAgeMs_ = 0;
     nextEpochUtcMs_ = (floorDiv(now.utcMs, 1000) + 1) * 1000;
     epochIndex_ = 0; txWireFreeUnits_ = now.monoMs * kUnitsPerMs;
     driftNorthM_ = driftEastM_ = 0.0;
@@ -324,6 +324,18 @@ void GpsReceiver::apply(const GpsSettings& settings, const WorldClock& now) {
     settings_ = settings;
     if (!settings_.powered) resetOnPowerOff();
     else if (!wasPowered || !clockSynced_) initPowerOn(now);
+}
+
+void GpsReceiver::rebaseClock(const WorldClock& now) {
+    // Pending UART bytes keep their remaining wire delay; UTC epochs and RAM
+    // configuration survive an ESP reset just as the external GPS does.
+    const uint64_t oldUnits = lastMonoMs_ * kUnitsPerMs, newUnits = now.monoMs * kUnitsPerMs;
+    auto shifted = [&](uint64_t due) { return newUnits + (due > oldUnits ? due - oldUnits : 0); };
+    for (auto& burst : txQueue_) burst.nextDueUnits = shifted(burst.nextDueUnits);
+    txWireFreeUnits_ = shifted(txWireFreeUnits_);
+    powerAgeMs_ += lastMonoMs_ >= powerOnMonoMs_ ? lastMonoMs_ - powerOnMonoMs_ : 0;
+    powerOnMonoMs_ = lastMonoMs_ = now.monoMs;
+    lastUtcMs_ = now.utcMs;
 }
 
 void GpsReceiver::fromFirmware(const uint8_t* data, size_t len, const WorldClock& now) {
@@ -426,7 +438,7 @@ void GpsReceiver::advanceEpochs(const WorldClock& now) {
     }
     while (nextEpochUtcMs_ <= now.utcMs) {
         const uint64_t lagMs = uint64_t(now.utcMs - nextEpochUtcMs_);
-        emitEpoch(std::max(lagMs <= now.monoMs ? now.monoMs - lagMs : 0ULL, powerOnMonoMs_), nextEpochUtcMs_);
+        emitEpoch(std::max<uint64_t>(lagMs <= now.monoMs ? now.monoMs - lagMs : 0, powerOnMonoMs_), nextEpochUtcMs_);
         nextEpochUtcMs_ += 1000LL;
         ++epochIndex_;
     }
@@ -441,7 +453,7 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
         !due(config_.rateVtg) && !due(config_.rateGll) && !due(config_.rateNavPvt)) return;
 
     const bool hasFix = settings_.antennaConnected && settings_.skyVisible &&
-                        (epochMonoMs - powerOnMonoMs_ >= settings_.timeToFixMs);
+                        (powerAgeMs_ + epochMonoMs - powerOnMonoMs_ >= settings_.timeToFixMs);
     if (hasFix) everHadFix_ = true;
 
     GpsRoute::Sample s{kDefaultLat, kDefaultLon, 0.0, 0.0, kDefaultAltM};
@@ -578,7 +590,7 @@ uint64_t GpsReceiver::nextByteMonoMs() const {
                       config_.rateVtg, config_.rateGll, config_.rateNavPvt}) {
         if (r == 0) continue;
         const uint64_t rem = epochIndex_ % r;
-        skip = std::min(skip, rem == 0 ? 0ULL : (r - rem));
+        skip = std::min<uint64_t>(skip, rem == 0 ? 0 : (r - rem));
     }
     if (skip != UINT64_MAX) {
         const int64_t fireUtc = nextEpochUtcMs_ + int64_t(skip) * 1000LL;

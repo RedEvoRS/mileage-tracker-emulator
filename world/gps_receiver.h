@@ -53,6 +53,7 @@ public:
     GpsReceiver();
     void setRoute(const GpsRoute* route, int64_t routeStartUtcMs); // route time = utcMs - routeStartUtcMs; nullptr = parked
     void apply(const GpsSettings& settings, const WorldClock& now);
+    void rebaseClock(const WorldClock& now); // chip clock reset; external receiver/configuration stays powered
     void fromFirmware(const uint8_t* data, size_t len, const WorldClock& now);   // bytes the sketch wrote to the GPS UART
     size_t toFirmware(uint8_t* out, size_t max, const WorldClock& now);          // bytes due by `now`, paced at 960 B/s
     uint64_t nextByteMonoMs() const;     // earliest monoMs when more bytes are due (UINT64_MAX if none)
@@ -83,7 +84,7 @@ private:
     const GpsRoute* route_ = nullptr;
     int64_t routeStartUtcMs_ = 0, lastUtcMs_ = 0, nextEpochUtcMs_ = 0;
     bool clockSynced_ = false, everHadFix_ = false;
-    uint64_t powerOnMonoMs_ = 0, lastMonoMs_ = 0, epochIndex_ = 0, txWireFreeUnits_ = 0;
+    uint64_t powerOnMonoMs_ = 0, powerAgeMs_ = 0, lastMonoMs_ = 0, epochIndex_ = 0, txWireFreeUnits_ = 0;
     size_t txQueuedBytes_ = 0;
     std::deque<TxBurst> txQueue_;
     UbxRx rx_;
