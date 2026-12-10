@@ -1,0 +1,62 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f4f5f7; --surface: #fff; --text: #1b1f24; --muted: #59636e;
+  --border: #d0d7de; --accent: #0969da; --ok: #1a7f37; --warn: #9a6700; --err: #cf222e;
+  --btn: #f6f8fa; --log: #fafbfc;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117; --surface: #161b22; --text: #e6edf3; --muted: #8b949e;
+    --border: #30363d; --accent: #58a6ff; --ok: #3fb950; --warn: #d29922; --err: #f85149;
+    --btn: #21262d; --log: #0b0f14;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 12px 16px 20px; font: 14px/1.4 system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--text); }
+.topbar, .between { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+.topbar { margin-bottom: 12px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mt { margin-top: 10px; }
+h1 { margin: 0; font-size: 18px; }
+h2 { margin: 0 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.03em; color: var(--muted); }
+.layout { display: grid; grid-template-columns: minmax(300px, 540px) minmax(300px, 1fr); gap: 12px; }
+@media (max-width: 860px) { .layout { grid-template-columns: 1fr; } }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 12px; }
+.full { grid-column: 1 / -1; }
+.badge { padding: 2px 8px; border-radius: 12px; border: 1px solid var(--border); font-size: 12px; font-weight: 600; }
+.badge.ok { border-color: var(--ok); color: var(--ok); }
+.badge.warn { border-color: var(--warn); color: var(--warn); }
+.badge.err { border-color: var(--err); color: var(--err); }
+.oled-frame { background: #000; border: 1px solid var(--border); border-radius: 4px; padding: 6px; display: flex; justify-content: center; }
+#oled-img { width: 100%; max-width: 512px; height: auto; aspect-ratio: 2 / 1; image-rendering: pixelated; display: block; }
+button { padding: 6px 11px; border: 1px solid var(--border); border-radius: 5px; background: var(--btn); color: var(--text); font: inherit; font-weight: 600; cursor: pointer; touch-action: manipulation; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button.sm { padding: 3px 8px; font-size: 12px; font-weight: 500; }
+button.danger, button.sw-off { border-color: var(--err); color: var(--err); }
+button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+button.sw-on { border-color: var(--ok); color: var(--ok); }
+button.sw-fault { border-color: var(--warn); color: var(--warn); }
+.chk { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; }
+.hint { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+.hidden { display: none; }
+.sw-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; }
+.sw { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 5px; }
+.sw-wide { grid-column: 1 / -1; }
+.sw-btn { min-width: 66px; text-align: center; }
+.route { display: flex; flex-direction: column; gap: 6px; }
+progress { width: 100%; height: 12px; }
+.filters { font-size: 12px; }
+.filters label { display: inline-flex; align-items: center; gap: 3px; }
+.log-view { height: 290px; overflow-y: auto; margin-top: 6px; background: var(--log); border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.log-line { white-space: pre-wrap; word-break: break-word; }
+.log-ts { color: var(--muted); }
+.log-tag { font-weight: 600; }
+.stream-control .log-tag { color: var(--accent); }
+.stream-runner .log-tag { color: var(--warn); }
+.stream-board .log-tag { color: var(--ok); }
+.replies { margin-top: 6px; display: flex; flex-direction: column; gap: 2px; font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.reply-ok { color: var(--ok); }
+.reply-err { color: var(--err); }
+.cmd-form { display: flex; gap: 8px; margin-top: 6px; }
+.cmd-form input { flex: 1; padding: 6px 8px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); color: var(--text); font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
