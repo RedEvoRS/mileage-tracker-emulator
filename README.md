@@ -22,14 +22,23 @@ The parts of the board outside the chip are simulated by this project:
 
 | Board part | Simulated by |
 |---|---|
-| AXP2101 power chip, PCF8563 clock, BME280 sensor, SH1106 OLED (I2C) | `esp-emu/board.json` (fixed register values for now) |
+| AXP2101 power chip, PCF8563 clock, BME280 sensor, SH1106 OLED (I2C), POWER and BOOT buttons | `esp-emu/board_sim.py` with `--board-sim`: live models you can control while the firmware runs. Without `--board-sim`, `esp-emu/board.json` gives fixed register values and no display |
 | u-blox MAX-M10S GPS (UART) | `esp-emu/gps_sim.py`, over ESP-EMU's UART1 TCP channel |
 | microSD card (SPI) | A FAT32 image file, made with `esp-emu/mkfat32.py` |
 | Home WiFi and the upload server | ESP-EMU's emulated network, plus a throwaway copy of the tracker's ingest server on 127.0.0.1 |
 
-`world/sh1106_panel.h` is a model of the OLED controller. It turns the bytes
-the firmware sends to the display into a picture (terminal view or PNG). It
-isn't connected to ESP-EMU yet.
+`esp-emu/board_sim.py` connects to ESP-EMU as a co-simulation client. It
+keeps the power chip's state (USB, battery, buttons, power-off and wake), the
+clock and the board air temperature across reboots, and you change them by
+typing commands such as `usb off` or `power short`. The full command list is
+in [esp-emu/BOARD_SIM.md](esp-emu/BOARD_SIM.md).
+
+`esp-emu/sh1106.py` decodes what the firmware sends to the OLED, so you can
+watch the real screen. With `--board-sim` running, open a second terminal and
+run `python3 esp-emu/oled_view.py state/<board>` (for example
+`state/emu-01`). The board also saves the current screen as `oled.txt` and
+`oled.png` in that folder. Its tests compare it pixel for pixel with screens
+drawn by the real U8g2 library; see [world/OLED.md](world/OLED.md).
 
 `world/gps_receiver.*` is the MAX-M10S model used by `gps_sim.py` through a
 small C interface and Python's standard-library `ctypes`. It follows route
@@ -64,6 +73,8 @@ Bench and road checks on a real board are still the evidence for those.
   a virtual environment for the local server.
 - **A C++20 compiler** for the GPS shared library: `CXX`, `g++`, `clang++`, or
   Zig's C++ driver in a tools virtual environment (no system installation needed).
+- **U8g2 2.36.18** (the tracker's pinned version) only if you run the OLED
+  pixel tests.
 
 ## Getting started
 
@@ -76,8 +87,15 @@ python3 -m venv ~/venv-mileage
 ~/venv-mileage/bin/python -m pip install -r ../esp32-gps-mileage-tracker/server/mileage-ingest/requirements.txt
 ```
 
-If WSL has no compiler and you cannot use sudo, install Zig in a separate
-tools environment outside both repositories:
+WSL's Ubuntu comes without a C++ compiler. If you can use `sudo`, install one
+the usual way:
+
+```bash
+sudo apt install g++
+```
+
+If you cannot use `sudo`, install Zig in a separate tools environment outside
+both repositories instead:
 
 ```bash
 python3 -m venv ~/venv-emu-tools
@@ -184,22 +202,39 @@ accepts a Windows path and converts it; `-Distro` chooses another WSL
 distribution. Environment variables for the WSL programs can be set inside
 WSL; `TRACKER_DIR` is also accepted by the PowerShell launcher.
 
-`--board-sim` starts `esp-emu/board_sim.py` when installed, replacing the
-fixed I2C register board. Typed commands other than `reset` and `quit` go to
-its local control socket. The board process stays alive when it emits
+`--board-sim` starts `esp-emu/board_sim.py`, replacing the fixed I2C register
+board. Typed commands other than `reset` and `quit` go to its local control
+socket. The board process stays alive when it emits
 `power_off`; the runner saves and stops ESP-EMU, then waits for the board's
 `power_on` event after `usb on` or `power short`. On reboot it reuses the
 same co-simulation port and saved flash/SD. For accelerated operation, GPS
 holds the clock; the board connects as a separate co-simulation client.
 The GPS bridge remains one subprocess in the runner's `boot()` function.
 
-Local runner checks (no emulator or real board):
+## Checks
+
+These need no emulator and no board. Run them from this repository before
+pushing:
 
 ```bash
-python3 -m unittest discover -s tests -p test_runner.py
-python3 -m unittest discover -s tests -p test_gps_bridge.py
-python3 -m ruff check --select F,E9,B esp-emu/run.py tests/test_runner.py
+python3 -m unittest discover -s tests          # runner, board, GPS bridge and OLED decoder
+bash tests/run_gps_tests.sh                    # GPS model against the real TinyGPSPlus
+bash tests/run_oled_tests.sh                   # OLED decoder against the real U8g2
+python3 -m ruff check --select F,E9,B esp-emu tests tools
+python3 tools/check_pii.py --commits origin/main..HEAD
 ```
+
+`run_gps_tests.sh` needs the tracker checkout (`TRACKER_DIR`) and TinyGPSPlus
+(`TINYGPS_DIR`, default `~/Documents/Arduino/libraries/TinyGPSPlus/src`).
+`run_oled_tests.sh` needs U8g2 2.36.18 (`U8G2_DIR`) and regenerates the
+fixtures in `tests/fixtures/oled/`; Git shows a change if U8g2 draws
+differently. In WSL, Arduino IDE's libraries are on the Windows side, so point
+both settings there, for example
+`TINYGPS_DIR=/mnt/c/Users/<user>/Documents/Arduino/libraries/TinyGPSPlus/src`
+and `U8G2_DIR=/mnt/c/Users/<user>/Documents/Arduino/libraries/U8g2`. Both use `CXX` when set, otherwise `g++`, `clang++`, or Zig from
+the tools environment (`EMU_TOOLS_PYTHON`, default
+`~/venv-emu-tools/bin/python`). In Git Bash on Windows, set `CXX` to Zig's
+driver, for example `CXX="<venv python> -m ziglang c++"`.
 
 ## Safety rules
 
@@ -217,12 +252,20 @@ python3 -m ruff check --select F,E9,B esp-emu/run.py tests/test_runner.py
 ## Repository layout
 
 ```
-esp-emu/       ESP-EMU board config and the GPS and SD card helpers
-world/         Models of board parts (OLED controller, GPS receiver)
-routes/        Route files for the GPS receiver model
-tests/         Tests for the models (run locally)
-docs/          The ESP-EMU trial report and how-to
-tools/         check_pii.py: personal-information scan, run before every push
+emu.ps1                 Windows launcher: runs esp-emu/run.py inside WSL
+esp-emu/run.py          The runner: build, SD image, local server, ESP-EMU, GPS, board
+esp-emu/board_sim.py    Live board parts: power chip, clock, air sensor, OLED, buttons
+esp-emu/BOARD_SIM.md    Board commands, events and clock rules
+esp-emu/sh1106.py       OLED decoder used by board_sim.py
+esp-emu/oled_view.py    Watch a board's screen in a terminal
+esp-emu/gps_sim.py      GPS bridge: loads the C++ model, sends its bytes to UART1
+esp-emu/board.json      Fixed I2C registers, used without --board-sim
+esp-emu/mkfat32.py      Makes the FAT32 SD card image
+world/                  GPS receiver model (C++), its C interface, GPS and OLED guides
+routes/                 Route files for the GPS model
+tests/                  Tests (run locally), OLED pixel fixtures in tests/fixtures/oled/
+docs/                   The ESP-EMU trial report and how-to
+tools/check_pii.py      Personal-information scan, run before every push
 ```
 
 ## License

@@ -3,7 +3,8 @@
 #
 # Environment overrides:
 #   U8G2_DIR  Path to the U8g2 library root (default: ~/Documents/Arduino/libraries/U8g2)
-#   CXX       C++20 compiler command (default: g++, clang++, or `python -m ziglang c++`)
+#   CXX       C++20 compiler command (default: g++, clang++, or Zig in EMU_TOOLS_PYTHON)
+#   EMU_TOOLS_PYTHON  Python with ziglang (default: ~/venv-emu-tools/bin/python, then python)
 #   CC        C compiler command (derived from CXX when unset)
 #   PYTHON    Python interpreter for the decoder tests (default: python or python3)
 set -euo pipefail
@@ -24,16 +25,28 @@ if [ "$version" != "2.36.18" ]; then
     exit 2
 fi
 
+# Zig's C/C++ driver from the tools environment described in the README.
+find_zig_python() {
+    local py
+    for py in "${EMU_TOOLS_PYTHON:-$HOME/venv-emu-tools/bin/python}" python python3; do
+        if "$py" -m ziglang version >/dev/null 2>&1; then
+            printf '%s\n' "$py"
+            return 0
+        fi
+    done
+    return 1
+}
+
 if [ -n "${CXX:-}" ]; then
     cxx=($CXX)
 elif command -v g++ >/dev/null 2>&1; then
     cxx=(g++)
 elif command -v clang++ >/dev/null 2>&1; then
     cxx=(clang++)
-elif python -m ziglang version >/dev/null 2>&1; then
-    cxx=(python -m ziglang c++)
+elif zig_py="$(find_zig_python)"; then
+    cxx=("$zig_py" -m ziglang c++)
 else
-    echo "ERROR: No C++ compiler found: set CXX, install g++/clang++, or pip install ziglang" >&2
+    echo "ERROR: No C++ compiler found: set CXX, install g++/clang++, or install ziglang in EMU_TOOLS_PYTHON (see README)" >&2
     exit 2
 fi
 
@@ -49,8 +62,8 @@ elif command -v gcc >/dev/null 2>&1; then
     cc=(gcc)
 elif command -v clang >/dev/null 2>&1; then
     cc=(clang)
-elif python -m ziglang version >/dev/null 2>&1; then
-    cc=(python -m ziglang cc)
+elif zig_py="$(find_zig_python)"; then
+    cc=("$zig_py" -m ziglang cc)
 else
     echo "ERROR: No C compiler found: set CC alongside CXX" >&2
     exit 2
