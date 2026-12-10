@@ -1,0 +1,96 @@
+# Emulator Scenarios
+
+Scenarios are TOML files that run the real Stage 4 ESP32-S3 mileage tracker firmware
+through a repeatable situation in ESP-EMU, inject faults through `esp-emu/run.py`,
+and check what the firmware logged, displayed, stored on microSD, and uploaded to
+the throwaway local ingest server. Scenarios run **locally** in WSL2 (Ubuntu) or
+Linux — never in CI and never against real hardware or production.
+
+## Running scenarios
+
+From the repository root in WSL or Linux (after following the top-level README setup):
+
+```bash
+python3 esp-emu/scenario.py scenarios/server_down.toml   # one scenario
+python3 esp-emu/scenario.py --all                        # all fast scenarios (skips slow = true)
+python3 esp-emu/scenario.py --all --slow                 # include slow scenarios (e.g. 8 MiB split)
+python3 esp-emu/scenario.py --all --slow --validate-only # validate TOML/regex/routes only
+```
+
+Each scenario prints `PASS`, `FAIL`, or `KNOWN-FAIL` with its wall time. Failures
+show the failing step, what was expected, the last lines of the relevant stream, and
+the run log path. Exit status is `0` when all pass or match a declared `known_failure`,
+and nonzero otherwise.
+
+## Where state and logs end up
+
+Every scenario launches `esp-emu/run.py --board scn-<name> --fresh --yes ...`. State
+stays on disk afterwards for inspection:
+
+- `state/scn-<name>/logs/<timestamp>.log` — full UTC-timestamped log (`esp-emu.log` alongside).
+- `state/scn-<name>/data/` — uploaded `YYYY-MM/*.gpx` + `*.json` pairs and `diagnostics/events.db`.
+- `state/scn-<name>/sd.img` — emulated FAT32 card (`python3 esp-emu/mkfat32.py ls ...`).
+- `state/scn-<name>/oled.txt` and `oled.png` — OLED frames when `board_sim = true`
+  (`oled.txt` is a 128×32 Unicode half-block pixel render, not OCR text).
+- `build/scn-<name>/` — compiled firmware cache reused across runs.
+
+## File format
+
+Files are validated up front (unknown keys, bad regexes, missing fields, missing
+routes). Top-level keys: `name` (`[a-z0-9][a-z0-9_-]{0,27}`), `description`, `route`
+(default `routes/quick_trip.route`), `board_sim` (`false`), `fast` (`true`), `timeout`
+(wall seconds after boot, default `300`), `build_timeout` (`600`), `slow` (`false`),
+`known_failure` (marks an expected firmware/emulator bug as `KNOWN-FAIL`), and
+`forbid_serial` (regex list forbidden on `[serial]`).
+
+Each entry in `step` (written as `[[step]]` blocks or a `step = [ { ... } ]` array)
+sets exactly one action:
+
+- `do = "<cmd>"` — send a runner console command (`sd out`, `server down`, `usb off`,
+  `quit`, ...) and check the `[control]` reply starts with `expect` (default `"ok"`)
+  and matches optional `match`. `do = "quit"` waits for clean exit so following checks
+  run with the firmware idle.
+- `wait = "<regex>"` — wait for `count` (default `1`) matches on `stream` (`serial`,
+  `board`, `server`, `control`, `runner`, `gps`; default `serial`) within `timeout`
+  (default `60` s). Matching advances the cursor so earlier lines never re-match.
+- `sleep = <seconds>` — wait wall seconds while draining output (only where no event fits).
+- `check = "<kind>"`:
+  - `events`: read-only `events.db` check (`snapshot_accepted`, `raised`, `cleared`,
+    `active`, `absent`, `no_active`; codes accept `5003` or `"E5003"`).
+  - `trips`: stored GPX+JSON pairs (`count`, `min_count`, `min_distance_miles`,
+    `max_distance_miles`, `min_total_distance_miles`, `max_gpx_bytes`).
+  - `sd`: FAT32 check via `Fat32Reader` (`present`, `absent`, or `file` + `contains`/`regex`);
+    use only when the firmware is idle or after `do = "quit"`.
+  - `oled`: `oled.txt` check (`exists`, `blank`, `contains`, `not_contains`, `regex`).
+  - `forbid`: reject any match for `patterns` on `stream` (default `serial`).
+
+Short example:
+
+```toml
+name = "server_down"
+description = "Server outage keeps the trip queued (E5003); recovery uploads it."
+route = "routes/quick_trip.route"
+timeout = 240
+
+step = [
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { do = "server down" },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP -1 \(will retry\)', timeout = 120 },
+  { do = "server up" },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 90 },
+  { do = "quit" },
+  { check = "events", raised = [5003], cleared = [5003], no_active = true },
+]
+```
+
+## Starter scenarios
+
+| Scenario | Route | What it checks |
+|---|---|---|
+| `normal_drive` | `routes/quick_trip.route` | Boot with `--board-sim` (OLED lit), drive, HTTP 200 upload, GPX+JSON stored, snapshot accepted, no active faults, SD trip deleted. |
+| `card_pulled` | `routes/card_pulled.route` | `sd out` mid-trip fails write (`E4006`), marks SD unavailable (`E4001` active), and switches the next trip to LittleFS + upload. |
+| `server_down` | `routes/quick_trip.route` | `server down` at trip end gives `HTTP -1` (`E5003`) with trip kept queued; `server up` uploads (HTTP 200), deletes SD copy, clears `E5003`. |
+| `wrong_token` | `routes/quick_trip.route` | `server token wrong` gives `HTTP 401` (`E5004`) with trip kept; `server token right` uploads (HTTP 200), deletes SD copy, clears `E5004`. |
+| `no_navpvt` | `routes/no_navpvt.route` | `gps ack off` + `power cut` times out config (`E3004`), falls back to RMC speed after 10 s, and records/uploads a sane trip. |
+| `usb_unplugged_trip_open` | `routes/usb_unplug.route` | With `--board-sim`, `usb off` mid-trip confirms 10 s loss, finalizes trip, uploads while awake, powers off after 10 min idle (`E2009`, OLED blank), then wakes on `usb on` (`power-off source 0x02`). |
+| `long_trip_split` (`slow = true`) | `routes/long_trip.route` | ~20.2 h continuous drive splits past 8 MiB into two pieces strictly below 8 MiB, each uploaded separately. |

@@ -1,0 +1,20 @@
+name = "card_pulled"
+description = "SD ejected mid-trip fails GPX write (E4006) and marks SD unavailable (E4001); next trip records to LittleFS and uploads."
+route = "routes/card_pulled.route"
+timeout = 240
+forbid_serial = ["Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { do = "sd out" },
+  { wait = 'ERROR: write to /trips/t\d+\.gpx failed -- ending trip\.' },
+  { wait = 'SD unavailable -- new trips use the internal flash queue until reboot\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 120 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)' },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server" },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.1 },
+  { check = "events", snapshot_accepted = true, raised = [4001, 4006], active = [4001] },
+]

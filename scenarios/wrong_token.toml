@@ -1,0 +1,22 @@
+name = "wrong_token"
+description = "Mismatched server token produces HTTP 401 (E5004) and keeps trip queued; right token uploads with HTTP 200."
+route = "routes/quick_trip.route"
+timeout = 240
+forbid_serial = ["Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { wait = 'Parked GPS continues: sim=90\.0s', stream = "gps" },
+  { do = "server token wrong" },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 120 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 401 \(will retry\)' },
+  { check = "trips", count = 0 },
+  { do = "server token right" },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 90 },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server", count = 2 },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.1 },
+  { check = "events", snapshot_accepted = true, raised = [5004], cleared = [5004], no_active = true },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]
