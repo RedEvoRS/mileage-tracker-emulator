@@ -25,6 +25,10 @@ import time
 import urllib.error
 import urllib.request
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gdb_wifi
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ROUTE = ROOT / "routes/quick_trip.route"
 FQBN = "esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashSize=8M,PSRAM=enabled"
@@ -469,13 +473,17 @@ def gps_command(args, state, uart, cosim, gps_control, gps_state):
     return command
 
 
-def emu_command(args, state, flash, elf, sd, uart, control, cosim, *, sd_inserted=True, wifi_on=True):
+def emu_command(args, state, flash, elf, sd, uart, control, cosim, *,
+                sd_inserted=True, wifi_on=True, gdb_port=None):
+    ssid = SSID if (wifi_on or gdb_port is not None) else SSID_OFF
     command = [str(args.esp_emu), "--chip", "esp32s3", "--firmware", str(flash),
                "--elf", str(elf), "--save-state", "--no-panic-intercept", "--psram-size", "8M",
                "--console", "usb-jtag", "--net", "user,net=10.0.2.0/24",
-               "--wifi-ssid", SSID if wifi_on else SSID_OFF, "--wifi-password", PASSWORD,
+               "--wifi-ssid", ssid, "--wifi-password", PASSWORD,
                "--uart1-tcp", address(uart), "--control-tcp", address(control),
                "--log-file", str(state / "logs/esp-emu.log"), "--cosim-tcp", address(cosim)]
+    if gdb_port is not None:
+        command += ["--gdb", str(gdb_port)]
     if sd_inserted:
         command += ["--sd", f"{sd},cs=47"]
     if not args.board_sim:
@@ -487,7 +495,8 @@ class Controller:
     """Typed runner command handler shared by the console and future web UI."""
 
     def __init__(self, *, sd_path, has_board, emu_running, emu_control, gps_control,
-                 board_control, stop_server, start_server, power_cut):
+                 board_control, stop_server, start_server, power_cut,
+                 wifi_control=None, wifi_fallback_reason=None):
         self.sd_path = Path(sd_path)
         self.has_board = bool(has_board)
         self._emu_running = emu_running
@@ -497,6 +506,8 @@ class Controller:
         self._stop_server = stop_server
         self._start_server = start_server
         self._power_cut = power_cut
+        self._wifi_control = wifi_control
+        self._wifi_fallback_reason = wifi_fallback_reason
         self.sd_inserted = True
         self.wifi_on = True
         self.server_up = True
@@ -592,11 +603,25 @@ class Controller:
             return "error usage: sd out | sd in"
         if head == "wifi":
             if len(words) == 2 and words[1] in ("off", "on"):
-                self.wifi_on = words[1] == "on"
+                want_on = words[1] == "on"
+                if self._wifi_control is not None:
+                    if not self._emu_running():
+                        self.wifi_on = want_on
+                        return f"ok wifi {words[1]} (live GDB hook will apply at next boot)"
+                    changed = self._wifi_control(want_on)
+                    self.wifi_on = want_on
+                    if not changed:
+                        return f"ok wifi already {words[1]} (live GDB hook)"
+                    return f"ok wifi {words[1]} (active now via GDB hook)"
+                self.wifi_on = want_on
+                if self._wifi_fallback_reason:
+                    mode = f"next-boot fallback: {self._wifi_fallback_reason}"
+                else:
+                    mode = "next-boot SSID mode; pass --gdb-wifi for same-boot switching"
                 if self._emu_running():
-                    return (f"ok wifi {words[1]} (applies on next ESP-EMU restart: "
+                    return (f"ok wifi {words[1]} ({mode}; applies on next ESP-EMU restart: "
                             "power cut or power off/on; soft reset keeps current AP)")
-                return f"ok wifi {words[1]} (applies at next boot)"
+                return f"ok wifi {words[1]} ({mode}; applies at next boot)"
             return "error usage: wifi off | wifi on"
         if head == "server":
             if words == ["server", "down"]:
@@ -655,14 +680,24 @@ class Controller:
 def run(args, state, config, merged, elf, lock_fd=None):
     data, flash, marker = state / "data", state / FLASH_NAME, state / RUNNING_MARKER_NAME
     sd = state / "sd.img"
+    wifi_symbols = None
+    wifi_fallback_reason = None
+    if getattr(args, "gdb_wifi", False):
+        try:
+            wifi_symbols = gdb_wifi.find_wifi_symbols(elf)
+        except (OSError, gdb_wifi.SymbolLookupError) as error:
+            wifi_fallback_reason = str(error)
+    need_ports = 6 if wifi_symbols is not None else 5
     ports = set()
-    while len(ports) < 5:
+    while len(ports) < need_ports:
         candidate = free_port()
         if candidate != config["port"]:
             ports.add(candidate)
-    uart, control, cosim, board_control, gps_control = sorted(ports)
+    ordered = sorted(ports)
+    uart, control, cosim, board_control, gps_control = ordered[:5]
+    gdb_port = ordered[5] if wifi_symbols is not None else None
     session = Session(state, config["token"], lock_fd=lock_fd)
-    server = board = emu = gps = None
+    server = board = emu = gps = wifi_hook = None
     next_checkpoint = 0.0
     next_enrollment_check = 0.0
     uploaded_at = None
@@ -696,37 +731,55 @@ def run(args, state, config, merged, elf, lock_fd=None):
         session.stop_process(old)
 
     def stop_chip():
-        nonlocal emu, gps
-        old_emu, old_gps = emu, gps
-        emu = gps = None
+        nonlocal emu, gps, wifi_hook
+        old_hook, old_emu, old_gps = wifi_hook, emu, gps
+        wifi_hook = emu = gps = None
         emu_clean = False
         try:
-            if old_emu is not None:
-                was_alive = old_emu.poll() is None
-                session.stop_process(old_emu)
-                emu_clean = was_alive and old_emu.returncode == 0
+            if old_hook is not None:
+                old_hook.close()
         finally:
             try:
-                if emu_clean:
-                    clear_running()
+                if old_emu is not None:
+                    was_alive = old_emu.poll() is None
+                    session.stop_process(old_emu)
+                    emu_clean = was_alive and old_emu.returncode == 0
             finally:
-                session.stop_process(old_gps)
+                try:
+                    if emu_clean:
+                        clear_running()
+                finally:
+                    session.stop_process(old_gps)
 
     def boot():
-        nonlocal next_checkpoint
+        nonlocal next_checkpoint, wifi_hook
         gps_process = session.start("gps", gps_command(args, state, uart, cosim, gps_control,
                                                        controller.gps_state))
         mark_running()
         try:
             emu_process = session.start("serial", emu_command(args, state, flash, elf, sd, uart, control,
                                                               cosim, sd_inserted=controller.sd_inserted,
-                                                              wifi_on=controller.wifi_on),
+                                                              wifi_on=controller.wifi_on,
+                                                              gdb_port=gdb_port),
                                         cwd=str(state), stdin=subprocess.DEVNULL)
         except Exception:
             clear_running()
             raise
+        if wifi_symbols is not None:
+            hook = gdb_wifi.GdbWifiHook(
+                gdb_port, wifi_symbols, initial_wifi_on=controller.wifi_on,
+                is_alive=lambda: emu_process.poll() is None,
+                on_error=lambda msg: session.events.put(("runner", f"GDB WiFi hook error: {msg}")),
+            )
+            hook.start()
+            wifi_hook = hook
         next_checkpoint = time.monotonic() + args.checkpoint_seconds
         return emu_process, gps_process
+
+    def set_wifi_live(want_on):
+        if wifi_hook is None:
+            raise RuntimeError("GDB WiFi hook is not running")
+        return wifi_hook.set_wifi_on(want_on)
 
     def do_power_cut():
         nonlocal emu, gps
@@ -745,9 +798,23 @@ def run(args, state, config, merged, elf, lock_fd=None):
         board_control=lambda cmd: send_command(board_control, cmd),
         stop_server=stop_server, start_server=start_server,
         power_cut=do_power_cut,
+        wifi_control=set_wifi_live if wifi_symbols is not None else None,
+        wifi_fallback_reason=wifi_fallback_reason,
     )
 
     try:
+        if wifi_symbols is not None:
+            session.write(
+                "runner",
+                f"WARNING: --gdb-wifi starts ESP-EMU's GDB stub on 0.0.0.0:{gdb_port} "
+                "(all interfaces; ESP-EMU --gdb accepts only a port number). Use only on a trusted network.",
+            )
+        elif wifi_fallback_reason:
+            session.write(
+                "runner",
+                f"Live GDB WiFi hook unavailable ({wifi_fallback_reason}); "
+                "falling back to next-boot SSID mode (GDB port not opened).",
+            )
         recovery_note = recover_flash(state)
         if recovery_note:
             session.write("runner", recovery_note)
@@ -844,6 +911,9 @@ def main():
     parser.add_argument("--tools-python", type=Path, default=os.environ.get("EMU_TOOLS_PYTHON"),
                         help="Python venv with ziglang when no system C++ compiler is installed")
     parser.add_argument("--board-sim", action="store_true", help="Use board_sim.py instead of fixed board.json")
+    parser.add_argument("--gdb-wifi", action="store_true",
+                        help="Enable immediate same-boot wifi off/on via ESP-EMU --gdb "
+                             "(WARNING: binds 0.0.0.0, all interfaces)")
     parser.add_argument("--until-upload", action="store_true", help="Exit after a new GPX+JSON and diagnostics snapshot")
     parser.add_argument("--timeout", type=float, default=0, help="Wall seconds; 0 keeps running until quit")
     parser.add_argument("--checkpoint-seconds", type=float,

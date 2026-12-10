@@ -240,7 +240,7 @@ print an error and never stop the run.
 | Command | What it does | What the firmware should show |
 |---|---|---|
 | `sd out` / `sd in` | Ejects or re-inserts the board's microSD image (`cs=47`) | Mid-trip `sd out` fails the write (`E4006`), marks SD unavailable (`E4001`), and switches new trips to LittleFS so they still record and upload. After `sd in`, the next reboot remounts SD, clears `E4001`, and repairs any interrupted SD trip |
-| `wifi off` / `wifi on` | Switches the emulated home AP (`emu-wifi`) off or on for the next ESP-EMU restart | While off, finished trips stay queued (`home WiFi not found "emu-wifi"`). After `wifi on` and a restart, queued trips upload |
+| `wifi off` / `wifi on` | With `--gdb-wifi`, hides or restores the emulated home AP (`emu-wifi`) immediately in the same boot; by default, switches `--wifi-ssid` on the next ESP-EMU restart | While off, finished trips stay queued (`home WiFi not found "emu-wifi"`) and each miss increments `E5001`. With `--gdb-wifi`, `wifi on` lets the next scan in the same boot upload queued trips and report the `5001` miss count |
 | `server down` / `server up` | Stops or restarts the throwaway local ingest server on `127.0.0.1` | Uploads fail (`HTTP -1`, `E5003`) and stay queued; after `server up`, retries succeed with `HTTP 200` and clear `E5003` |
 | `server token wrong` / `server token right` | Restarts the local server with a mismatched throwaway token or restores the board's token (the firmware keeps its own) | Uploads fail with `HTTP 401` (`E5004`); after `server token right`, retries upload with `HTTP 200` and clear `E5004`. Diagnostics `/v1/device-events` keeps a 60-minute backoff after a 401 until that time elapses or a `reset` clears it |
 | `server error on` / `server error off` | Makes the local server return `HTTP 503` for uploads and diagnostics (`/health` stays `200`), then restores normal replies | Uploads fail with `HTTP 503` (`E5008`) and stay queued; `server error off` lets retries succeed with `HTTP 200` |
@@ -255,13 +255,19 @@ the same runner session.
 
 **Limits of emulated faults:**
 
-- **WiFi is fixed per ESP-EMU process.** ESP-EMU v1.5.0 has no runtime AP
-  switch; `--wifi-ssid` is chosen when ESP-EMU starts. `wifi off` and `wifi on`
-  therefore take effect on the next ESP-EMU restart (`power cut` or a PMU
-  `power long` / `power short` cycle), not immediately and not across a soft
-  `reset`. Because the firmware's `5001` (`HOME_AP_ABSENT`) counter lives in RAM
-  for the current boot only, restarting ESP-EMU to restore WiFi resets that
-  counter before the next server check-in.
+- **Same-boot WiFi switching is opt-in (`--gdb-wifi`).** ESP-EMU v1.5.0 has no
+  runtime AP switch, so by default `wifi off` and `wifi on` change `--wifi-ssid`
+  on the next ESP-EMU restart (`power cut` or a PMU `power long` / `power short`
+  cycle), which resets the RAM-only `5001` (`HOME_AP_ABSENT`) counter. Pass
+  `--gdb-wifi` to switch WiFi immediately in the same boot and across soft
+  resets: `esp-emu/gdb_wifi.py` attaches to ESP-EMU's GDB stub, sets a
+  breakpoint on Arduino's `WiFiScanClass::SSID()` using addresses read from the
+  build's ELF, and zeroes `WiFiScanClass::_scanCount` on each scan while off so
+  the firmware sees no matching AP until `wifi on` removes the breakpoint. The
+  flag is opt-in because ESP-EMU v1.5.0 binds `--gdb <PORT>` to `0.0.0.0` (all
+  interfaces, not loopback only), so use it only on a trusted network; if an
+  Arduino core update renames those symbols, the runner warns and falls back to
+  the next-boot SSID switch without opening GDB.
 - **Power cuts keep completed writes, not torn sectors.** ESP-EMU writes SD
   sectors live to `sd.img`, but keeps flash writes (NVS and LittleFS) in memory
   and flushes `flash.bin` only on clean `SIGINT` exit. `power cut` therefore
@@ -322,6 +328,7 @@ driver, for example `CXX="<venv python> -m ziglang c++"`.
 ```
 emu.ps1                 Windows launcher: runs esp-emu/run.py inside WSL
 esp-emu/run.py          The runner: build, SD image, local server, ESP-EMU, GPS, board
+esp-emu/gdb_wifi.py     Optional GDB hook for immediate same-boot wifi off/on
 esp-emu/board_sim.py    Live board parts: power chip, clock, air sensor, OLED, buttons
 esp-emu/BOARD_SIM.md    Board commands, events and clock rules
 esp-emu/sh1106.py       OLED decoder used by board_sim.py
