@@ -295,6 +295,45 @@ the same runner session.
   before `power cut`: the firmware then boots with an invalid clock and waits
   for GPS or network time.
 
+## Web page
+
+Add `--web` (or `--web <port>`) to serve a local control page alongside the
+console, bound only to `127.0.0.1`. Omitting the port or passing `--web 0` picks
+a free port and prints the URL:
+
+```bash
+python3 esp-emu/run.py --board-sim --fast --gdb-wifi --web
+```
+
+From PowerShell on Windows, `emu.ps1` forwards `--web` into WSL and WSL2
+forwards `localhost:<port>` to your Windows browser automatically:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\emu.ps1 --board-sim --fast --gdb-wifi --web
+```
+
+The page works offline with no external assets and shares the same command path
+as the console, so typed and clicked changes stay in sync:
+
+- **OLED & board buttons:** live pixelated 128x64 display, **POWER short** /
+  **long**, and **BOOT (hold)** (press-and-hold or **Latch BOOT** while tapping
+  **POWER short** to toggle debug mode). These controls are disabled when
+  `--board-sim` is off.
+- **Switches & power actions:** USB power, SD card, home WiFi (shows whether
+  the switch applies immediately via `--gdb-wifi` or at the next restart),
+  local server up/down, wrong token (401), server error (503), GPS sky, GPS
+  antenna, GPS ACK, plus **Reset**, **Power cut**, and **Quit & save**.
+- **Route progress & logs:** route name, driving/parked state, elapsed and
+  planned time/distance, live filterable stream log (`serial`, `control`,
+  `runner`, `gps`, `server`, `board`) with auto-scroll that pauses when you
+  scroll up, recent command replies, and a command bar.
+
+For local browser safety, the server binds `127.0.0.1` only, rejects requests
+whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>`, serves only the
+page assets and `oled.png` with strict CSP and frame/sniff headers, and
+requires a per-run token header plus `Content-Type: application/json` for
+`POST /command`.
+
 ## Checks
 
 These need no emulator and no board. Run them from this repository before
@@ -338,6 +377,8 @@ driver, for example `CXX="<venv python> -m ziglang c++"`.
 ```
 emu.ps1                 Windows launcher: runs esp-emu/run.py inside WSL
 esp-emu/run.py          The runner: build, SD image, local server, ESP-EMU, GPS, board
+esp-emu/web_ui.py       Local-only HTTP/SSE server for run.py --web
+esp-emu/web/            Self-contained offline web control page (HTML, CSS, JS)
 esp-emu/gdb_wifi.py     Optional GDB hook for immediate same-boot wifi off/on
 esp-emu/board_sim.py    Live board parts: power chip, clock, air sensor, OLED, buttons
 esp-emu/BOARD_SIM.md    Board commands, events and clock rules
