@@ -87,14 +87,35 @@ def stable_report(value):
     return value
 
 
+def tracker_version(tracker):
+    """Firmware version string, read without writing to the tracker."""
+    # Call only the read-only version function; stamp() would write to the tracker.
+    stamp = runpy.run_path(str(tracker / "tools/stamp_firmware_version.py"))
+    # GIT_OPTIONAL_LOCKS=0 stops `git status` refreshing the tracker's index.
+    # WSL git reading a Windows checkout must convert line endings the way
+    # Windows git does, or every CRLF file looks modified (a false "-dirty").
+    git_env = {"GIT_OPTIONAL_LOCKS": "0"}
+    if str(tracker).startswith("/mnt/"):
+        git_env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.autocrlf",
+                       GIT_CONFIG_VALUE_0="true")
+    saved_env = {name: os.environ.get(name) for name in git_env}
+    os.environ.update(git_env)
+    try:
+        return stamp["git_version"](tracker)
+    finally:
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def build(args, config):
     tracker = args.tracker_dir
     source = tracker / "firmware/04_trip_logger"
     if not (source / "04_trip_logger.ino").is_file():
         raise RuntimeError("TRACKER_DIR must contain firmware/04_trip_logger/04_trip_logger.ino")
-    # Call only the read-only version function; stamp() would write to the tracker.
-    stamp = runpy.run_path(str(tracker / "tools/stamp_firmware_version.py"))
-    version = stamp["git_version"](tracker)
+    version = tracker_version(tracker)
     header = f'#pragma once\n#define FIRMWARE_VERSION_BASE "{version}"\n'
     sources = dict(firmware_sources(source))
     sources[Path("firmware_version.h")] = header.encode("ascii")
