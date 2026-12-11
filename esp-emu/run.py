@@ -141,6 +141,11 @@ def tracker_version(tracker):
                 os.environ[name] = value
 
 
+def build_root():
+    """Firmware build output; a Linux disk in WSL builds much faster."""
+    return Path(os.environ.get("EMU_BUILD_ROOT") or ROOT / "build")
+
+
 def build(args, config):
     tracker = args.tracker_dir
     source = tracker / "firmware/04_trip_logger"
@@ -165,7 +170,7 @@ def build(args, config):
     if defines:  # Only hash when set, so boards without bench flags keep their cache.
         digest.update(b"defines\0" + " ".join(defines).encode("ascii"))
     key = digest.hexdigest()
-    folder = ROOT / "build" / args.board
+    folder = build_root() / args.board
     sketch, output = folder / "04_trip_logger", folder / "binaries"
     merged, elf = output / "04_trip_logger.ino.merged.bin", output / "04_trip_logger.ino.elf"
     cache = folder / "inputs.sha256"
@@ -1225,7 +1230,7 @@ def main():
             acquire_board_lock(lock)
         except BlockingIOError:
             parser.error("This board is already running (or an earlier helper is still exiting); choose another --board")
-        if state.is_symlink() or (ROOT / "build" / args.board).is_symlink():
+        if state.is_symlink() or (build_root() / args.board).is_symlink():
             parser.error("State/build board folders must not be symlinks")
         if args.fresh and state.exists():
             if not args.yes and input(f"Delete saved flash, SD, token, trips and logs for {args.board}? [y/N] ").lower() != "y":

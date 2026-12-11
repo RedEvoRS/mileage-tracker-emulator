@@ -13,7 +13,9 @@ SECTOR = 512
 EOC = 0x0FFFFFF8
 
 
-def create_fat32(path: str, size_mib: int = 64, spc: int = 0) -> None:
+def create_fat32(path: str, size_mib: int = 64, spc: int = 0, *, reserved: int = 32,
+                 fat_sectors: int = 0) -> None:
+    """reserved/fat_sectors can copy a real card's layout; 0 sizes the FAT to fit."""
     if size_mib < 36:
         raise ValueError("FAT32 requires at least 36 MiB (>65525 clusters)")
     total_sectors = (size_mib * 1024 * 1024) // SECTOR
@@ -29,16 +31,18 @@ def create_fat32(path: str, size_mib: int = 64, spc: int = 0) -> None:
         else:
             spc = 1
 
-    reserved = 32
     num_fats = 2
     # Compute FAT size so fat_sectors * 128 >= clusters + 2.
-    fat_sectors = 1
+    fixed = fat_sectors
+    fat_sectors = fixed or 1
     while True:
         data_sectors = total_sectors - reserved - num_fats * fat_sectors
         clusters = data_sectors // spc
         needed = ((clusters + 2) * 4 + SECTOR - 1) // SECTOR
         if needed <= fat_sectors:
             break
+        if fixed:
+            raise ValueError(f"fat_sectors={fixed} is too small; need {needed}")
         fat_sectors = needed
 
     if clusters <= 0xFFF5 or clusters > 0x0FFFFFF5:

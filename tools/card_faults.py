@@ -1,0 +1,375 @@
+"""Seeded, offline card-controller failure models; never use on physical media.
+
+Everything here edits an emulated card image while the emulated chip is stopped.
+What these functions write is the *test's* doing, never the firmware's: callers
+must keep injected sectors apart from sectors the firmware changed later.
+"""
+
+import mmap
+from pathlib import Path
+import random
+import re
+import struct
+import zlib
+
+import fatcheck
+
+# Card-controller failures, applied to what the previous cycle wrote.
+FAILURE_MODELS = ("torn", "dropped", "au_revert", "au_erase", "remapped", "fat_wipe_782")
+# Hand-built starting states aimed at particular firmware paths.
+START_STATES = ("fat_first_sector_ack", "ack_corrupt", "diag_dir_zero", "diag_missing",
+                "fat_wipe_diag_zero")
+MODELS = FAILURE_MODELS + START_STATES
+SECTOR = 512
+REAL_HEADER = struct.pack("<II", 0, 0x7FFFFFFF)  # bytes 0-7 as found on the real card
+
+
+def changed_sectors(before: Path, after: Path) -> list[int]:
+    if before.stat().st_size != after.stat().st_size:
+        raise ValueError("image sizes differ")
+    out, chunk = [], 256 * SECTOR
+    with before.open("rb") as a, after.open("rb") as b:
+        with mmap.mmap(a.fileno(), 0, access=mmap.ACCESS_READ) as x, \
+                mmap.mmap(b.fileno(), 0, access=mmap.ACCESS_READ) as y:
+            for base in range(0, len(x), chunk):
+                left, right = x[base:base + chunk], y[base:base + chunk]
+                if left != right:
+                    out += [(base + i) // SECTOR for i in range(0, len(left), SECTOR)
+                            if left[i:i + SECTOR] != right[i:i + SECTOR]]
+    return out
+
+
+def geometry(image: Path) -> dict[str, int]:
+    """Layout from the image's own boot sector (cheap: no FAT walk)."""
+    with image.open("rb") as f:
+        found = fatcheck._find_boot_lba(f, image.stat().st_size)
+    if not found:
+        raise ValueError("valid BPB required")
+    start, boot = found
+    bps, spc, reserved, fats = struct.unpack_from("<HBHB", boot, 11)
+    total = struct.unpack_from("<H", boot, 19)[0] or struct.unpack_from("<I", boot, 32)[0]
+    fat_sz, root = struct.unpack_from("<I", boot, 36)[0], struct.unpack_from("<I", boot, 44)[0]
+    data = start + reserved + fats * fat_sz
+    return dict(start=start, spc=spc, reserved=reserved, fats=fats, fat_sz=fat_sz, root=root,
+                fat=start + reserved, data=data, clusters=(total - (data - start)) // spc,
+                media=boot[21], fsinfo=struct.unpack_from("<H", boot, 48)[0])
+
+
+def _short_entries(f, g: dict, cluster: int, limit: int = 4):
+    """(file offset, 32-byte entry) of a directory. Safe on damaged images:
+    reads the first cluster even if the FAT calls it free, never loops."""
+    seen = set()
+    while 2 <= cluster <= g["clusters"] + 1 and cluster not in seen and len(seen) < limit:
+        seen.add(cluster)
+        base = (g["data"] + (cluster - 2) * g["spc"]) * SECTOR
+        f.seek(base)
+        block = f.read(g["spc"] * SECTOR)
+        for pos in range(0, len(block), 32):
+            if not block[pos]:
+                return
+            yield base + pos, block[pos:pos + 32]
+        f.seek(g["fat"] * SECTOR + cluster * 4)
+        cluster = struct.unpack("<I", f.read(4))[0] & fatcheck.FAT_MASK
+
+
+def list_dir(image: Path, folder: str) -> list[dict]:
+    """Short-name entries of a root subfolder (name, cluster, size, offset)."""
+    g = geometry(image)
+
+    def parse(offset, e):
+        cluster = struct.unpack_from("<H", e, 20)[0] << 16 | struct.unpack_from("<H", e, 26)[0]
+        return dict(name=fatcheck._short_name(e), cluster=cluster, offset=offset, attr=e[11],
+                    size=struct.unpack_from("<I", e, 28)[0])
+
+    def live(cluster, f):
+        return [parse(off, e) for off, e in _short_entries(f, g, cluster)
+                if e[0] != 0xE5 and e[11] != 0x0F and not e[11] & 8]
+
+    with image.open("rb") as f:
+        parent = next((e for e in live(g["root"], f)
+                       if e["name"].upper() == folder.upper() and e["attr"] & 16), None)
+        if not parent:
+            return []
+        return [e for e in live(parent["cluster"], f) if e["name"] not in (".", "..")]
+
+
+def ack_record(generation: int, revision: int, epoch: int = 0) -> bytes:
+    """An 80-byte ELG2 metadata record, as EventLog::save() builds it."""
+    record = bytearray(80)
+    record[:4] = b"ELG2"
+    struct.pack_into("<Q", record, 8, generation)
+    struct.pack_into("<I", record, 24, 1)       # next segment id
+    struct.pack_into("<Q", record, 32, revision)
+    record[60] = 1                              # revisionReady
+    struct.pack_into("<Q", record, 64, epoch)
+    struct.pack_into("<I", record, 76, zlib.crc32(record[:76]))
+    return bytes(record)
+
+
+def ack_slots(image: Path) -> list[tuple[str, int, bytes]]:
+    """Valid /diag/ack-N records: (name, file offset of the record, bytes)."""
+    g, out = geometry(image), []
+    rows = list_dir(image, "diag")
+    with image.open("rb") as f:
+        for row in rows:
+            if row["name"].upper() not in ("ACK-0", "ACK-1") or row["cluster"] < 2 or row["size"] != 80:
+                continue
+            offset = (g["data"] + (row["cluster"] - 2) * g["spc"]) * SECTOR
+            f.seek(offset)
+            record = f.read(80)
+            if record[:4] == b"ELG2" and zlib.crc32(record[:76]) == struct.unpack_from("<I", record, 76)[0]:
+                out.append((row["name"], offset, record))
+    return out
+
+
+def _set_next_free_unknown(f, g: dict) -> None:
+    for sec in (g["fsinfo"], 6 + g["fsinfo"]):
+        if sec < g["reserved"]:
+            f.seek((g["start"] + sec) * SECTOR + 492)
+            f.write(struct.pack("<I", 0xFFFFFFFF))
+
+
+def _wipe_fats(f, g: dict) -> dict:
+    """Sectors 9..data-1 read back as zero, as on the real card."""
+    first, count = g["start"] + 9, g["data"] - g["start"] - 9
+    f.seek(first * SECTOR)
+    effective = f.read(count * SECTOR) != bytes(count * SECTOR)
+    f.seek(first * SECTOR)
+    f.write(bytes(count * SECTOR))
+    _set_next_free_unknown(f, g)
+    return dict(first_sector=first, sector_count=count, effective=effective)
+
+
+def _start_state(image: Path, model: str, g: dict) -> dict:
+    detail: dict = dict(effective=True)
+    slots = ack_slots(image) if model in ("fat_first_sector_ack", "ack_corrupt") else []
+    if model in ("fat_first_sector_ack", "ack_corrupt") and not slots:
+        return dict(reason="no valid ELG2 ack slot")
+    diag = None
+    if model in ("diag_dir_zero", "diag_missing", "fat_wipe_diag_zero"):
+        with image.open("rb") as f:
+            for offset, e in _short_entries(f, g, g["root"]):
+                if e[0] != 0xE5 and e[11] != 0x0F and e[11] & 16 and fatcheck._short_name(e).upper() == "DIAG":
+                    diag = (offset, struct.unpack_from("<H", e, 20)[0] << 16 | struct.unpack_from("<H", e, 26)[0])
+        if not diag:
+            return dict(reason="no /diag directory")
+    with image.open("r+b") as f:
+        if model == "ack_corrupt":
+            for _, offset, _ in slots:
+                f.seek(offset)
+                f.write(b"BAD!")
+            detail["ack_slots"] = [name for name, _, _ in slots]
+        elif model == "fat_first_sector_ack":
+            latest = max(slots, key=lambda row: struct.unpack_from("<Q", row[2], 8)[0])[2]
+            revision = max(struct.unpack_from("<Q", r, 32)[0] for _, _, r in slots) + 1
+            payload = bytearray(ack_record(1, revision, struct.unpack_from("<Q", latest, 64)[0]).ljust(SECTOR, b"\0"))
+            payload[:8] = REAL_HEADER
+            for copy in range(2):
+                f.seek((g["fat"] + copy * g["fat_sz"]) * SECTOR)
+                f.write(payload)
+            _set_next_free_unknown(f, g)
+            detail.update(generation=1, revision=revision,
+                          injected_fat_sectors=[g["fat"], g["fat"] + g["fat_sz"]])
+        elif model == "diag_missing":
+            offset = diag[0]
+            f.seek(offset)
+            f.write(b"\xE5")
+            offset -= 32
+            while offset >= g["data"] * SECTOR:  # its long-name entries
+                f.seek(offset)
+                entry = f.read(32)
+                if entry[11] != 0x0F or entry[0] == 0xE5:
+                    break
+                f.seek(offset)
+                f.write(b"\xE5")
+                offset -= 32
+            detail["diag_cluster"] = diag[1]
+        else:  # diag_dir_zero, fat_wipe_diag_zero
+            f.seek((g["data"] + (diag[1] - 2) * g["spc"]) * SECTOR)
+            f.write(bytes(SECTOR))
+            detail["diag_cluster"] = diag[1]
+            if model == "fat_wipe_diag_zero":
+                detail.update(_wipe_fats(f, g))
+                detail["effective"] = True
+    return detail
+
+
+def apply_fault(image: Path, before: Path, model: str, seed: int, *, held: bool = False,
+                last_writes: list[int] | None = None) -> dict:
+    """Mutate an emulated image only after the caller confirms the chip is off.
+
+    "Recently written" comes from the sector write trace when there is one
+    (last_writes, oldest first); otherwise a seeded pick among changed sectors,
+    whose address order says nothing about write order. Allocation-unit
+    failures also affect unchanged sectors, by definition.
+    """
+    if not held:
+        raise ValueError("chip must be held off before card fault injection")
+    if model not in MODELS:
+        raise ValueError(f"unknown card failure model: {model}")
+    rng = random.Random(seed)
+    changed = changed_sectors(before, image)
+    g = geometry(image)
+    recent = (last_writes or [])[-8:]
+    if model in ("au_revert", "au_erase"):
+        anchor = recent[-1] if recent else (rng.choice(changed) if changed else None)
+    else:
+        pool = [lba for lba in dict.fromkeys(recent) if lba in set(changed)]
+        anchor = rng.choice(pool or changed) if changed else None
+    detail = dict(model=model, seed=seed, changed_sectors=changed[:64], changed_count=len(changed),
+                  anchor_sector=anchor, anchor_source="write_trace" if recent else "changed_set",
+                  applied=False)
+    if model in START_STATES:
+        detail.update(_start_state(image, model, g))
+        detail["applied"] = bool(detail.get("effective"))
+        return detail
+    if model == "fat_wipe_782":
+        with image.open("r+b") as f:
+            detail.update(_wipe_fats(f, g))
+        detail["applied"] = True
+        return detail
+    if anchor is None:
+        return {**detail, "reason": "no completed changed sector"}
+    with before.open("rb") as old, image.open("r+b") as new:
+        if model in ("torn", "dropped", "remapped"):
+            old.seek(anchor * SECTOR)
+            previous = old.read(SECTOR)
+            new.seek(anchor * SECTOR)
+            current = new.read(SECTOR)
+            target = anchor
+            if model == "torn":
+                split, fill = rng.randrange(1, SECTOR), rng.choice(("old", "00", "ff"))
+                tail = previous if fill == "old" else bytes([0 if fill == "00" else 255]) * SECTOR
+                payload = current[:split] + tail[split:]
+                detail.update(split=split, tail=fill)
+            elif model == "dropped":
+                payload = previous
+            else:
+                # Half the time another FAT sector that is in use or just past it,
+                # half the time anywhere on the card.
+                bias = rng.choice((False, True))
+                if bias:
+                    target = g["fat"] + rng.randrange(8) + rng.choice((0, g["fat_sz"]))
+                else:
+                    target = rng.randrange(image.stat().st_size // SECTOR)
+                payload = current
+                detail["fat_biased"] = bias
+            new.seek(target * SECTOR)
+            detail["effective"] = new.read(SECTOR) != payload
+            new.seek(target * SECTOR)
+            new.write(payload)
+            detail.update(first_sector=target, sector_count=1)
+        else:
+            unit = (rng.choice((4, 8)) if model == "au_erase" else 4) * 1024 * 1024
+            off = anchor * SECTOR // unit * unit
+            length = min(unit, image.stat().st_size - off)
+            old.seek(off)
+            fill = rng.choice((0, 255))
+            payload = old.read(length) if model == "au_revert" else bytes([fill]) * length
+            new.seek(off)
+            detail["effective"] = new.read(length) != payload
+            new.seek(off)
+            new.write(payload)
+            detail.update(first_sector=off // SECTOR, sector_count=length // SECTOR,
+                          allocation_unit_bytes=unit, fill=fill if model == "au_erase" else None)
+    detail["applied"] = True
+    return detail
+
+
+def bad_fat_entries(g: dict, lba: int, old: bytes, new: bytes) -> list[int]:
+    """Clusters whose entry this write *changed* to something no FAT holds."""
+    relative = (lba - g["fat"]) % g["fat_sz"]
+    last = g["clusters"] + 1
+    bad = []
+    for i, (was, now) in enumerate(zip(struct.unpack("<128I", old), struct.unpack("<128I", new), strict=True)):
+        if was == now:
+            continue
+        cluster, masked = relative * 128 + i, now & fatcheck.FAT_MASK
+        if cluster == 0:
+            ok = masked == (0x0FFFFF00 | g["media"])
+        elif cluster == 1:
+            ok = (masked | 0x0C000000) >= fatcheck.EOC
+        elif cluster > last:
+            ok = now == 0
+        else:
+            ok = fatcheck._valid_entry(now, last)
+        if not ok:
+            bad.append(cluster)
+    return bad
+
+
+def fat_write_signature(before: Path, image: Path, changed: list[int]) -> dict:
+    """Flag FAT sectors a firmware step filled with non-FAT content.
+
+    Call only for firmware steps, never for the offline injection. Only entries
+    changed in this step count, so bytes inherited from an injected sector do
+    not. This is a before/after diff: writes later overwritten are not seen.
+    """
+    g = geometry(before)
+    first, size = g["fat"], g["fat_sz"]
+    invalid, mirrored = [], []
+    with before.open("rb") as old, image.open("rb") as new:
+        for lba in changed:
+            if not first <= lba < first + 2 * size:
+                continue
+            old.seek(lba * SECTOR)
+            new.seek(lba * SECTOR)
+            raw = new.read(SECTOR)
+            bad = bad_fat_entries(g, lba, old.read(SECTOR), raw)
+            if bad:
+                invalid.append(dict(sector=lba, invalid_clusters=bad[:16], ack_magic=raw[:4] == b"ELG2"))
+                new.seek((lba + size if lba < first + size else lba - size) * SECTOR)
+                if raw == new.read(SECTOR):
+                    mirrored.append(lba)
+    return dict(fat_nonfat_write=invalid, fat_mirrored_nonfat_write=mirrored)
+
+
+# `strace -f -xx -e trace=lseek,write -P sd.img`: the emulator seeks, then writes.
+RE_SEEK = re.compile(r"^\d+\s+lseek\((\d+), (\d+), SEEK_SET")
+RE_WRITE = re.compile(r'^\d+\s+write\((\d+), "((?:\\x[0-9a-f]{2})*)", (\d+)')
+
+
+def parse_write_trace(lines) -> list[tuple[int, bytes]]:
+    """(sector, 512 bytes) for every card write, oldest first."""
+    position: dict[str, int] = {}
+    out = []
+    for line in lines:
+        if m := RE_SEEK.match(line):
+            position[m[1]] = int(m[2])
+        elif (m := RE_WRITE.match(line)) and m[1] in position:
+            data = bytes.fromhex(m[2].replace("\\x", ""))
+            if len(data) != int(m[3]) or len(data) % SECTOR or position[m[1]] % SECTOR:
+                raise ValueError(f"unexpected card write: {line[:120]}")
+            for i in range(0, len(data), SECTOR):
+                out.append((position[m[1]] // SECTOR, data[i:i + SECTOR]))
+                position[m[1]] += SECTOR
+    return out
+
+
+def trace_signature(before: Path, writes: list[tuple[int, bytes]]) -> dict:
+    """Judge every write in order, including ones later overwritten.
+
+    Flags FAT-region writes that put non-FAT content into an entry, and writes
+    to reserved sectors other than the FSInfo copies.
+    """
+    g = geometry(before)
+    first, size = g["fat"], g["fat_sz"]
+    shadow: dict[int, bytes] = {}
+    flagged, below_data = [], 0
+    with before.open("rb") as old:
+        for order, (lba, data) in enumerate(writes):
+            if lba >= g["data"]:
+                continue
+            below_data += 1
+            if lba not in shadow:
+                old.seek(lba * SECTOR)
+                shadow[lba] = old.read(SECTOR)
+            if first <= lba < first + 2 * size:
+                bad = bad_fat_entries(g, lba, shadow[lba], data)
+            else:
+                allowed = {g["start"] + g["fsinfo"], g["start"] + 6 + g["fsinfo"]}
+                bad = [] if lba in allowed else [-1]
+            if bad or data[:4] in (b"ELG1", b"ELG2"):
+                flagged.append(dict(order=order, sector=lba, invalid_clusters=bad[:16], head=data[:16].hex()))
+            shadow[lba] = data
+    return dict(trace_writes=len(writes), trace_writes_below_data=below_data, trace_fat_nonfat=flagged[:16])

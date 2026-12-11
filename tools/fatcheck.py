@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import struct
 import sys
+import zlib
 
 SECTOR, FAT_MASK, EOC, BAD_CLUSTER, FIRST_RESERVED = 512, 0x0FFFFFFF, 0x0FFFFFF8, 0x0FFFFFF7, 0x0FFFFFF0
 FSINFO_SIGS = (0x41615252, 0x61417272, 0xAA550000)
@@ -346,6 +347,91 @@ def format_report(report: FatCheckReport, *, dump_fat0: bool = False) -> str:
                 lines.append(f"  {label} sector 0:")
                 lines.extend("    " + ln for ln in hex_dump(sec).splitlines())
     return "\n".join(lines)
+
+
+def signature_782(path: str | Path) -> dict[str, object]:
+    """Recognise the observed damage without assuming the real card's geometry.
+
+    Directory reads deliberately include the first cluster of broken chains:
+    an erased FAT must not hide the surviving directory contents from this test.
+    A matching CRC alone is insufficient: require an 80-byte ELG2 record header.
+    """
+    result = dict(fat_region_zeroed=0.0, fat0_overwritten_both=False,
+                  ack_record_in_fat=False, diag_single_ack_cluster0=False, full_match=False)
+    with Path(path).open("rb") as f:
+        found = _find_boot_lba(f, Path(path).stat().st_size)
+        if found is None:
+            return {**result, "error": "invalid BPB"}
+        start, boot = found
+        bps, spc, reserved, fats = struct.unpack_from("<HBHB", boot, 11)
+        size, root = struct.unpack_from("<I", boot, 36)[0], struct.unpack_from("<I", boot, 44)[0]
+        data = start + reserved + fats * size
+        if fats != 2 or not size or data * bps >= Path(path).stat().st_size:
+            return {**result, "error": "invalid geometry"}
+        fat_sectors = (start + reserved, start + reserved + size)
+        sectors = []
+        for lba in fat_sectors:
+            f.seek(lba * bps)
+            sectors.append(f.read(bps))
+        total = zeroed = 0
+        f.seek((start + 9) * bps)
+        raw = f.read(max(0, data - start - 9) * bps)
+        for i in range(0, len(raw), bps):
+            if start + 9 + i // bps not in fat_sectors:
+                total += 1
+                zeroed += raw[i:i + bps] == bytes(bps)
+        result["fat_region_zeroed"] = zeroed / total if total else 0.0
+        values = [struct.unpack_from("<II", sec) for sec in sectors]
+        invalid = [v[0] & FAT_MASK != (0x0FFFFF00 | boot[21]) for v in values]
+        result["fat0_overwritten_both"] = all(invalid) and sectors[0] == sectors[1]
+        result["fat_reserved_values"] = values
+        record = sectors[0][:80]
+        patched = b"ELG2" + bytes(4) + record[8:]
+
+        def ack_ok(rec):
+            return (rec[:8] == b"ELG2" + bytes(4) and
+                    0 < struct.unpack_from("<Q", rec, 8)[0] <= 0x7FFFFFFFFFFFFFFF and
+                    0 < struct.unpack_from("<I", rec, 24)[0] <= 100000000 and
+                    zlib.crc32(rec[:76]) == struct.unpack_from("<I", rec, 76)[0])
+
+        result["ack_crc_as_is"] = ack_ok(record)
+        result["ack_crc_restored_header"] = ack_ok(patched)
+        result["ack_record_in_fat"] = result["ack_crc_as_is"] or result["ack_crc_restored_header"]
+
+        def entries(cluster):
+            seen, rows = set(), []
+            while cluster >= 2 and cluster not in seen and len(seen) < 64:
+                off = (data + (cluster - 2) * spc) * bps
+                if off + spc * bps > Path(path).stat().st_size:
+                    break
+                seen.add(cluster)
+                f.seek(off)
+                block = f.read(spc * bps)
+                for pos in range(0, len(block), 32):
+                    e = block[pos:pos + 32]
+                    if not e[0]:
+                        return rows
+                    if e[0] == 0xE5 or e[11] == 0x0F or e[11] & 8:
+                        continue
+                    cl = struct.unpack_from("<H", e, 20)[0] << 16 | struct.unpack_from("<H", e, 26)[0]
+                    rows.append(dict(name=_short_name(e), cluster=cl,
+                                     size=struct.unpack_from("<I", e, 28)[0], attr=e[11]))
+                f.seek(fat_sectors[0] * bps + cluster * 4)
+                cluster = struct.unpack("<I", f.read(4))[0] & FAT_MASK
+                if cluster >= EOC:
+                    break
+            return rows
+
+        diag = next((e for e in entries(root) if e["name"].lower() == "diag" and e["attr"] & 16), None)
+        rows = entries(diag["cluster"]) if diag else []
+        result["diag_entries"] = rows
+        result["diag_single_ack_cluster0"] = (
+            len(rows) == 1 and rows[0]["name"].upper() == "ACK-1" and
+            rows[0]["cluster"] == 0 and rows[0]["size"] == 0 and not rows[0]["attr"] & 16)
+        result["full_match"] = (result["fat_region_zeroed"] == 1.0 and
+                                all(result[k] for k in ("fat0_overwritten_both", "ack_record_in_fat",
+                                                       "diag_single_ack_cluster0")))
+        return result
 
 
 def main(argv: list[str] | None = None) -> int:
