@@ -1,0 +1,45 @@
+name = "charge_sensor_startup"
+description = "BME280 board air failing before power-on falls back to PMU die without E2006, recovers on air ok, and keeps die protection active past 10 s."
+route = "routes/parked.route"
+board_sim = true
+timeout = 300
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+
+  # (a) air fail before power-on, then air ok right after boot -> no E2006, recovers to both sensors
+  { do = "air fail" },
+  { do = "power cut" },
+  { wait = 'PMU power-on source 0x[0-9A-Fa-f]+, power-off source 0x00\.' },
+  { wait = '"event":"charging","on":true', stream = "board" },
+  { wait = 'Charge guard: die 30\.0 C \(battery ~21 C\), charging on\.' },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { do = "air ok" },
+  { wait = 'Charge guard: using both sensors\.' },
+  { do = "air 0" },
+  { wait = '"event":"charging","on":false', stream = "board" },
+  { wait = 'Charging paused: board air too cold' },
+  { do = "air 25" },
+  { wait = '"event":"charging","on":true', stream = "board" },
+  { wait = 'Charging resumed' },
+
+  # (b) air fail before power-on staying failed well past 10 s -> die-only fallback, charging allowed, no E2006
+  { do = "air fail" },
+  { do = "power cut" },
+  { wait = 'PMU power-on source 0x[0-9A-Fa-f]+, power-off source 0x00\.' },
+  { wait = '"event":"charging","on":true', stream = "board" },
+  { wait = 'Charge guard: die 30\.0 C \(battery ~21 C\), charging on\.' },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Parked GPS continues:', stream = "gps", count = 2 },
+  { do = "die 8" },
+  { wait = '"event":"charging","on":false', stream = "board" },
+  { wait = 'Charging paused: die estimate too cold \(die 8\.0 C, battery ~-1 C\)' },
+  { do = "die 30" },
+  { wait = '"event":"charging","on":true', stream = "board" },
+  { wait = 'Charging resumed \(die 30\.0 C, battery ~21 C\)' },
+
+  { wait = 'Parked GPS continues:', stream = "gps", count = 3, timeout = 90 },
+  { do = "quit" },
+  { check = "events", snapshot_accepted = true, raised = [2005], cleared = [2005], no_active = true, absent = [2006, 2008] },
+]

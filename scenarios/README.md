@@ -38,9 +38,10 @@ stays on disk afterwards for inspection:
 
 Files are validated up front (unknown keys, bad regexes, missing fields, missing
 routes). Top-level keys: `name` (`[a-z0-9][a-z0-9_-]{0,27}`), `description`, `route`
-(default `routes/quick_trip.route`), `board_sim` (`false`), `fast` (`true`), `timeout`
-(wall seconds after boot, default `300`), `build_timeout` (`600`), `slow` (`false`),
-`known_failure` (marks an expected firmware/emulator bug as `KNOWN-FAIL`),
+(default `routes/quick_trip.route`), `board_sim` (`false`), `fast` (`true`), `sd`
+(`true`; set `false` to pass `--no-sd` and boot with no microSD card from power-on),
+`timeout` (wall seconds after boot, default `300`), `build_timeout` (`600`), `slow`
+(`false`), `known_failure` (marks an expected firmware/emulator bug as `KNOWN-FAIL`),
 `forbid_serial` (regex list forbidden on `[serial]`), `defines` (bench switches
 compiled into the first run's build, passed to `run.py` as `--define`; each is
 `NAME` or `NAME=NUMBER` in capitals, digits and underscores), `start_utc`
@@ -61,13 +62,20 @@ sets exactly one action:
 - `wait = "<regex>"` — wait for `count` (default `1`) matches on `stream` (`serial`,
   `board`, `server`, `control`, `runner`, `gps`; default `serial`) within `timeout`
   (default `60` s). Matching advances the cursor so earlier lines never re-match.
+  Optional `capture_utc = "<name>"` saves the first ISO-8601 UTC timestamp on the
+  matched line for a later `trips` check (`end_ref`).
 - `sleep = <seconds>` — wait wall seconds while draining output (only where no event fits).
 - `check = "<kind>"`:
   - `events`: read-only `events.db` check (`snapshot_accepted`, `raised`, `cleared`,
-    `active`, `absent`, `no_active`; codes accept `5003` or `"E5003"`).
+    `active`, `absent`, `no_active`, `match`; codes accept `5003` or `"E5003"`).
+    `match` is a list of `{ code, transition?, context? }` tables asserting that a
+    recorded event matches the given transition and/or exact `context` fields.
   - `trips`: stored GPX+JSON pairs (`count`, `min_count`, `min_distance_miles`,
     `max_distance_miles`, `min_total_distance_miles`, `max_gpx_bytes`,
-    `crosses_utc` verifying trackpoint timestamps span a UTC instant).
+    `crosses_utc` verifying trackpoint timestamps span a UTC instant, and
+    `end_ref` with optional `end_max_lag_seconds` [default `5`], `end_max_lead_seconds`
+    [default `1`] and `trip_index` [default `0`] comparing the summary `end_time`
+    against a UTC instant captured by an earlier `wait`).
   - `viewer`: drives the tracker's real `server/mileage-viewer` app through its
     Flask test client (login + CSRF, `/export.csv?year=...`, and
     `/admin/year/<year>`) in a subprocess under `--server-python`, using the
@@ -122,4 +130,13 @@ step = [
 | `new_year_west` | `routes/new_year_drive.route` | Same 2 mi drive across local midnight in `America/New_York` (UTC date is already 1 Jan throughout); viewer splits ~1 mi into 2025 and 2026. |
 | `new_year_east` | `routes/new_year_drive.route` | Same 2 mi drive across local midnight in `Europe/Berlin` (UTC date is still 31 Dec throughout); viewer splits ~1 mi into 2025 and 2026. |
 | `new_year_parked` | `routes/new_year_parked.route` | Drive 0.75 mi, park 3 min across midnight (under 5 min cooldown so it stays one trip), then drive 1.25 mi; viewer splits ~0.75 mi to 2025 and ~1.25 mi to 2026. |
+| `cut_trip_sd` | `routes/cut_trip.route` | `power cut` mid-drive on microSD repairs the open GPX in place at next boot (`E4010`, `backend = "sd"`, no `E4007`), uploads once, and preserves points up to the cut. |
+| `cut_trip_littlefs` | `routes/cut_trip.route` | Same mid-drive `power cut` with no card from power-on (`sd = false`), repairing in place on internal flash (`E4010`, `backend = "littlefs"`, `E4001` active, no `E4007`). |
+| `cut_during_repair` | `routes/cut_trip.route` | Mid-drive `power cut` followed by repeated cuts at fixed delays spanning before, around/during, and after `fsck` repair; the trip still uploads once with all points up to the first cut and no `E4007`. |
+| `charge_cold` | `routes/parked.route` | Charge guard cold limits and hysteresis on board air (0 / 3 / 6 °C), PMU die with -9 °C offset (8 / 13 / 15 °C), and either-sensor pause/resume (`E2005`). |
+| `charge_hot` | `routes/parked.route` | Charge guard hot limits and hysteresis on board air (46 / 40 / 37 °C), PMU die with -9 °C offset (55 / 49 / 46 °C), and either-sensor pause/resume (`E2004`). |
+| `charge_sensor_startup` | `routes/parked.route` | `air fail` before power-on recovers on `air ok` after boot, and sustained `air fail` past 10 s falls back to PMU die-only protection without `E2006` (die-unreadable retry is not simulated by `board_sim`). |
+| `garage_no_fix` | `routes/garage_trip.route` | Drive 800 m then `gps sky off` on stop; trip finalizes after 5 min (`E3005`), uploads exact driven distance, starts no phantom trip over ≥15 min parked or after `gps sky on`. |
+| `garage_noisy` | `routes/garage_trip.route` | Same drive ending in `gps sky weak` (typical concrete garage multipath); trip finalizes cleanly after 5 min cooldown with no added parked distance or phantom trips. |
+| `garage_noisy_worst` | `routes/garage_trip.route` | Same drive ending in `gps sky worst` (worst-plausible garage multipath with some trusted fixes >2 mph); tests whether cooldown finalizes without parked distance or phantom trips. |
 | `long_trip_split` (`slow = true`) | `routes/long_trip.route` | ~20.2 h continuous drive splits past 8 MiB into two pieces strictly below 8 MiB, each uploaded separately. |

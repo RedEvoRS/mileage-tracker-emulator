@@ -1,0 +1,25 @@
+name = "garage_noisy_worst"
+description = "Driving into a garage with worst-plausible weak/noisy fixes (some passing the in-trip gate >2 mph) tests cooldown finalization, distance and phantom trips."
+route = "routes/garage_trip.route"
+board_sim = true
+timeout = 480
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { wait = 'Parked GPS continues:', stream = "gps", timeout = 90 },
+  { do = "gps sky worst" },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 210 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 90 },
+  # Stay parked in worst-plausible weak sky until >= 15 min emulated total since stop
+  { wait = 'Parked GPS continues:', stream = "gps", count = 22, timeout = 240 },
+  # Restore clear sky while still parked: still no new trip
+  { do = "gps sky on" },
+  { wait = 'Parked GPS continues:', stream = "gps", count = 3, timeout = 90 },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.45, max_distance_miles = 0.55 },
+  { check = "forbid", patterns = ['Trip started: /trips/t0*2\.gpx'] },
+  { check = "events", snapshot_accepted = true, no_active = true },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]
