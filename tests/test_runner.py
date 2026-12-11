@@ -335,17 +335,18 @@ class FaultControlTests(unittest.TestCase):
         self.assertEqual(ctl.execute("gps sky off"), "ok gps sky off")
         self.assertEqual(ctl.execute("gps sky weak"), "ok gps sky weak")
         self.assertEqual(ctl.execute("gps sky worst"), "ok gps sky worst")
+        self.assertEqual(ctl.execute("gps sky urban"), "ok gps sky urban")
         self.assertEqual(ctl.execute("gps antenna off"), "ok gps antenna off")
         self.assertIn("next GPS configuration", ctl.execute("gps ack off"))
-        self.assertEqual(ctl.gps_state, {"sky": "worst", "antenna": "off", "ack": "off"})
-        self.assertEqual(self.calls, [("gps", "sky off"), ("gps", "sky weak"), ("gps", "sky worst"),
+        self.assertEqual(ctl.gps_state, {"sky": "urban", "antenna": "off", "ack": "off"})
+        self.assertEqual(self.calls, [("gps", "sky off"), ("gps", "sky weak"), ("gps", "sky worst"), ("gps", "sky urban"),
                                       ("gps", "antenna off"), ("gps", "ack off")])
         self.assertTrue(ctl.execute("gps antenna weak").startswith("error "))
 
         self.running = False
         self.assertIn("next boot", ctl.execute("gps sky on"))
         self.assertEqual(ctl.gps_state["sky"], "on")
-        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(len(self.calls), 6)
 
         no_sd = runner.Controller(
             sd_path=Path("/tmp/sd.img"), has_board=False, emu_running=lambda: True,

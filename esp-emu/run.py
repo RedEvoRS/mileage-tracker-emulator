@@ -623,7 +623,7 @@ class Controller:
                 return "error usage: help"
             board_help = "; board: usb, power short|long, boot, battery, battery-mv, die, air, rtc" if self.has_board else ""
             return ("ok commands: sd out|in, wifi off|on, server down|up|token wrong|right|error on|off, "
-                    f"gps sky on|off|weak|worst, gps antenna|ack off|on, reset, power cut, quit{board_help}")
+                    f"gps sky on|off|weak|worst|urban, gps antenna|ack off|on, reset, power cut, quit{board_help}")
         if head == "reset":
             if len(words) != 1:
                 return "error usage: reset"
@@ -737,7 +737,7 @@ class Controller:
                 return f"ok server error {words[2]} (server is down; applies on server up)"
             return "error usage: server down | server up | server token wrong|right | server error on|off"
         if head == "gps":
-            if len(words) == 3 and ((words[1] == "sky" and words[2] in ("on", "off", "weak", "worst"))
+            if len(words) == 3 and ((words[1] == "sky" and words[2] in ("on", "off", "weak", "worst", "urban"))
                                     or (words[1] in ("antenna", "ack") and words[2] in ("on", "off"))):
                 kind, state = words[1], words[2]
                 if self._emu_running():
@@ -750,7 +750,7 @@ class Controller:
                     return f"ok gps {kind} {state}"
                 self.gps_state[kind] = state
                 return f"ok gps {kind} {state} (saved for next boot)"
-            return "error usage: gps sky on|off|weak|worst | gps antenna|ack off|on"
+            return "error usage: gps sky on|off|weak|worst|urban | gps antenna|ack off|on"
         if head in BOARD_COMMANDS:
             if not self.has_board:
                 return f"error {head} requires --board-sim"

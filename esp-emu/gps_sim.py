@@ -23,7 +23,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import viewer_sim
 
 ROOT = Path(__file__).resolve().parents[1]
-SKY_MODES = {"off": 0, "on": 1, "weak": 2, "worst": 3}
+SKY_MODES = {"off": 0, "on": 1, "weak": 2, "worst": 3, "urban": 4}
 
 
 def compiler(tools_python=None):
@@ -262,7 +262,7 @@ class CosimClock:
 def apply_command(model, line, now):
     words = line.strip().lower().split()
     if len(words) != 2:
-        raise ValueError("expected: sky on|off|weak|worst | antenna|ack on|off")
+        raise ValueError("expected: sky on|off|weak|worst|urban | antenna|ack on|off")
     name, value = words
     if name == "sky" and value in SKY_MODES:
         model.settings["sky"] = SKY_MODES[value]
@@ -271,7 +271,7 @@ def apply_command(model, line, now):
     elif name == "ack" and value in ("on", "off"):
         model.settings["ack"] = 0 if value == "on" else 2
     else:
-        raise ValueError("expected: sky on|off|weak|worst | antenna|ack on|off")
+        raise ValueError("expected: sky on|off|weak|worst|urban | antenna|ack on|off")
     model.apply(*now)
 
 
@@ -447,7 +447,7 @@ def main():
     parser.add_argument("--world-state", type=Path, required=True)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--control", help="optional loopback HOST:PORT for runtime fault control")
-    parser.add_argument("--sky", choices=("on", "off", "weak", "worst"), default="on")
+    parser.add_argument("--sky", choices=("on", "off", "weak", "worst", "urban"), default="on")
     parser.add_argument("--antenna", choices=("on", "off"), default="on")
     parser.add_argument("--ack", choices=("on", "off"), default="on")
     parser.add_argument("--start-utc", help="Initial world UTC (ISO-8601 with Z; fresh board only)")

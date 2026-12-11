@@ -122,6 +122,9 @@ step = [
 
 | Scenario | Route | What it checks |
 |---|---|---|
+| `stop_go_clear` | `routes/stop_and_go.route` | Two 800 m legs, 60 s stop; one trip within 0.96-1.03 mi of the 0.994 mi route. |
+| `stop_go_urban` | `routes/stop_and_go.route` | Urban sky from the stop through leg 2; in-trip-only accuracy must preserve both legs in one 0.96-1.03 mi trip. |
+| `stop_go_worst` | `routes/stop_and_go.route` | Worst sky from the stop through leg 2; 0.96-1.06 mi permits noise around v1.14's approximately 1.008 mi result without allowing a lost leg. |
 | `normal_drive` | `routes/quick_trip.route` | Boot with `--board-sim` (OLED lit), drive, HTTP 200 upload, GPX+JSON stored, snapshot accepted, no active faults, SD trip deleted. |
 | `card_pulled` | `routes/card_pulled.route` | `sd out` mid-trip fails write (`E4006`), marks SD unavailable (`E4001` active), and switches the next trip to LittleFS + upload. |
 | `server_down` | `routes/quick_trip.route` | `server down` at trip end gives `HTTP -1` (`E5003`) with trip kept queued; `server up` uploads (HTTP 200), deletes SD copy, clears `E5003`. |

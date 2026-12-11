@@ -485,6 +485,21 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
         sAccMmps = uint32_t(std::llround((config_.dynModel == 4 ? 260.0 : 300.0) + 50.0 * randSigned()));
         hdop = 0.92 + 0.12 * randSigned(); pdop = hdop * 1.55; vdop = hdop * 1.25;
         numSv = 12;
+    } else if (hasFix && settings_.skyQuality == GpsSkyQuality::Urban) {
+        // Usable in-trip accuracy, below the stricter trip-start standard.
+        driftNorthM_ = std::clamp(0.90 * driftNorthM_ + 0.35 * randNorm(), -4.0, 4.0);
+        driftEastM_ = std::clamp(0.90 * driftEastM_ + 0.35 * randNorm(), -4.0, 4.0);
+        const double cosLat = std::max(std::cos(s.latDeg * kDegToRad), 1e-6);
+        lat += driftNorthM_ / kEarthRadiusM * kRadToDeg;
+        lon = wrap180(lon + driftEastM_ / (kEarthRadiusM * cosLat) * kRadToDeg);
+        alt += 0.8 * randSigned();
+        spd = s.speedMps < 0.2 ? 0.05 * (1.0 + randSigned())
+                             : std::max(0.0, s.speedMps + 0.15 * randNorm());
+        course = normDeg(course + 1.0 * randSigned());
+        hAccMm = uint32_t(std::llround(7500.0 + 1500.0 * randSigned()));
+        sAccMmps = uint32_t(std::llround(750.0 + 150.0 * randSigned()));
+        hdop = 1.7; pdop = 2.6; vdop = 2.1;
+        numSv = 9;
     } else if (hasFix) {
         // Degraded sky under concrete: valid fix, correlated multipath wander, elevated hAcc/sAcc and speed jitter.
         const bool worst = settings_.skyQuality == GpsSkyQuality::Worst;

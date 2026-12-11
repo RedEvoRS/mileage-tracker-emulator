@@ -790,12 +790,16 @@ void testDegradedSkyModes() {
     struct Stats {
         int epochs = 0, valid = 0, inTripPass = 0, armPass = 0, over2Mph = 0, passOver2Mph = 0;
         uint32_t minHacc = UINT32_MAX, maxHacc = 0, minSacc = UINT32_MAX, maxSacc = 0;
-        double maxDriftM = 0.0, maxSpdMps = 0.0;
+        double maxDriftM = 0.0, maxSpdMps = 0.0, trustedDriftM = 0.0, trustedSpanM = 0.0;
+        double maxPositionErrorM = 0.0;
+        std::vector<std::pair<double, double>> trustedPositions;
         std::vector<uint8_t> raw;
     };
-    auto measure = [&](GpsSkyQuality quality) -> Stats {
+    auto measure = [&](GpsSkyQuality quality, bool driving = false) -> Stats {
+        GpsRoute moving;
+        assert(GpsRoute::parse("origin 45 -93 260\ndrive 0 20000m 30\n", moving, err));
         GpsReceiver rx;
-        rx.setRoute(&route, kBaseUtcMs);
+        rx.setRoute(driving ? &moving : &route, kBaseUtcMs);
         GpsSettings s;
         s.timeToFixMs = 1000;
         s.skyQuality = quality;
@@ -860,7 +864,25 @@ void testDegradedSkyModes() {
                         if (spd > st.maxSpdMps) st.maxSpdMps = spd;
                         const bool inTrip = hAcc <= 10000U && sAcc <= 1000U;
                         const bool arm = hAcc <= 5000U && sAcc <= 500U;
-                        if (inTrip) ++st.inTripPass;
+                        if (inTrip) {
+                            ++st.inTripPass;
+                            const double lat = int32_t(readLe32(pkt.payload.data() + 28)) * 1e-7;
+                            const double lon = int32_t(readLe32(pkt.payload.data() + 24)) * 1e-7;
+                            // This sample stays within the base UTC day; use the
+                            // packet's epoch, independent of UART arrival delay.
+                            const auto& p = pkt.payload;
+                            const uint64_t elapsed = (p[8] * 3600000ULL + p[9] * 60000ULL + p[10] * 1000ULL)
+                                                   - uint64_t(kBaseUtcMs % 86400000);
+                            const auto truth = driving ? moving.at(elapsed) : origin;
+                            st.maxPositionErrorM = std::max(st.maxPositionErrorM,
+                                TinyGPSPlus::distanceBetween(truth.latDeg, truth.lonDeg, lat, lon));
+                            st.trustedDriftM = std::max(st.trustedDriftM,
+                                TinyGPSPlus::distanceBetween(origin.latDeg, origin.lonDeg, lat, lon));
+                            for (const auto& p : st.trustedPositions)
+                                st.trustedSpanM = std::max(st.trustedSpanM,
+                                    TinyGPSPlus::distanceBetween(p.first, p.second, lat, lon));
+                            st.trustedPositions.emplace_back(lat, lon);
+                        }
                         if (arm) ++st.armPass;
                         if (spd > 0.894) ++st.over2Mph;
                         if (inTrip && spd > 0.894) ++st.passOver2Mph;
@@ -882,7 +904,18 @@ void testDegradedSkyModes() {
     const double weakPassFrac = double(weak1.inTripPass) / double(weak1.valid);
     assert(weakPassFrac < 0.20); // typical: most fixes fail the in-trip gate
 
+    const Stats urban = measure(GpsSkyQuality::Urban, true);
+    const Stats urban2 = measure(GpsSkyQuality::Urban, true);
+    assert(urban.raw == urban2.raw && !urban.raw.empty());
+    assert(urban.epochs >= 890 && urban.valid == urban.epochs);
+    assert(urban.inTripPass == urban.valid && urban.armPass == 0);
+    assert(urban.minHacc >= 6000 && urban.maxHacc <= 9000);
+    assert(urban.minSacc >= 600 && urban.maxSacc <= 900);
+    assert(urban.passOver2Mph >= 890 && urban.maxPositionErrorM > 0.2 && urban.maxPositionErrorM < 6.0);
+    std::printf("PASS: urban driving 15 min: in-trip=100%% start=0%% (%d fixes)\n", urban.valid);
     const Stats worst = measure(GpsSkyQuality::Worst);
+    std::printf("Trusted parked drift/span over 15 min: weak %.2f/%.2f m, worst %.2f/%.2f m\n",
+                weak1.trustedDriftM, weak1.trustedSpanM, worst.trustedDriftM, worst.trustedSpanM);
     assert(worst.epochs >= 890 && worst.valid == worst.epochs);
     assert(worst.maxDriftM >= 5.0 && worst.maxDriftM <= 35.0);
     const double worstPassFrac = double(worst.inTripPass) / double(worst.valid);
