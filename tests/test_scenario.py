@@ -9,6 +9,7 @@ import sqlite3
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -259,6 +260,30 @@ class ValidationAndSelectionTests(unittest.TestCase):
             ("match_no_crit", 'name="a"\ndescription="d"\n[[step]]\ncheck="events"\nmatch=[{code=4010}]\n', "transition.*context"),
             ("match_bad_trans", 'name="a"\ndescription="d"\n[[step]]\ncheck="events"\nmatch=[{code=4010,transition="bogus"}]\n', "must be one of"),
             ("match_bad_ctx_val", 'name="a"\ndescription="d"\n[[step]]\ncheck="events"\nmatch=[{code=4010,context={x=1.5}}]\n', "string, integer or boolean"),
+        ]
+        for label, body, err_re in bad_cases:
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(scenario.ValidationError, err_re):
+                    scenario.load_scenario(self.write_toml(f"{label}.toml", body), root=self.root)
+
+    def test_events_within_validation(self):
+        path = self.write_toml("poll.toml", (
+            'name = "poll"\ndescription = "Poll"\n'
+            '[[step]]\ncheck = "events"\nwithin = 90\ncleared = [3002]\nno_active = true\n'
+            '[[step]]\ndo = "quit"\n'
+            '[[step]]\ncheck = "events"\nno_active = true\n'
+        ))
+        sc = scenario.load_scenario(path, root=self.root)
+        self.assertEqual(sc.steps[0]["within"], 90.0)
+        self.assertNotIn("within", sc.steps[2])
+
+        head = 'name="a"\ndescription="d"\n'
+        bad_cases = [
+            ("after_quit", head + '[[step]]\ndo="quit"\n[[step]]\ncheck="events"\nwithin=5\nno_active=true\n', 'before do = "quit"'),
+            ("no_assertion", head + '[[step]]\ncheck="events"\nwithin=5\n', "at least one assertion"),
+            ("zero", head + '[[step]]\ncheck="events"\nwithin=0\nno_active=true\n', "must be > 0"),
+            ("not_a_number", head + '[[step]]\ncheck="events"\nwithin="soon"\nno_active=true\n', "finite number"),
+            ("other_check", head + '[[step]]\ncheck="trips"\nwithin=5\ncount=1\n', "unknown key"),
         ]
         for label, body, err_re in bad_cases:
             with self.subTest(case=label):
@@ -545,6 +570,43 @@ class FakeRunnerEngineTests(unittest.TestCase):
                         end_time="2026-12-10T10:01:00+00:00")
         res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner)
         self.assertEqual(res.status, "PASS", scenario.format_result(res))
+
+    def test_events_within_polls_until_the_clear_is_uploaded(self):
+        sc = self.write_sc("poll_case", (
+            'name="poll_case"\ndescription="Poll events"\ntimeout=10\n'
+            '[[step]]\nwait="Setup complete"\ntimeout=5\n'
+            '[[step]]\ncheck="events"\nwithin=5\nsnapshot_accepted=true\nraised=[3002]\ncleared=[3002]\nno_active=true\n'
+            '[[step]]\ndo="quit"\n'
+        ))
+        state = self.root / "state/scn-poll_case"
+        make_events_db(state, events=[(3002, "raise")], conditions=[(3002, "active")])
+
+        def upload_clear():
+            with closing(sqlite3.connect(state / "data/diagnostics/events.db")) as db, db:
+                db.execute("INSERT INTO events VALUES ('emu-01', 'b1', 2, 3002, ?)",
+                           (json.dumps({"code": 3002, "transition": "clear"}),))
+                db.execute("UPDATE device_conditions SET state='clear' WHERE code=3002")
+
+        timer = threading.Timer(1.2, upload_clear)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner)
+        self.assertEqual(res.status, "PASS", scenario.format_result(res))
+        self.assertFalse(timer.is_alive())
+
+    def test_events_within_reports_the_last_failure_when_time_runs_out(self):
+        sc = self.write_sc("poll_timeout", (
+            'name="poll_timeout"\ndescription="Poll events"\ntimeout=10\n'
+            '[[step]]\nwait="Setup complete"\ntimeout=5\n'
+            '[[step]]\ncheck="events"\nwithin=0.5\nno_active=true\n'
+            '[[step]]\ndo="quit"\n'
+        ))
+        make_events_db(self.root / "state/scn-poll_timeout", events=[(3002, "raise")], conditions=[(3002, "active")])
+        res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner)
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.failure.step_label, "step 2: check events")
+        self.assertIn("found active: [3002]", res.failure.expected)
+        self.assertIn("still failing after 0.5 s", res.failure.expected)
 
     def test_forbid_serial_checked_before_restart(self):
         sc = self.write_sc("forbid_before_restart", (

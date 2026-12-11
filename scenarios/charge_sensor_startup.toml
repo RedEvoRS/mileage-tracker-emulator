@@ -2,7 +2,7 @@ name = "charge_sensor_startup"
 description = "BME280 board air failing before power-on falls back to PMU die without E2006, recovers on air ok, and keeps die protection active past 10 s."
 route = "routes/parked.route"
 board_sim = true
-timeout = 300
+timeout = 390
 forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
 
 step = [
@@ -40,6 +40,8 @@ step = [
   { wait = 'Charging resumed \(die 30\.0 C, battery ~21 C\)' },
 
   { wait = 'Parked GPS continues:', stream = "gps", count = 3, timeout = 90 },
+  # Wait for the recovery to reach the server; a fixed wait can quit before the upload
+  { check = "events", within = 90, raised = [2005], cleared = [2005], no_active = true },
   { do = "quit" },
   { check = "events", snapshot_accepted = true, raised = [2005], cleared = [2005], no_active = true, absent = [2006, 2008] },
 ]

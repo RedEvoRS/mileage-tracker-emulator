@@ -2,7 +2,7 @@ name = "garage_noisy_worst"
 description = "Driving into a garage with worst-plausible weak/noisy fixes (some passing the in-trip gate >2 mph) tests cooldown finalization, distance and phantom trips."
 route = "routes/garage_trip.route"
 board_sim = true
-timeout = 480
+timeout = 600
 known_failure = "tracker #897 and #898: garage noise during cooldown adds parked miles on the server and restarts the 5-minute end timer"
 forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
 
@@ -18,6 +18,8 @@ step = [
   # Restore clear sky while still parked: still no new trip
   { do = "gps sky on" },
   { wait = 'Parked GPS continues:', stream = "gps", count = 3, timeout = 90 },
+  # Wait for the recovery to reach the server; a fixed wait can quit before the upload
+  { check = "events", within = 90, no_active = true },
   { do = "quit" },
   { check = "trips", count = 1, min_distance_miles = 0.45, max_distance_miles = 0.55 },
   { check = "forbid", patterns = ['Trip started: /trips/t0*2\.gpx'] },

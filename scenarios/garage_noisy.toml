@@ -2,7 +2,7 @@ name = "garage_noisy"
 description = "Driving into a garage with typical weak/noisy fixes finalizes after 5 min cooldown, keeps driven distance accurate, and starts no phantom trip."
 route = "routes/garage_trip.route"
 board_sim = true
-timeout = 420
+timeout = 540
 forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
 
 step = [
@@ -17,9 +17,11 @@ step = [
   # Restore clear sky while still parked: still no new trip
   { do = "gps sky on" },
   { wait = 'Parked GPS continues:', stream = "gps", count = 3, timeout = 90 },
+  # Wait for the recovery to reach the server; a fixed wait can quit before the upload
+  { check = "events", within = 90, raised = [3002], cleared = [3002], no_active = true },
   { do = "quit" },
   { check = "trips", count = 1, min_distance_miles = 0.45, max_distance_miles = 0.55 },
   { check = "forbid", patterns = ['Trip started: /trips/t0*2\.gpx'] },
-  { check = "events", snapshot_accepted = true, no_active = true },
+  { check = "events", snapshot_accepted = true, raised = [3002], cleared = [3002], no_active = true },
   { check = "sd", absent = ["/trips/*.gpx"] },
 ]

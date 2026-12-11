@@ -70,6 +70,10 @@ sets exactly one action:
     `active`, `absent`, `no_active`, `match`; codes accept `5003` or `"E5003"`).
     `match` is a list of `{ code, transition?, context? }` tables asserting that a
     recorded event matches the given transition and/or exact `context` fields.
+    Optional `within = <seconds>` (only before `do = "quit"`) re-reads `events.db`
+    about once a second while the board keeps running, until the assertions hold or
+    the time runs out. Use it to wait for a condition change to be uploaded: the
+    firmware journals it first, so a fixed wait can quit before it reaches the server.
   - `trips`: stored GPX+JSON pairs (`count`, `min_count`, `min_distance_miles`,
     `max_distance_miles`, `min_total_distance_miles`, `max_gpx_bytes`,
     `crosses_utc` verifying trackpoint timestamps span a UTC instant, and

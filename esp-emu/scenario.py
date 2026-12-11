@@ -272,6 +272,7 @@ CHECK_FIELDS = {
         "snapshot_accepted": _bool, "no_active": _bool,
         "raised": _codes, "cleared": _codes, "active": _codes, "absent": _codes,
         "match": _event_matches,
+        "within": lambda v, w: _num(v, w),
     },
     "trips": {
         "count": lambda v, w: _int(v, 0, w), "min_count": lambda v, w: _int(v, 0, w),
@@ -348,6 +349,11 @@ def _validate_step(raw: object, index: int, quit_seen: bool) -> tuple[dict[str, 
     for k, parse in spec.items():
         if k in raw:
             out[k] = parse(raw[k], f"{where}.{k}")
+    if "within" in out:
+        if quit_seen:
+            raise ValidationError(f"{where} (events): 'within' polls the running board, so it must come before do = \"quit\"")
+        if len(raw) == 2:
+            raise ValidationError(f"{where} (events): 'within' needs at least one assertion")
     if kind == "trips" and any(k in out for k in ("end_max_lag_seconds", "end_max_lead_seconds", "trip_index")) and "end_ref" not in out:
         raise ValidationError(f"{where} (trips): 'end_max_lag_seconds'/'end_max_lead_seconds'/'trip_index' require 'end_ref'")
     if kind == "sd" and ("file" in out) != ("contains" in out or "regex" in out):
@@ -496,6 +502,23 @@ def check_events(state_dir: Path, step: dict[str, object], label: str) -> None:
             raise StepFailure(label, f"E{code} matching transition={want_trans!r} context={want_ctx!r} (seen: {seen})")
     if step.get("no_active") is True and active:
         raise StepFailure(label, f"no active fault conditions (found active: {active})")
+
+
+def poll_check(check, args: tuple, driver, within: float, deadline: float, label: str) -> None:
+    """Re-run `check(*args)` about once a second until it passes or `within` wall seconds pass.
+
+    The board and local server keep running between attempts (output is drained), so a
+    condition change still waiting in the firmware's journal has time to reach events.db.
+    """
+    end = time.monotonic() + within
+    while True:
+        try:
+            check(*args)
+            return
+        except StepFailure as exc:
+            if time.monotonic() >= end:
+                raise StepFailure(label, f"{exc.expected} (still failing after {within:g} s)", stream=exc.stream) from None
+        driver.sleep(min(1.0, max(0.0, end - time.monotonic())), deadline, label)
 
 
 def _gpx_trackpoint_times(gpx_path: Path) -> list[datetime]:
@@ -950,6 +973,9 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
                 stream_name = str(step["stream"])
                 check_forbid(prior_streams[stream_name] + driver.by_stream[stream_name],
                              step["patterns"], stream_name, label)
+            elif "within" in step:
+                poll_check(checkers[str(step["check"])], (state_dir, step, label), driver,
+                           float(step["within"]), deadline, label)
             else:
                 checkers[str(step["check"])](state_dir, step, label)
         if sc.forbid_serial:

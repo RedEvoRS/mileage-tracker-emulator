@@ -2,7 +2,7 @@ name = "charge_cold"
 description = "Charge guard cold limits and hysteresis on board air, PMU die (with -9 C offset), and either-sensor combination (E2005)."
 route = "routes/parked.route"
 board_sim = true
-timeout = 300
+timeout = 390
 forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
 
 step = [
@@ -44,6 +44,8 @@ step = [
   { wait = 'Charging resumed \(die 25\.0 C, battery ~16 C, board air 20\.0 C\)' },
 
   { wait = 'Parked GPS continues:', stream = "gps", count = 3, timeout = 90 },
+  # Wait for the recovery to reach the server; a fixed wait can quit before the upload
+  { check = "events", within = 90, raised = [2005], cleared = [2005], no_active = true },
   { do = "quit" },
   { check = "events", snapshot_accepted = true, raised = [2005], cleared = [2005], no_active = true, absent = [2004, 2006, 2008] },
 ]
