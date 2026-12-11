@@ -7,7 +7,9 @@ import shlex
 import sqlite3
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tools") not in sys.path:
@@ -17,6 +19,32 @@ import power_cut_soak as soak  # noqa: E402
 
 
 class SoakHelperTests(unittest.TestCase):
+    def test_shutdown_long_press_waits_for_usb_irq_batch_in_emulated_time(self):
+        for actual_scale in (2, 7, 20):
+            with self.subTest(actual_scale=actual_scale):
+                clock = {"seconds": 0.0}
+                worker = soak.SoakWorker.__new__(soak.SoakWorker)
+                worker.args = SimpleNamespace(fast_scale=7)
+                worker._boot_from_stopped = lambda *a: None
+                worker._drain_findings = lambda *a: []
+                worker._gps_elapsed = lambda *a, clock=clock: clock["seconds"]
+
+                def delay(driver, seconds, clock=clock, actual_scale=actual_scale):
+                    clock["seconds"] += seconds * actual_scale
+
+                def command(driver, text, clock=clock, **kwargs):
+                    if text == "usb off":
+                        clock["seconds"] = 0.0
+                    if text == "power long":
+                        self.assertGreaterEqual(clock["seconds"], 2 - 1e-9)
+                    return "ok"
+
+                worker._sleep, worker._cmd = delay, command
+                spec = soak.plan_cycle(3712333466, {"f": 1})
+                with patch.object(soak, "wait_any", return_value=("ready", "synthetic")):
+                    stopped, findings = worker._run_cycle(object(), spec, "cut_hold")
+                self.assertEqual((stopped, findings), ("cut_hold", []))
+
     def test_seed_sequence_continues_without_repeating_after_rollover(self):
         for seed, offset in ((782100, 121), (782101, 138), (782102, 126)):
             uninterrupted = soak.resumed_rng(seed, 0)

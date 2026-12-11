@@ -318,6 +318,14 @@ class SoakWorker:
     def _gps_elapsed(self, driver: RunnerDriver) -> float:
         return json.loads(self._cmd(driver, "gps status")[3:])["elapsed_ms"] / 1000.0
 
+    def _sleep_emu(self, driver: RunnerDriver, seconds: float) -> None:
+        started = self._gps_elapsed(driver)
+        deadline = time.monotonic() + 30
+        while (remaining := seconds - (self._gps_elapsed(driver) - started)) > 0:
+            if time.monotonic() >= deadline:
+                raise StepFailure("emulated_delay", f"clock did not advance {seconds}s")
+            self._sleep(driver, min(0.05, max(0.001, remaining / self.args.fast_scale)))
+
     def _recover(self, driver: RunnerDriver, stopped_by: str) -> list[dict[str, object]]:
         before = self._drain_findings(driver)
         self._boot_from_stopped(driver, stopped_by)
@@ -452,7 +460,8 @@ class SoakWorker:
         if ctype == "f":
             self._sleep(driver, spec.pre_delay_s)
             self._cmd(driver, "usb off")
-            self._sleep(driver, 0.05)
+            # VBUS removal must leave its IRQ batch before a long-press IRQ.
+            self._sleep_emu(driver, 2)
             self._cmd(driver, "power long")
             wait_any(driver, [("prep", "serial", RE_PREP_POWEROFF)], 30.0, "f_prep")
             self._sleep(driver, spec.offset_s)

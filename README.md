@@ -493,6 +493,8 @@ create `state/<board>/.soak-stop` to stop that board between cycles.
 Use `--start-load-limit 0` to keep serial startup without the load wait.
 For a clean rollover, `--resume --cycle-offsets <json>` accepts completed
 cycle counts by board, preserving each worker's seed sequence and cycle numbers.
+Shutdown-race cycles wait two measured emulated seconds after USB removal
+before the long-press IRQ, so the VBUS interrupt batch can finish first.
 
 ## Checks
 
