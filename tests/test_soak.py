@@ -3,9 +3,12 @@
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+import json
+import shlex
 import sqlite3
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -18,6 +21,69 @@ from reset_campaign import ResetWorker, reset_findings  # noqa: E402
 
 
 class SoakHelperTests(unittest.TestCase):
+    def test_shutdown_long_press_waits_for_usb_irq_batch_in_emulated_time(self):
+        for actual_scale in (2, 7, 20):
+            with self.subTest(actual_scale=actual_scale):
+                clock = {"seconds": 0.0}
+                worker = soak.SoakWorker.__new__(soak.SoakWorker)
+                worker.args = SimpleNamespace(fast_scale=7)
+                worker._boot_from_stopped = lambda *a: None
+                worker._drain_findings = lambda *a: []
+                worker._gps_elapsed = lambda *a, clock=clock: clock["seconds"]
+
+                def delay(driver, seconds, clock=clock, actual_scale=actual_scale):
+                    clock["seconds"] += seconds * actual_scale
+
+                def command(driver, text, clock=clock, **kwargs):
+                    if text == "usb off":
+                        clock["seconds"] = 0.0
+                    if text == "power long":
+                        self.assertGreaterEqual(clock["seconds"], 2 - 1e-9)
+                    return "ok"
+
+                worker._sleep, worker._cmd = delay, command
+                spec = soak.plan_cycle(3712333466, {"f": 1})
+                with patch.object(soak, "wait_any", return_value=("ready", "synthetic")):
+                    stopped, findings = worker._run_cycle(object(), spec, "cut_hold")
+                self.assertEqual((stopped, findings), ("cut_hold", []))
+
+    def test_seed_sequence_continues_without_repeating_after_rollover(self):
+        for seed, offset in ((782100, 121), (782101, 138), (782102, 126)):
+            uninterrupted = soak.resumed_rng(seed, 0)
+            all_seeds = [uninterrupted.randrange(0, 2**32) for _ in range(offset + 20)]
+            continued = soak.resumed_rng(seed, offset)
+            tail = [continued.randrange(0, 2**32) for _ in range(20)]
+            self.assertEqual(tail, all_seeds[offset:])
+            self.assertNotEqual(tail[0], all_seeds[0])
+        with self.assertRaises(ValueError):
+            soak.resumed_rng(1, -1)
+
+    def test_failure_replay_keeps_late_trip_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = soak.plan_cycle(4, {"h": 1})
+            rec = soak.CycleRecord("c782a-test-01", 1, 1, 4, "h", spec.submode,
+                                   spec.offset_s, spec.emu_offset_s, "ok")
+            report = soak.fatcheck.FatCheckReport("synthetic.img")
+            bundle = soak.preserve_failure(root / "state", rec.board, rec, report, [], None,
+                                           failure_root=root / "failures", weights={"h": 1})
+            payload = json.loads((bundle / "report.json").read_text())
+            replay = shlex.split(payload["replay_single_cycle"])
+            kind = replay[replay.index("--only-type") + 1]
+            seed = int(replay[replay.index("--cycle-seed") + 1])
+            self.assertEqual(soak.plan_cycle(seed, {kind: 1}), spec)
+            history = shlex.split(payload["replay_full_history"])
+            self.assertEqual(soak.parse_weights(history[history.index("--weights") + 1])["h"], 1)
+            self.assertTrue(replay[replay.index("--board") + 1].startswith("c782a-"))
+
+    def test_late_trip_samples_full_range_and_flush_phases(self):
+        specs = [soak.plan_cycle(seed, {"h": 1}) for seed in range(1000)]
+        self.assertEqual({s.submode for s in specs}, {"late_random", "flush_before", "flush_after"})
+        self.assertTrue(all(60 <= s.emu_offset_s <= 1800 for s in specs))
+        self.assertGreater(max(s.emu_offset_s for s in specs), 1790)
+        self.assertLess(min(s.emu_offset_s for s in specs), 61)
+        self.assertLess(sum(s.emu_offset_s for s in specs) / len(specs), 600)
+
     def test_parse_weights_and_plan_cycle_are_deterministic(self):
         weights = soak.parse_weights("a=10, c=20, g=5")
         self.assertEqual(weights["a"], 10.0)

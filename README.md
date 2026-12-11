@@ -231,6 +231,7 @@ Configuration for other installations:
 |---|---|
 | `TRACKER_DIR` / `--tracker-dir` | Sibling `esp32-gps-mileage-tracker` checkout |
 | `ARDUINO_CLI` / `--arduino-cli` | `arduino-cli` on `PATH`, or Windows Arduino IDE's bundled CLI in WSL |
+| `EMU_BUILD_ROOT` | Build output root (default `build/`); a WSL ext4 path speeds up Linux toolchain builds |
 | `ESP_EMU` / `--esp-emu` | `~/esp-emu-1.5.0/esp-emu-1.5.0-x86_64-unknown-linux-gnu/esp-emu` |
 | `SERVER_PYTHON` / `--server-python` | `~/venv-mileage/bin/python` with ingest requirements installed |
 | `EMU_TOOLS_PYTHON` / `--tools-python` | `~/venv-emu-tools/bin/python` with `ziglang`; used after `CXX`, `g++`, `clang++` |
@@ -444,6 +445,10 @@ Meditation` / `Backtrace:`).
   deleting (`b`), acknowledging diagnostics (`c`), early in boot (`d`), during
   clean idle power-off (`e`), racing USB return or a cut against shutdown (`f`),
   and during/after an ingest outage (`g`).
+  Type `h` cuts 1-30 emulated minutes into a trip, sampled logarithmically,
+  including targets just before/after 1 Hz point commits. `gps status` verifies
+  elapsed emulated time rather than assuming a fixed acceleration rate. At
+  normal 1 Hz logging, 30 minutes does not reach the 8 MiB GPX size split.
 - **Can't rule out:** card-internal damage, controller firmware bugs, or torn
   sector writes. Because ESP-EMU commits every completed SD sector write and
   never tears a sector, a clean soak does not prove a physical microSD card
@@ -455,13 +460,14 @@ Run a soak from WSL or Linux (with `TRACKER_DIR` set if not a sibling checkout):
 python3 tools/power_cut_soak.py --cycles 300 --boards 3 --seed 1
 python3 tools/power_cut_soak.py --cycles 50 --board soak-01 --weights a=25,b=20,c=25,d=20,f=10
 python3 tools/fatcheck.py state/soak-01/sd.img            # standalone offline FAT32 check
+python3 tools/power_cut_soak.py --cycles 20 --boards 2 --only-type h
 ```
 
 To replay a failing run or an individual cycle seed:
 
 ```bash
 python3 tools/power_cut_soak.py --board soak-replay --seed <worker_seed> --cycles <cycle>
-python3 tools/power_cut_soak.py --board soak-replay --cycle-seed <cycle_seed>
+python3 tools/power_cut_soak.py --board soak-replay --cycle-seed <cycle_seed> --only-type <type>
 ```
 
 Every run writes a JSON summary to `state/soak-summary-<timestamp>.json` (or
@@ -471,6 +477,24 @@ board stops immediately and copies `sd.img`, the pre-cycle `sd_prev.img`, logs,
 `events.db`, serial tail, and FAT0/FAT1 sector 0 hex dumps into
 `state/soak-failures/<timestamp>_<board>_c<cycle>_s<seed>/`.
 
+For multi-run campaigns, `--records-jsonl <path>` appends each completed
+cycle, while `--arm`, `--firmware` and `--run-id` label its provenance.
+Records include the incident signature (`signature_782` in `fatcheck.py`),
+short FAT findings, and watched diagnostic codes from an explicit recovery
+boot after each injected event. This recovery boot is held stopped again
+before the next cycle; that additional cut is part of the harness setup.
+`--failure-root <path>` keeps failure bundles outside the repository, with
+full images limited to 20 bundles; later bundles retain reports and logs.
+An E4008 also preserves a bundle. Harness errors stop that board and appear
+separately from firmware crashes. The default a-g weights remain unchanged;
+include `h=8` in `--weights` to add late-trip cuts to a mixed run.
+`--stagger-start` starts one board at a time while Linux load is below 23;
+create `state/<board>/.soak-stop` to stop that board between cycles.
+Use `--start-load-limit 0` to keep serial startup without the load wait.
+For a clean rollover, `--resume --cycle-offsets <json>` accepts completed
+cycle counts by board, preserving each worker's seed sequence and cycle numbers.
+Shutdown-race cycles wait two measured emulated seconds after USB removal
+before the long-press IRQ, so the VBUS interrupt batch can finish first.
 Set `EMU_BUILD_ROOT` to a WSL ext4 directory to store firmware build objects
 there when using Linux `ARDUINO_CLI`. Board state stays under `state/`.
 

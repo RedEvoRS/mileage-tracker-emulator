@@ -105,7 +105,7 @@ class ResetWorker(SoakWorker):
 
     def check_at_event(self):
         self.off_report = self.inspect_image("at_event")
-        self.off_signature = fatcheck.signature_782(self.sd_path, self.off_report)
+        self.off_signature = fatcheck.signature_782(self.sd_path)
         if self.off_report.status == "damaged" or self.off_signature["full_match"]:
             self.failure_image = self.state_dir / "sd_at_reset.img"
             snapshot_image(self.sd_path, self.failure_image)
@@ -297,7 +297,7 @@ class ResetWorker(SoakWorker):
         if self.args.reset_mode == "soft":
             single_replay = shlex.join([*command, "--cycle-seed", str(record.cycle_seed)])
         return str(preserve_failure(self.state_dir, self.board, record, report, self.driver.by_stream["serial"],
-                                    self.prev_path, output=dest, full=full, replay_command=shlex.join(command),
+                                    self.prev_path, failure_root=dest, full=full, replay_command=shlex.join(command),
                                     failure_image=self.failure_image, single_replay=single_replay))
 
     def run(self):
@@ -349,7 +349,7 @@ class ResetWorker(SoakWorker):
                     elif not self.command("power cut hold", "any").startswith(("ok", "error chip is powered off")):
                         raise
                 report = self.inspect_image("next_boot" if event != "incomplete" else "incomplete")
-                sig = fatcheck.signature_782(self.sd_path, report)
+                sig = fatcheck.signature_782(self.sd_path)
                 if self.off_report is not None:
                     self.evidence["post_boot_fat"] = report.status
                     self.evidence["post_boot_detail"] = report.benign + report.damaged

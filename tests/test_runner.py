@@ -113,12 +113,12 @@ class RunnerTests(unittest.TestCase):
             config = dict(port=12345, token="fixture-token", enrolled=False)
 
             def compile_fixture(*args, **kwargs):
-                output = root / "build/emu-01/binaries"
+                output = root / "alternate-build/emu-01/binaries"
                 output.mkdir(parents=True, exist_ok=True)
                 for suffix in ("merged.bin", "elf"):
                     (output / f"04_trip_logger.ino.{suffix}").write_bytes(b"fixture")
 
-            with patch.object(runner, "ROOT", root), \
+            with patch.object(runner, "ROOT", root), patch.object(runner, "build_root", return_value=root / "alternate-build"), \
                     patch.object(runner.subprocess, "check_output", return_value=b"{}"), \
                     patch.object(runner.subprocess, "run", side_effect=compile_fixture) as compile_call:
                 runner.build(args, config)
@@ -364,6 +364,13 @@ class FaultControlTests(unittest.TestCase):
         ctl.execute("power cut hold")
         self.assertEqual(ctl.execute("firmware startup"), "ok")
         self.assertEqual(actions[-1], "startup")
+    def test_gps_status_is_live_only(self):
+        ctl = self.make_controller()
+        self.assertEqual(ctl.execute("gps status"), "ok")
+        self.assertEqual(self.calls, [("gps", "status")])
+        self.running = False
+        self.assertEqual(ctl.execute("gps status"), "error chip is powered off")
+        self.assertEqual(len(self.calls), 1)
 
     def test_reset_power_cut_board_passthrough_and_errors(self):
         ctl = self.make_controller(has_board=True)

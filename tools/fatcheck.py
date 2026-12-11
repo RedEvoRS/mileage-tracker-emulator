@@ -333,44 +333,81 @@ def check_image(path: str | Path) -> FatCheckReport:
     return report
 
 
-def signature_782(path: str | Path, report: FatCheckReport | None = None) -> dict:
-    """Compare four independent features of the card image with tracker #782."""
-    report = report or check_image(path)
-    b = report.bpb
-    result = dict(fat_region_zeroed=None, fat0_overwritten_both=False, ack_record_in_fat=False,
-                  ack_crc_as_is=False, ack_crc_restored=False, diag_single_ack_cluster0=False,
-                  full_match=False)
-    if not b or b["num_fats"] != 2:
-        return result
-    first = b["reserved"]
-    second = first + b["fat_sz"]
-    end = second + b["fat_sz"]
-    zero = bytes(SECTOR)
-    count = total = 0
-    with Path(path).open("rb") as image:
-        for lo, hi in ((9, first), (max(9, first + 1), second), (max(9, second + 1), end)):
-            if lo >= hi:
-                continue
-            image.seek((b["start_lba"] + lo) * SECTOR)
-            remaining = hi - lo
-            while remaining:
-                sectors = min(remaining, 2048)
-                data = image.read(sectors * SECTOR)
-                count += sum(data[i:i + SECTOR] == zero for i in range(0, len(data), SECTOR))
-                remaining -= sectors
-                total += sectors
-    a, other = report.fat0_sector0, report.fat1_sector0
-    invalid = (struct.unpack_from("<I", a)[0] & FAT_MASK) != (0x0FFFFF00 | b["media"])
-    crc = struct.unpack_from("<I", a, 76)[0]
-    restored = zlib.crc32(b"ELG2" + bytes(4) + a[8:76]) == crc
-    as_is = zlib.crc32(a[:76]) == crc
-    ack = (restored or (as_is and a[:8] == b"ELG2" + bytes(4))) and int.from_bytes(a[8:16], "little") > 0
-    diag = len(report.diag_entries) == 1 and report.diag_entries[0] in (
-        ("ACK-1", 0, 0, False), ("ACK-0", 0, 0, False))
-    result.update(fat_region_zeroed=count / total if total else None,
-                  fat0_overwritten_both=invalid and a == other, ack_record_in_fat=ack,
-                  ack_crc_as_is=as_is, ack_crc_restored=restored, diag_single_ack_cluster0=diag,
-                  full_match=bool(total and count == total and invalid and a == other and ack and diag))
+def signature_782(path: str | Path) -> dict[str, object]:
+    """Measure the incident signature, including directories on a wiped FAT.
+
+    Inspect each directory's first cluster even if its FAT link is free: that
+    is where the incident's surviving root and /diag entries were found.
+    Never infer a signature from the generic checker's damage classification.
+    """
+    result = dict(fat_region_zeroed=0.0, fat0_overwritten_both=False,
+                  ack_record_in_fat=False, ack_crc_as_is=False, ack_crc_restored=False,
+                  diag_single_ack_cluster0=False, full_match=False, diag_listing=[])
+    with Path(path).open("rb") as f:
+        found = _find_boot_lba(f, Path(path).stat().st_size)
+        if found is None:
+            result["error"] = "missing FAT32 BPB"
+            return result
+        start, b = found
+        spc, reserved, copies = b[13], struct.unpack_from("<H", b, 14)[0], b[16]
+        fat_sz, root = struct.unpack_from("<I", b, 36)[0], struct.unpack_from("<I", b, 44)[0]
+        data = start + reserved + copies * fat_sz
+        if copies != 2 or not fat_sz or data * SECTOR > Path(path).stat().st_size:
+            result["error"] = "unsupported FAT geometry"
+            return result
+        starts = [start + reserved + i * fat_sz for i in range(2)]
+        sectors = []
+        for lba in starts:
+            f.seek(lba * SECTOR)
+            sectors.append(f.read(SECTOR))
+        f.seek((start + 9) * SECTOR)
+        region = f.read(max(0, data - start - 9) * SECTOR)
+        checked = [region[i:i + SECTOR] for i in range(0, len(region), SECTOR)
+                   if start + 9 + i // SECTOR not in starts]
+        result["fat_region_zeroed"] = sum(s == bytes(SECTOR) for s in checked) / len(checked) if checked else 0.0
+        expected = 0x0FFFFF00 | b[21]
+        result["fat0_overwritten_both"] = sectors[0] == sectors[1] and all(
+            (struct.unpack_from("<I", s)[0] & FAT_MASK) != expected for s in sectors)
+        ack = sectors[0][:80]
+        stored = struct.unpack_from("<I", ack, 76)[0]
+        restored = b"ELG2" + bytes(4) + ack[8:76]
+        result["ack_crc_as_is"] = ack[:4] in (b"ELG1", b"ELG2") and zlib.crc32(ack[:76]) == stored
+        result["ack_crc_restored"] = zlib.crc32(restored) == stored
+        result["ack_record_in_fat"] = result["ack_crc_as_is"] or result["ack_crc_restored"]
+
+        def entries(cluster):
+            out, seen = [], set()
+            while 2 <= cluster < EOC and cluster not in seen:
+                seen.add(cluster)
+                offset = (data + (cluster - 2) * spc) * SECTOR
+                if offset + spc * SECTOR > Path(path).stat().st_size:
+                    break
+                f.seek(offset)
+                raw = f.read(spc * SECTOR)
+                for i in range(0, len(raw), 32):
+                    e = raw[i:i + 32]
+                    if e[0] == 0:
+                        return out
+                    if e[0] == 0xE5 or e[11] == 0x0F or e[11] & 8:
+                        continue
+                    out.append(dict(name=_short_name(e), directory=bool(e[11] & 16),
+                                    cluster=(struct.unpack_from("<H", e, 20)[0] << 16)
+                                    | struct.unpack_from("<H", e, 26)[0], size=struct.unpack_from("<I", e, 28)[0]))
+                f.seek(starts[0] * SECTOR + cluster * 4)
+                raw_link = f.read(4)
+                if len(raw_link) != 4:
+                    break
+                cluster = struct.unpack("<I", raw_link)[0] & FAT_MASK
+            return out
+
+        diag = next((e for e in entries(root) if e["name"].lower() == "diag" and e["directory"]), None)
+        listing = entries(diag["cluster"]) if diag else []
+        result["diag_listing"] = listing
+        result["diag_single_ack_cluster0"] = len(listing) == 1 and (
+            listing[0]["name"].lower() in ("ack-0", "ack-1") and not listing[0]["directory"]
+            and listing[0]["cluster"] == 0 and listing[0]["size"] == 0)
+        result["full_match"] = bool(result["fat_region_zeroed"] == 1.0 and result["fat0_overwritten_both"]
+                                    and result["ack_record_in_fat"] and result["diag_single_ack_cluster0"])
     return result
 
 
