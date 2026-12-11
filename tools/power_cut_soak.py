@@ -17,6 +17,7 @@ from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import random
 import re
@@ -35,14 +36,16 @@ for _dir in (ROOT / "esp-emu", ROOT / "tools"):
 import fatcheck  # noqa: E402
 from scenario import RunnerDriver, StepFailure, latest_run_log  # noqa: E402
 
-CYCLE_TYPES = ("a", "b", "c", "d", "e", "f", "g")
+CYCLE_TYPES = ("a", "b", "c", "d", "e", "f", "g", "h")
 CYCLE_LABELS = {
     "a": "drive_gpx_append", "b": "upload_and_delete", "c": "diag_journal_ack",
     "d": "early_boot", "e": "clean_power_off", "f": "shutdown_race", "g": "server_outage",
+    "h": "late_trip_append",
 }
 DEFAULT_WEIGHTS = {"a": 22.0, "b": 18.0, "c": 24.0, "d": 20.0, "e": 2.0, "f": 10.0, "g": 8.0}
 DEFAULT_START_UTC = "2026-01-01T00:00:00Z"
 ZERO_BLOCK = b"\x00" * (1024 * 1024)
+FAILURE_LOCK = threading.Lock()
 
 RE_SETUP = re.compile(r"Setup complete\. Logging trips\.")
 RE_TRIP_START = re.compile(r"Trip started: /trips/t\d+\.gpx")
@@ -95,6 +98,17 @@ class CycleRecord:
     elapsed_s: float = 0.0
     stopped_board: bool = False
     failure_dir: str | None = None
+    arm: str = ""
+    firmware: str = ""
+    run_id: str = ""
+    event: str = "power_cut"
+    phase: str = ""
+    next_boot_codes: list[str] = field(default_factory=list)
+    signature: dict[str, object] = field(default_factory=dict)
+    fat_detail: list[str] = field(default_factory=list)
+    observed_emu_offset_s: float | None = None
+    recovery_fat_status: str | None = None
+    recovery_signature: dict[str, object] = field(default_factory=dict)
 
 
 def parse_weights(text: str) -> dict[str, float]:
@@ -124,6 +138,14 @@ def plan_cycle(cycle_seed: int, weights: dict[str, float], *, fast_scale: float 
     ctype = rng.choices(keys, weights=[weights[k] for k in keys], k=1)[0]
     if ctype == "a":
         return CycleSpec(cycle_seed, ctype, "driving", round(rng.uniform(0.05, 2.5), 3))
+    if ctype == "h":
+        # Log-uniform: retain the full 1-30 minute range within the time box.
+        emu = math.exp(rng.uniform(math.log(60), math.log(1800)))
+        phase = rng.choice(("late_random", "flush_before", "flush_after"))
+        if phase != "late_random":
+            # FileWriter commits each 1 Hz point; sample either side of it.
+            emu = min(1800.0, max(60.0, round(emu) + (-0.03 if phase == "flush_before" else 0.03)))
+        return CycleSpec(cycle_seed, ctype, phase, round(emu / fast_scale, 4), emu_offset_s=round(emu, 3))
     if ctype == "b":
         return CycleSpec(cycle_seed, ctype, "upload", round(rng.uniform(0.0, 0.12), 3))
     if ctype == "c":
@@ -145,7 +167,7 @@ def plan_cycle(cycle_seed: int, weights: dict[str, float], *, fast_scale: float 
     return CycleSpec(cycle_seed, ctype, f"{fault}_{phase}", 0.0, pre_delay_s=pre)
 
 
-def write_soak_route(path: Path, legs: int = 600) -> Path:
+def write_soak_route(path: Path, legs: int = 6000) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = ["# Synthetic repeating soak route (whole-degree origin only).", "origin 45 -93 260", "park 6"]
     lines += ["drive 0 500m 30", "park 4", "drive 180 500m 30", "park 4"] * legs
@@ -214,16 +236,22 @@ def wait_any(driver: RunnerDriver, targets: list[tuple[str, str, re.Pattern[str]
 
 
 def preserve_failure(state_dir: Path, board: str, rec: CycleRecord, fat_report: fatcheck.FatCheckReport,
-                     serial_tail: list[str], prev_img: Path | None) -> Path:
+                     serial_tail: list[str], prev_img: Path | None, *, failure_root: Path | None = None) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out_dir = ROOT / "state" / "soak-failures" / f"{stamp}_{board}_c{rec.cycle}_s{rec.cycle_seed}"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    base = failure_root or ROOT / "state" / "soak-failures"
+    out_dir = base / f"{stamp}_{board}_c{rec.cycle}_s{rec.cycle_seed}"
+    with FAILURE_LOCK:
+        previous = {p.parent for pat in ("*/sd.img", "*/.full-bundle") for p in base.glob(pat)}
+        full_bundle = len(previous) < 20
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if full_bundle:
+            (out_dir / ".full-bundle").touch()
     for src, name in (
         (state_dir / "sd.img", "sd.img"), (prev_img, "sd_prev.img"),
         (latest_run_log(state_dir), None), (state_dir / "logs/esp-emu.log", "esp-emu.log"),
         (state_dir / "data/diagnostics/events.db", "events.db"),
     ):
-        if src and src.is_file():
+        if full_bundle and src and src.is_file():
             shutil.copy2(src, out_dir / (name or src.name))
     replay = f"python3 tools/power_cut_soak.py --board soak-replay --seed {rec.worker_seed} --cycles {rec.cycle}"
     payload = {
@@ -258,6 +286,26 @@ class SoakWorker:
         self.serial_checked = self.db_rowid = 0
         self.records: list[CycleRecord] = []
         self.halted_reason: str | None = None
+        self.observed_emu_offset_s: float | None = None
+
+    def _append_record(self, rec: CycleRecord) -> None:
+        if self.args.records_jsonl:
+            with self.print_lock:
+                with self.args.records_jsonl.open("a", encoding="utf-8") as out:
+                    out.write(json.dumps(asdict(rec)) + "\n")
+                    out.flush()
+
+    def _gps_elapsed(self, driver: RunnerDriver) -> float:
+        return json.loads(self._cmd(driver, "gps status")[3:])["elapsed_ms"] / 1000.0
+
+    def _recover(self, driver: RunnerDriver, stopped_by: str) -> list[dict[str, object]]:
+        before = self._drain_findings(driver)
+        self._boot_from_stopped(driver, stopped_by)
+        wait_any(driver, [("setup", "serial", RE_SETUP)], 90.0, "recovery_setup")
+        wait_any(driver, [("ev", "server", RE_EVENTS_200)], 90.0, "recovery_events")
+        recovery = before + self._drain_findings(driver)
+        self._cmd(driver, "power cut hold", expect="any")
+        return recovery
 
     def _log(self, msg: str) -> None:
         ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
@@ -269,6 +317,8 @@ class SoakWorker:
                "--route", str(self.route_path), "--board-sim", "--fast", "--checkpoint-seconds", "0"]
         if not self.args.resume:
             cmd += ["--fresh", "--yes", "--start-utc", self.args.start_utc]
+        elif not (self.state_dir / "world.json").exists():
+            cmd += ["--start-utc", self.args.start_utc]
         for flag, val in (("--tracker-dir", self.args.tracker_dir), ("--server-python", self.args.server_python),
                           ("--esp-emu", self.args.esp_emu), ("--arduino-cli", self.args.arduino_cli)):
             if val:
@@ -334,9 +384,18 @@ class SoakWorker:
                 self._cmd(driver, restore_cmd, expect="any")
             return "cut_hold", findings
 
-        if ctype == "a":
+        if ctype in ("a", "h"):
             wait_any(driver, [("trip", "serial", RE_TRIP_START)], 60.0, "a_trip_start")
-            self._sleep(driver, spec.offset_s)
+            if ctype == "h":
+                start = self._gps_elapsed(driver)
+                deadline = time.monotonic() + 1800
+                while (elapsed := self._gps_elapsed(driver) - start) < spec.emu_offset_s:
+                    if self.stop_event.is_set() or time.monotonic() > deadline:
+                        raise StepFailure("h_elapsed", "late-trip delay interrupted or timed out")
+                    self._sleep(driver, min(0.5, max(0.001, (spec.emu_offset_s - elapsed) / self.args.fast_scale)))
+                self.observed_emu_offset_s = elapsed
+            else:
+                self._sleep(driver, spec.offset_s)
             self._cmd(driver, "power cut hold")
             return "cut_hold", findings + self._drain_findings(driver)
 
@@ -410,7 +469,7 @@ class SoakWorker:
         try:
             self._log(f"starting (worker_seed={self.worker_seed}, cycles={self.cycle_count})")
             driver.start()
-            driver.wait_ready(600.0)
+            driver.wait_ready(1800.0)
             wait_any(driver, [("setup", "serial", RE_SETUP)], 90.0, "initial_setup")
             wait_any(driver, [("ev", "server", RE_EVENTS_200)], 90.0, "initial_enroll")
             self._drain_findings(driver)
@@ -418,28 +477,78 @@ class SoakWorker:
             stopped_by = "cut_hold"
 
             for idx in range(1, self.cycle_count + 1):
-                if self.stop_event.is_set():
+                if self.stop_event.is_set() or (self.args.deadline is not None and time.monotonic() >= self.args.deadline):
+                    break
+                if (self.state_dir / ".soak-stop").exists():
+                    self._log("stopping between cycles (.soak-stop requested)")
                     break
                 cseed = self.fixed_cycle_seed if self.fixed_cycle_seed is not None else worker_rng.randrange(0, 2**32)
                 spec = plan_cycle(cseed, self.weights, fast_scale=self.args.fast_scale)
                 if self.args.keep_prev_image and self.sd_path.is_file():
                     snapshot_image(self.sd_path, self.prev_path)
                 t0 = time.monotonic()
-                stopped_by, findings = self._run_cycle(driver, spec, stopped_by)
+                self.observed_emu_offset_s = None
+                cycle_error = False
+                try:
+                    stopped_by, findings = self._run_cycle(driver, spec, stopped_by)
+                except Exception as exc:
+                    cycle_error = True
+                    findings = self._drain_findings(driver) + [
+                        {"source": "driver", "kind": "harness_error", "stop": True, "line": str(exc)}]
+                    try:
+                        self._cmd(driver, "power cut hold", expect="any")
+                    except Exception:
+                        driver.stop()
                 fat_rep = fatcheck.check_image(self.sd_path)
                 elapsed = time.monotonic() - t0
-                stop_board = fat_rep.status == "damaged" or any(bool(f["stop"]) for f in findings)
+                stop_board = cycle_error or fat_rep.status == "damaged" or any(bool(f["stop"]) for f in findings)
                 rec = CycleRecord(
                     self.board, self.worker_seed, idx, spec.cycle_seed, spec.cycle_type, spec.submode,
                     spec.offset_s, spec.emu_offset_s, fat_rep.status, list(fat_rep.benign_kinds),
                     len(fat_rep.lost_clusters), len(fat_rep.fat_diffs),
                     list(fat_rep.damaged), findings, round(elapsed, 2), stop_board,
                 )
+                rec.arm, rec.firmware, rec.run_id = self.args.arm, self.args.firmware, self.args.run_id
+                rec.event = "pmu_shutdown" if spec.cycle_type == "e" else "power_cut"
+                if cycle_error:
+                    rec.event = "harness_error"
+                rec.phase = spec.submode
+                rec.signature = fatcheck.signature_782(self.sd_path)
+                rec.fat_detail = list(fat_rep.damaged) + list(fat_rep.benign)
+                rec.observed_emu_offset_s = self.observed_emu_offset_s
+                # A recovery boot belongs to the injected event, not the next
+                # random cycle. Hold it stopped again for the next snapshot.
+                if not stop_board:
+                    try:
+                        recovery = self._recover(driver, stopped_by)
+                    except Exception as exc:
+                        recovery = self._drain_findings(driver) + [
+                            {"source": "driver", "kind": "harness_error", "stop": True, "line": str(exc)}]
+                        try:
+                            self._cmd(driver, "power cut hold", expect="any")
+                        except Exception:
+                            driver.stop()
+                    rec.next_boot_codes = sorted({f["kind"] for f in recovery if str(f["kind"]).startswith("E")})
+                    rec.firmware_findings.extend(recovery)
+                    stop_board = stop_board or any(bool(f["stop"]) for f in recovery)
+                    stopped_by = "cut_hold"
+                    recovered_rep = fatcheck.check_image(self.sd_path)
+                    rec.recovery_fat_status = recovered_rep.status
+                    rec.recovery_signature = fatcheck.signature_782(self.sd_path)
+                    rec.fat_detail.extend("recovery: " + s for s in recovered_rep.damaged + recovered_rep.benign)
+                    if recovered_rep.status == "damaged":
+                        stop_board, fat_rep, rec.fat_status = True, recovered_rep, "damaged"
+                        rec.damaged.extend("recovery: " + s for s in recovered_rep.damaged)
+                rec.stopped_board = stop_board
+                rec.elapsed_s = round(time.monotonic() - t0, 2)
                 self.records.append(rec)
-                if stop_board:
+                if stop_board or any(f["kind"] in ("E4008", "E4011", "crash") for f in rec.firmware_findings):
                     fdir = preserve_failure(self.state_dir, self.board, rec, fat_rep, driver.by_stream["serial"],
-                                            self.prev_path if self.args.keep_prev_image else None)
+                                            self.prev_path if self.args.keep_prev_image else None,
+                                            failure_root=self.args.failure_root)
                     rec.failure_dir = str(fdir)
+                self._append_record(rec)
+                if stop_board:
                     self.halted_reason = f"cycle {idx} ({spec.cycle_type}, seed={spec.cycle_seed}): fat={fat_rep.status}"
                     self._log(f"STOPPED: {self.halted_reason}; preserved -> {fdir}")
                     break
@@ -449,24 +558,13 @@ class SoakWorker:
                     self._log(f"cycle {idx}/{self.cycle_count} type={spec.cycle_type}({spec.submode}) "
                               f"seed={spec.cycle_seed} fat={fat_rep.status}{note}{fnote} ({elapsed:.1f}s)")
 
-            if not self.halted_reason and not self.stop_event.is_set() and self.records:
-                self._boot_from_stopped(driver, stopped_by)
-                wait_any(driver, [("setup", "serial", RE_SETUP)], 60.0, "final_boot_setup")
-                wait_any(driver, [("ev", "server", RE_EVENTS_200)], 60.0, "final_boot_events")
-                final_findings = self._drain_findings(driver)
-                if final_findings:
-                    last = self.records[-1]
-                    last.firmware_findings.extend(final_findings)
-                    if any(bool(f["stop"]) for f in final_findings):
-                        self._cmd(driver, "power cut hold", expect="any")
-                        rep = fatcheck.check_image(self.sd_path)
-                        last.stopped_board = True
-                        last.failure_dir = str(preserve_failure(
-                            self.state_dir, self.board, last, rep, driver.by_stream["serial"],
-                            self.prev_path if self.args.keep_prev_image else None,
-                        ))
-                        self.halted_reason = f"final boot check triggered stop; preserved -> {last.failure_dir}"
-                        self._log(f"STOPPED: {self.halted_reason}")
+        except Exception:
+            # Build failures precede a run log; retain the runner's output too.
+            error_dir = self.args.failure_root or ROOT / "state" / "soak-failures"
+            error_dir.mkdir(parents=True, exist_ok=True)
+            (error_dir / f"{self.args.run_id}-{self.board}-runner-tail.txt").write_text(
+                "\n".join(driver.untagged[-80:] + driver.by_stream["serial"][-80:]) + "\n", encoding="utf-8")
+            raise
         finally:
             driver.stop()
             self.route_path.unlink(missing_ok=True)
@@ -546,7 +644,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--esp-emu", type=Path, default=None)
     ap.add_argument("--arduino-cli", default=None)
     ap.add_argument("--summary-json", type=Path, default=None)
+    ap.add_argument("--records-jsonl", type=Path)
+    ap.add_argument("--failure-root", type=Path)
+    ap.add_argument("--arm", default="")
+    ap.add_argument("--firmware", default="")
+    ap.add_argument("--run-id", default="")
+    ap.add_argument("--max-wall-seconds", type=float, default=None,
+                    help="Stop between cycles after this run's wall-time budget")
     args = ap.parse_args(argv)
+    args.deadline = time.monotonic() + args.max_wall_seconds if args.max_wall_seconds is not None else None
+    if args.records_jsonl:
+        args.records_jsonl.parent.mkdir(parents=True, exist_ok=True)
 
     if args.only_type and args.weights:
         ap.error("specify either --only-type or --weights, not both")

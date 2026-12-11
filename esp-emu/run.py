@@ -765,6 +765,10 @@ class Controller:
                 return f"ok server error {words[2]} (server is down; applies on server up)"
             return "error usage: server down | server up | server token wrong|right | server error on|off"
         if head == "gps":
+            if words == ["gps", "status"]:
+                if not self._emu_running():
+                    return "error chip is powered off"
+                return self._gps_control("status")
             if len(words) == 3 and words[1] in ("sky", "antenna", "ack") and words[2] in ("on", "off"):
                 kind, state = words[1], words[2]
                 if self._emu_running():
@@ -777,7 +781,7 @@ class Controller:
                     return f"ok gps {kind} {state}"
                 self.gps_state[kind] = state
                 return f"ok gps {kind} {state} (saved for next boot)"
-            return "error usage: gps sky|antenna|ack off|on"
+            return "error usage: gps status | sky|antenna|ack off|on"
         if head in BOARD_COMMANDS:
             if not self.has_board:
                 return f"error {head} requires --board-sim"

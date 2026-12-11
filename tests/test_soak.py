@@ -15,6 +15,14 @@ import power_cut_soak as soak  # noqa: E402
 
 
 class SoakHelperTests(unittest.TestCase):
+    def test_late_trip_samples_full_range_and_flush_phases(self):
+        specs = [soak.plan_cycle(seed, {"h": 1}) for seed in range(1000)]
+        self.assertEqual({s.submode for s in specs}, {"late_random", "flush_before", "flush_after"})
+        self.assertTrue(all(60 <= s.emu_offset_s <= 1800 for s in specs))
+        self.assertGreater(max(s.emu_offset_s for s in specs), 1790)
+        self.assertLess(min(s.emu_offset_s for s in specs), 61)
+        self.assertLess(sum(s.emu_offset_s for s in specs) / len(specs), 600)
+
     def test_parse_weights_and_plan_cycle_are_deterministic(self):
         weights = soak.parse_weights("a=10, c=20, g=5")
         self.assertEqual(weights["a"], 10.0)

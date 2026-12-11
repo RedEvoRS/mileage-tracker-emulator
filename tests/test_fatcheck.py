@@ -7,6 +7,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,6 +71,32 @@ class FatLayout:
 
 
 class FatCheckTests(unittest.TestCase):
+    def test_signature_782_recovers_ack_crc_and_directory_on_wiped_fat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            img, lay = self._fresh_image(tmp)
+            self.assertFalse(fatcheck.signature_782(img)["full_match"])
+            lay.write_cluster(lay.root_clus, _make_dir_entry(b"DIAG       ", 0x10, 3))
+            lay.write_cluster(3, _make_dir_entry(b"ACK-1      ", 0x20, 0))
+            with img.open("r+b") as f:
+                f.seek(9 * 512)
+                f.write(bytes(lay.data_off - 9 * 512))
+            ack = bytearray(512)
+            ack[:4] = b"ELG2"
+            struct.pack_into("<Q", ack, 8, 1)
+            struct.pack_into("<Q", ack, 32, 477)
+            struct.pack_into("<I", ack, 76, zlib.crc32(ack[:76]))
+            struct.pack_into("<II", ack, 0, 0, 0x7FFFFFFF)
+            lay.write_fat_sector0(ack)
+            sig = fatcheck.signature_782(img)
+            self.assertEqual(sig["fat_region_zeroed"], 1)
+            self.assertTrue(sig["full_match"], sig)
+            self.assertFalse(sig["ack_crc_as_is"])
+            self.assertTrue(sig["ack_crc_restored"])
+            ack[20] ^= 1
+            lay.write_fat_sector0(ack)
+            self.assertFalse(fatcheck.signature_782(img)["ack_record_in_fat"])
+            self.assertFalse(fatcheck.signature_782(img)["full_match"])
+
     def _fresh_image(self, tmp: str) -> tuple[Path, FatLayout]:
         img = Path(tmp) / "card.img"
         with patch("builtins.print"):
