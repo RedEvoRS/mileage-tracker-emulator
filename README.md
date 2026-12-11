@@ -5,6 +5,10 @@ firmware on a PC, with no T-Beam Supreme plugged in. Boot it, drive a made-up
 route, watch it record a trip, and see the trip upload to a server. All of it
 runs locally.
 
+For a **[one-page tour](docs/overview.html)**, open the HTML file in a browser.
+On GitHub, choose **Download raw file** first. The tour works offline and
+walks through four example drives without running the emulator.
+
 This is a companion project to the tracker. The tracker repo holds the
 firmware and the server; this repo holds the tools that run that firmware in an
 emulator.
