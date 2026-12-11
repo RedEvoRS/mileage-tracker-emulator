@@ -231,6 +231,7 @@ Configuration for other installations:
 |---|---|
 | `TRACKER_DIR` / `--tracker-dir` | Sibling `esp32-gps-mileage-tracker` checkout |
 | `ARDUINO_CLI` / `--arduino-cli` | `arduino-cli` on `PATH`, or Windows Arduino IDE's bundled CLI in WSL |
+| `EMU_BUILD_ROOT` | Build output root (default `build/`); a WSL ext4 path speeds up Linux toolchain builds |
 | `ESP_EMU` / `--esp-emu` | `~/esp-emu-1.5.0/esp-emu-1.5.0-x86_64-unknown-linux-gnu/esp-emu` |
 | `SERVER_PYTHON` / `--server-python` | `~/venv-mileage/bin/python` with ingest requirements installed |
 | `EMU_TOOLS_PYTHON` / `--tools-python` | `~/venv-emu-tools/bin/python` with `ziglang`; used after `CXX`, `g++`, `clang++` |
@@ -487,6 +488,8 @@ full images limited to 20 bundles; later bundles retain reports and logs.
 An E4008 also preserves a bundle. Harness errors stop that board and appear
 separately from firmware crashes. The default a-g weights remain unchanged;
 include `h=8` in `--weights` to add late-trip cuts to a mixed run.
+`--stagger-start` starts one board at a time while Linux load is below 23;
+create `state/<board>/.soak-stop` to stop that board between cycles.
 
 ## Checks
 

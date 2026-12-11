@@ -113,12 +113,12 @@ class RunnerTests(unittest.TestCase):
             config = dict(port=12345, token="fixture-token", enrolled=False)
 
             def compile_fixture(*args, **kwargs):
-                output = root / "build/emu-01/binaries"
+                output = root / "alternate-build/emu-01/binaries"
                 output.mkdir(parents=True, exist_ok=True)
                 for suffix in ("merged.bin", "elf"):
                     (output / f"04_trip_logger.ino.{suffix}").write_bytes(b"fixture")
 
-            with patch.object(runner, "ROOT", root), \
+            with patch.object(runner, "ROOT", root), patch.object(runner, "BUILD_ROOT", root / "alternate-build"), \
                     patch.object(runner.subprocess, "check_output", return_value=b"{}"), \
                     patch.object(runner.subprocess, "run", side_effect=compile_fixture) as compile_call:
                 runner.build(args, config)

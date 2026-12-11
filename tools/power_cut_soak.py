@@ -13,11 +13,12 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
@@ -468,12 +469,19 @@ class SoakWorker:
         driver, worker_rng = RunnerDriver(self._build_cmd(), ROOT), random.Random(self.worker_seed)
         try:
             self._log(f"starting (worker_seed={self.worker_seed}, cycles={self.cycle_count})")
-            driver.start()
-            driver.wait_ready(1800.0)
-            wait_any(driver, [("setup", "serial", RE_SETUP)], 90.0, "initial_setup")
-            wait_any(driver, [("ev", "server", RE_EVENTS_200)], 90.0, "initial_enroll")
-            self._drain_findings(driver)
-            self._cmd(driver, "power cut hold")
+            with self.args.startup_lock if self.args.stagger_start else nullcontext():
+                while True:
+                    if self.stop_event.is_set() or (self.args.deadline and time.monotonic() >= self.args.deadline):
+                        return self.records
+                    if not self.args.stagger_start or os.getloadavg()[0] < 23:
+                        break
+                    time.sleep(5)
+                driver.start()
+                driver.wait_ready(1800.0)
+                wait_any(driver, [("setup", "serial", RE_SETUP)], 90.0, "initial_setup")
+                wait_any(driver, [("ev", "server", RE_EVENTS_200)], 90.0, "initial_enroll")
+                self._drain_findings(driver)
+                self._cmd(driver, "power cut hold")
             stopped_by = "cut_hold"
 
             for idx in range(1, self.cycle_count + 1):
@@ -651,7 +659,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run-id", default="")
     ap.add_argument("--max-wall-seconds", type=float, default=None,
                     help="Stop between cycles after this run's wall-time budget")
+    ap.add_argument("--stagger-start", action="store_true",
+                    help="Start one board at a time, waiting for host load below 23 (Linux)")
     args = ap.parse_args(argv)
+    args.startup_lock = threading.Lock()
     args.deadline = time.monotonic() + args.max_wall_seconds if args.max_wall_seconds is not None else None
     if args.records_jsonl:
         args.records_jsonl.parent.mkdir(parents=True, exist_ok=True)

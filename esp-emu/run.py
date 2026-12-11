@@ -32,6 +32,7 @@ import viewer_sim
 import web_ui
 
 ROOT = Path(__file__).resolve().parents[1]
+BUILD_ROOT = Path(os.environ.get("EMU_BUILD_ROOT", ROOT / "build"))
 DEFAULT_ROUTE = ROOT / "routes/quick_trip.route"
 FQBN = "esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashSize=8M,PSRAM=enabled"
 SSID, SSID_OFF, PASSWORD = "emu-wifi", "emu-wifi-off", "emu-wifi-pass"
@@ -165,7 +166,7 @@ def build(args, config):
     if defines:  # Only hash when set, so boards without bench flags keep their cache.
         digest.update(b"defines\0" + " ".join(defines).encode("ascii"))
     key = digest.hexdigest()
-    folder = ROOT / "build" / args.board
+    folder = BUILD_ROOT / args.board
     sketch, output = folder / "04_trip_logger", folder / "binaries"
     merged, elf = output / "04_trip_logger.ino.merged.bin", output / "04_trip_logger.ino.elf"
     cache = folder / "inputs.sha256"
@@ -1229,7 +1230,7 @@ def main():
             acquire_board_lock(lock)
         except BlockingIOError:
             parser.error("This board is already running (or an earlier helper is still exiting); choose another --board")
-        if state.is_symlink() or (ROOT / "build" / args.board).is_symlink():
+        if state.is_symlink() or (BUILD_ROOT / args.board).is_symlink():
             parser.error("State/build board folders must not be symlinks")
         if args.fresh and state.exists():
             if not args.yes and input(f"Delete saved flash, SD, token, trips and logs for {args.board}? [y/N] ").lower() != "y":
