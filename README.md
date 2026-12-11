@@ -467,7 +467,7 @@ To replay a failing run or an individual cycle seed:
 
 ```bash
 python3 tools/power_cut_soak.py --board soak-replay --seed <worker_seed> --cycles <cycle>
-python3 tools/power_cut_soak.py --board soak-replay --cycle-seed <cycle_seed>
+python3 tools/power_cut_soak.py --board soak-replay --cycle-seed <cycle_seed> --only-type <type>
 ```
 
 Every run writes a JSON summary to `state/soak-summary-<timestamp>.json` (or

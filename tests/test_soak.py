@@ -2,6 +2,8 @@
 
 from contextlib import closing
 from pathlib import Path
+import json
+import shlex
 import sqlite3
 import sys
 import tempfile
@@ -15,6 +17,24 @@ import power_cut_soak as soak  # noqa: E402
 
 
 class SoakHelperTests(unittest.TestCase):
+    def test_failure_replay_keeps_late_trip_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = soak.plan_cycle(4, {"h": 1})
+            rec = soak.CycleRecord("c782a-test-01", 1, 1, 4, "h", spec.submode,
+                                   spec.offset_s, spec.emu_offset_s, "ok")
+            report = soak.fatcheck.FatCheckReport("synthetic.img")
+            bundle = soak.preserve_failure(root / "state", rec.board, rec, report, [], None,
+                                           failure_root=root / "failures", weights={"h": 1})
+            payload = json.loads((bundle / "report.json").read_text())
+            replay = shlex.split(payload["replay_single_cycle"])
+            kind = replay[replay.index("--only-type") + 1]
+            seed = int(replay[replay.index("--cycle-seed") + 1])
+            self.assertEqual(soak.plan_cycle(seed, {kind: 1}), spec)
+            history = shlex.split(payload["replay_full_history"])
+            self.assertEqual(soak.parse_weights(history[history.index("--weights") + 1])["h"], 1)
+            self.assertTrue(replay[replay.index("--board") + 1].startswith("c782a-"))
+
     def test_late_trip_samples_full_range_and_flush_phases(self):
         specs = [soak.plan_cycle(seed, {"h": 1}) for seed in range(1000)]
         self.assertEqual({s.submode for s in specs}, {"late_random", "flush_before", "flush_after"})

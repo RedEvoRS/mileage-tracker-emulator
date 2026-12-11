@@ -237,7 +237,8 @@ def wait_any(driver: RunnerDriver, targets: list[tuple[str, str, re.Pattern[str]
 
 
 def preserve_failure(state_dir: Path, board: str, rec: CycleRecord, fat_report: fatcheck.FatCheckReport,
-                     serial_tail: list[str], prev_img: Path | None, *, failure_root: Path | None = None) -> Path:
+                     serial_tail: list[str], prev_img: Path | None, *, failure_root: Path | None = None,
+                     weights: dict[str, float] | None = None, resumed: bool = False) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     base = failure_root or ROOT / "state" / "soak-failures"
     out_dir = base / f"{stamp}_{board}_c{rec.cycle}_s{rec.cycle_seed}"
@@ -254,10 +255,17 @@ def preserve_failure(state_dir: Path, board: str, rec: CycleRecord, fat_report: 
     ):
         if full_bundle and src and src.is_file():
             shutil.copy2(src, out_dir / (name or src.name))
-    replay = f"python3 tools/power_cut_soak.py --board soak-replay --seed {rec.worker_seed} --cycles {rec.cycle}"
+    replay_board = board[:20] + "-replay"
+    weight_arg = ",".join(f"{k}={v:g}" for k, v in (weights or DEFAULT_WEIGHTS).items())
+    replay = (f"python3 tools/power_cut_soak.py --board {replay_board} --seed {rec.worker_seed} "
+              f"--cycles {rec.cycle} --weights {weight_arg}")
     payload = {
         "cycle": asdict(rec), "fatcheck": fat_report.to_dict(), "replay_full_history": replay,
-        "replay_single_cycle": f"python3 tools/power_cut_soak.py --board soak-replay --cycle-seed {rec.cycle_seed}",
+        "replay_single_cycle": (f"python3 tools/power_cut_soak.py --board {replay_board} "
+                                f"--cycle-seed {rec.cycle_seed} --only-type {rec.cycle_type}"),
+        "replay_note": ("Use the recorded firmware. Full history covers this run only. "
+                        + ("Restore its initial board state before replaying a resumed run." if resumed
+                           else "Single-cycle replay starts with a fresh card.")),
         "serial_tail": serial_tail[-40:],
     }
     (out_dir / "report.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -554,7 +562,8 @@ class SoakWorker:
                 if stop_board or any(f["kind"] in ("E4008", "E4011", "crash") for f in rec.firmware_findings):
                     fdir = preserve_failure(self.state_dir, self.board, rec, fat_rep, driver.by_stream["serial"],
                                             self.prev_path if self.args.keep_prev_image else None,
-                                            failure_root=self.args.failure_root)
+                                            failure_root=self.args.failure_root, weights=self.weights,
+                                            resumed=self.args.resume)
                     rec.failure_dir = str(fdir)
                 self._append_record(rec)
                 if stop_board:
