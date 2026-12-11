@@ -1,12 +1,13 @@
 """Unit tests for tools/power_cut_soak.py helpers (no emulator required)."""
 
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tools") not in sys.path:
@@ -44,6 +45,7 @@ class SoakHelperTests(unittest.TestCase):
     def test_shutdown_can_win_after_runner_acknowledged_reset(self):
         worker = Mock(spec=ResetWorker)
         worker.evidence = {}
+        worker.wait_for.return_value = "Preparing PMU power-off (battery critical / idle)."
         worker.command.side_effect = lambda cmd, *args: "ok soft reset" if cmd == "reset" else "ok"
         worker.hold.return_value = False
         worker.observe_reboot.return_value = "setup"
@@ -53,6 +55,21 @@ class SoakHelperTests(unittest.TestCase):
         worker.check_at_event.assert_called_once()
         worker.release.assert_not_called()
         self.assertEqual(worker.evidence["control"], "ok soft reset")
+
+    def test_queued_post_records_real_offset_and_skips_elapsed_delay(self):
+        worker = Mock(spec=ResetWorker)
+        worker.evidence = {}
+        stamp = "2026-01-01 03:45:12,500"
+        posted = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S,%f").timestamp()
+        worker.wait_for.return_value = stamp + ' [INFO] "POST /v1/device-events HTTP/1.1" 200'
+        worker.command.return_value = "ok soft reset"
+        worker.hold.return_value = True
+        worker.observe_reboot.return_value = "setup"
+        spec = soak.CycleSpec(22, "c", "post_events_200", 0.1)
+        with patch("reset_campaign.time.time", return_value=posted + 0.5):
+            self.assertEqual(ResetWorker.phase_reset(worker, spec), "soft_reset")
+        worker.delay.assert_called_once_with(0.0)
+        self.assertEqual(worker.evidence["post_to_reset_request_wall_s"], 0.5)
 
     def test_snapshot_image_matches_source_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:

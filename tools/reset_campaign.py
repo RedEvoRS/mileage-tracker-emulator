@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 import json
 import random
 import re
@@ -161,9 +162,16 @@ class ResetWorker(SoakWorker):
                 self.command("usb off")
                 self.command("power long")
                 marker = self.wait_for("serial", RE_PREP_POWEROFF, "shutdown start")
-        self.delay(spec.offset_s)
         self.evidence["trigger"] = marker
+        # The local ingest includes its own wall timestamp. Control/serial can
+        # queue up under host load, so record what the POST offset really was.
+        stamp = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3}) ", marker)
+        posted = datetime.strptime(stamp[1], "%Y-%m-%d %H:%M:%S,%f").timestamp() if stamp else None
+        lag = max(0.0, time.time() - posted) if posted is not None else 0.0
+        self.delay(max(0.0, spec.offset_s - lag))
         self.mark_boot()
+        if posted is not None:
+            self.evidence["post_to_reset_request_wall_s"] = round(time.time() - posted, 4)
         reply = self.command("reset", "any")
         self.evidence["control"] = reply
         if reply.startswith("error chip is powered off") and spec.cycle_type == "f":

@@ -1067,7 +1067,7 @@ def run(args, state, config, merged, elf, lock_fd=None):
             subprocess.run([sys.executable, str(ROOT / "esp-emu/mkfat32.py"), "create",
                             str(sd), "--size-mib", "256"], check=True)
         data.mkdir(exist_ok=True)
-        previous = set(data.rglob("*.gpx"))
+        previous = set(data.rglob("*.gpx")) if args.until_upload else set()
         start = time.monotonic()
         start_server()
         print(f"Local ingest ready: http://{address(config['port'])}; tz: {display_tz}; trips: {data}", flush=True)
@@ -1164,12 +1164,13 @@ def run(args, state, config, merged, elf, lock_fd=None):
                 next_enrollment_check = now_mono + 1
                 if record_enrollment(config, state, data):
                     session.write("runner", "Diagnostics snapshot accepted; the next build drops the enrollment settings.")
-            complete = [p for p in set(data.rglob("*.gpx")) - previous if p.with_suffix(".json").is_file()]
-            if args.until_upload and complete and enrolled(data):
-                uploaded_at = uploaded_at or now_mono
-                if now_mono - uploaded_at > 3:
-                    session.write("runner", f"Uploaded {complete[-1].name} and JSON; diagnostics snapshot accepted.")
-                    break
+            if args.until_upload:
+                complete = [p for p in set(data.rglob("*.gpx")) - previous if p.with_suffix(".json").is_file()]
+                if complete and enrolled(data):
+                    uploaded_at = uploaded_at or now_mono
+                    if now_mono - uploaded_at > 3:
+                        session.write("runner", f"Uploaded {complete[-1].name} and JSON; diagnostics snapshot accepted.")
+                        break
             if args.timeout and now_mono - start > args.timeout:
                 raise RuntimeError("Run timeout reached before quit/upload completion")
     finally:
