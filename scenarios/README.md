@@ -40,8 +40,10 @@ Files are validated up front (unknown keys, bad regexes, missing fields, missing
 routes). Top-level keys: `name` (`[a-z0-9][a-z0-9_-]{0,27}`), `description`, `route`
 (default `routes/quick_trip.route`), `board_sim` (`false`), `fast` (`true`), `timeout`
 (wall seconds after boot, default `300`), `build_timeout` (`600`), `slow` (`false`),
-`known_failure` (marks an expected firmware/emulator bug as `KNOWN-FAIL`), and
-`forbid_serial` (regex list forbidden on `[serial]`).
+`known_failure` (marks an expected firmware/emulator bug as `KNOWN-FAIL`),
+`forbid_serial` (regex list forbidden on `[serial]`), and `defines` (bench switches
+compiled into the first run's build, passed to `run.py` as `--define`; each is
+`NAME` or `NAME=NUMBER` in capitals, digits and underscores).
 
 Each entry in `step` (written as `[[step]]` blocks or a `step = [ { ... } ]` array)
 sets exactly one action:
@@ -63,6 +65,13 @@ sets exactly one action:
     use only when the firmware is idle or after `do = "quit"`.
   - `oled`: `oled.txt` check (`exists`, `blank`, `contains`, `not_contains`, `regex`).
   - `forbid`: reject any match for `patterns` on `stream` (default `serial`).
+- `restart = true`: start `run.py` again on the same board, keeping its flash, SD
+  image and `events.db` (no `--fresh`). This models a cold power-on. It must come
+  after a `do = "quit"` (checks may sit in between), and the steps after it run
+  against the new process. The restarted build leaves out the top-level `defines`
+  unless the step gives its own `defines` list, so a bench scenario can finish on
+  normal firmware. `forbid_serial` is checked across every run, and the scenario
+  timeout restarts after each build.
 
 Short example:
 
@@ -93,4 +102,6 @@ step = [
 | `wrong_token` | `routes/quick_trip.route` | `server token wrong` gives `HTTP 401` (`E5004`) with trip kept; `server token right` uploads (HTTP 200), deletes SD copy, clears `E5004`. |
 | `no_navpvt` | `routes/no_navpvt.route` | `gps ack off` + `power cut` times out config (`E3004`), falls back to RMC speed after 10 s, and records/uploads a sane trip. |
 | `usb_unplugged_trip_open` | `routes/usb_unplug.route` | With `--board-sim`, `usb off` mid-trip confirms 10 s loss, finalizes trip, uploads while awake, powers off after 10 min idle (`E2009`, OLED blank), then wakes on `usb on` (`power-off source 0x02`). |
+| `startup_hang` | `routes/quick_trip.route` | Bench build with `WATCHDOG_BENCH_STARTUP_HANG`: two 120 s startup watchdog resets in the card mount, then a boot that skips the card and records to internal flash. A `reset` keeps the skip. A restart on normal firmware (cold power-on) brings the card back, and the server has `E1003` and `E4001`. |
+| `loop_hang` | `routes/quick_trip.route` | Bench build with `WATCHDOG_BENCH_HANG`: the main loop stops feeding the 60 s watchdog, the chip resets, and that boot reports `E1003` and carries on. Then a restart on normal firmware. |
 | `long_trip_split` (`slow = true`) | `routes/long_trip.route` | ~20.2 h continuous drive splits past 8 MiB into two pieces strictly below 8 MiB, each uploaded separately. |

@@ -132,12 +132,22 @@ class ValidationAndSelectionTests(unittest.TestCase):
     def test_valid_scenario_loads_defaults_and_codes(self):
         path = self.write_toml("ok.toml", (
             'name = "sample_one"\ndescription = "Sample"\nforbid_serial = ["PANIC"]\n'
+            'defines = ["WATCHDOG_BENCH_STARTUP_HANG", "TEST_VAL=42"]\n'
             '[[step]]\nwait = "Setup complete"\n[[step]]\ndo = "server down"\n[[step]]\nsleep = 0.2\n'
             '[[step]]\ncheck = "events"\nraised = ["E5003", 4001]\ncleared = ["e5003"]\nsnapshot_accepted = true\n'
+            '[[step]]\ndo = "quit"\n'
+            '[[step]]\nrestart = true\n'
+            '[[step]]\nwait = "Trip storage: microSD"\n'
+            '[[step]]\ndo = "quit"\n'
+            '[[step]]\nrestart = true\ndefines = ["SECOND_FLAG=7"]\n'
+            '[[step]]\nwait = "Setup complete"\n'
         ))
         sc = scenario.load_scenario(path, root=self.root)
         self.assertEqual((sc.board, sc.fast, sc.board_sim, sc.slow), ("scn-sample_one", True, False, False))
+        self.assertEqual(sc.defines, ["WATCHDOG_BENCH_STARTUP_HANG", "TEST_VAL=42"])
         self.assertEqual((sc.steps[3]["raised"], sc.steps[3]["cleared"]), ([5003, 4001], [5003]))
+        self.assertEqual(sc.steps[5], {"action": "restart", "defines": []})
+        self.assertEqual(sc.steps[8], {"action": "restart", "defines": ["SECOND_FLAG=7"]})
 
     def test_validation_rejects_bad_keys_regex_missing_fields_and_post_quit(self):
         cases = [
@@ -154,6 +164,20 @@ class ValidationAndSelectionTests(unittest.TestCase):
             ("bool_timeout", 'name="a"\ndescription="d"\ntimeout=true\n[[step]]\nsleep=1\n', "finite number"),
             ("sd_file_only", 'name="a"\ndescription="d"\n[[step]]\ncheck="sd"\nfile="/a"\n', "paired"),
             ("after_quit", 'name="a"\ndescription="d"\n[[step]]\ndo="quit"\n[[step]]\nwait="x"\n', "after 'do = \"quit\"'"),
+            ("do_after_quit", 'name="a"\ndescription="d"\n[[step]]\ndo="quit"\n[[step]]\ndo="reset"\n', "after 'do = \"quit\"'"),
+            ("after_second_quit", 'name="a"\ndescription="d"\n[[step]]\ndo="quit"\n[[step]]\nrestart=true\n[[step]]\ndo="quit"\n[[step]]\nwait="x"\n', "after 'do = \"quit\"'"),
+            ("bad_define_not_list", 'name="a"\ndescription="d"\ndefines="FOO"\n[[step]]\nsleep=1\n', "must be a list of defines"),
+            ("bad_define_lower", 'name="a"\ndescription="d"\ndefines=["lowercase"]\n[[step]]\nsleep=1\n', "invalid define"),
+            ("bad_define_value", 'name="a"\ndescription="d"\ndefines=["FOO=bar"]\n[[step]]\nsleep=1\n', "invalid define"),
+            ("bad_define_digits", 'name="a"\ndescription="d"\ndefines=["FOO=12345678901"]\n[[step]]\nsleep=1\n', "invalid define"),
+            ("bad_define_space", 'name="a"\ndescription="d"\ndefines=["FOO -DBAR"]\n[[step]]\nsleep=1\n', "invalid define"),
+            ("bad_define_int", 'name="a"\ndescription="d"\ndefines=[42]\n[[step]]\nsleep=1\n', "invalid define"),
+            ("bad_restart_define", 'name="a"\ndescription="d"\n[[step]]\ndo="quit"\n[[step]]\nrestart=true\ndefines=["bad"]\n', "invalid define"),
+            ("restart_false", 'name="a"\ndescription="d"\n[[step]]\ndo="quit"\n[[step]]\nrestart=false\n', "must be true"),
+            ("restart_extra_key", 'name="a"\ndescription="d"\n[[step]]\ndo="quit"\n[[step]]\nrestart=true\ntimeout=5\n', "unknown key"),
+            ("restart_first", 'name="a"\ndescription="d"\n[[step]]\nrestart=true\n', "must follow 'do = \"quit\"'"),
+            ("restart_without_quit", 'name="a"\ndescription="d"\n[[step]]\nwait="Setup complete"\n[[step]]\nrestart=true\n', "must follow 'do = \"quit\"'"),
+            ("double_restart", 'name="a"\ndescription="d"\n[[step]]\ndo="quit"\n[[step]]\nrestart=true\n[[step]]\nrestart=true\n', "must follow 'do = \"quit\"'"),
         ]
         for label, body, err_re in cases:
             with self.subTest(case=label):
@@ -283,6 +307,87 @@ class FakeRunnerEngineTests(unittest.TestCase):
             res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner, driver_factory=fast_driver)
         self.assertEqual(res.status, "FAIL")
         self.assertIn("control reply", res.failure.expected)
+
+    def test_restart_command_lines_and_normal_rebuild_without_fresh(self):
+        sc = self.write_sc("bench_restart", (
+            'name="bench_restart"\ndescription="Bench then normal"\n'
+            'board_sim=true\nfast=true\ndefines=["WATCHDOG_BENCH_STARTUP_HANG", "EXTRA=1"]\ntimeout=10\n'
+            '[[step]]\nwait="Setup complete"\ntimeout=5\n'
+            '[[step]]\ndo="quit"\n'
+            '[[step]]\nrestart=true\n'
+            '[[step]]\nwait="Setup complete"\ntimeout=5\n'
+            '[[step]]\ndo="server up"\n'
+            '[[step]]\nwait=\'POST /v1/device-events.* 200\'\nstream="server"\ntimeout=5\n'
+            '[[step]]\ndo="quit"\n'
+        ))
+        seen_cmds: list[list[str]] = []
+
+        def spy_driver(cmd, cwd):
+            seen_cmds.append(list(cmd))
+            return scenario.RunnerDriver(cmd, cwd)
+
+        res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner, driver_factory=spy_driver)
+        self.assertEqual(res.status, "PASS", scenario.format_result(res))
+        self.assertEqual(len(seen_cmds), 2)
+        first, second = seen_cmds
+        for flag in ("--board", "scn-bench_restart", "--fresh", "--yes", "--board-sim", "--fast",
+                     "--define", "WATCHDOG_BENCH_STARTUP_HANG", "EXTRA=1"):
+            self.assertIn(flag, first)
+        self.assertEqual([first[i + 1] for i, a in enumerate(first) if a == "--define"],
+                         ["WATCHDOG_BENCH_STARTUP_HANG", "EXTRA=1"])
+        for flag in ("--board", "scn-bench_restart", "--board-sim", "--fast"):
+            self.assertIn(flag, second)
+        for absent in ("--fresh", "--yes", "--define", "WATCHDOG_BENCH_STARTUP_HANG", "EXTRA=1"):
+            self.assertNotIn(absent, second)
+
+    def test_restart_with_explicit_defines_and_default_stop(self):
+        sc = self.write_sc("bench_two", (
+            'name="bench_two"\ndescription="Restart with custom defines"\n'
+            'board_sim=false\nfast=false\ndefines=["FIRST_FLAG"]\ntimeout=10\n'
+            '[[step]]\nwait="Setup complete"\ntimeout=5\n'
+            '[[step]]\ndo="quit"\n'
+            '[[step]]\nrestart=true\ndefines=["SECOND_FLAG=2"]\n'
+            '[[step]]\nwait="Setup complete"\ntimeout=5\n'
+        ))
+        seen_cmds: list[list[str]] = []
+
+        def spy_driver(cmd, cwd):
+            seen_cmds.append(list(cmd))
+            return scenario.RunnerDriver(cmd, cwd)
+
+        res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner, driver_factory=spy_driver)
+        self.assertEqual(res.status, "PASS", scenario.format_result(res))
+        self.assertEqual(len(seen_cmds), 2)
+        first, second = seen_cmds
+        self.assertIn("--fresh", first)
+        self.assertEqual([first[i + 1] for i, a in enumerate(first) if a == "--define"], ["FIRST_FLAG"])
+        self.assertNotIn("--fresh", second)
+        self.assertNotIn("--yes", second)
+        self.assertNotIn("--board-sim", second)
+        self.assertNotIn("--fast", second)
+        self.assertEqual([second[i + 1] for i, a in enumerate(second) if a == "--define"], ["SECOND_FLAG=2"])
+
+    def test_forbid_serial_checked_before_restart(self):
+        sc = self.write_sc("forbid_before_restart", (
+            'name="forbid_before_restart"\ndescription="Forbid checked on first run"\n'
+            'forbid_serial=["unexpected boom"]\ntimeout=10\n'
+            '[[step]]\nwait="Setup complete"\ntimeout=5\n'
+            '[[step]]\ndo="quit"\n'
+            '[[step]]\nrestart=true\n'
+            '[[step]]\nwait="Setup complete"\ntimeout=5\n'
+            '[[step]]\ndo="quit"\n'
+        ))
+        seen_cmds: list[list[str]] = []
+
+        def spy_driver(cmd, cwd):
+            seen_cmds.append(list(cmd))
+            return scenario.RunnerDriver(cmd, cwd)
+
+        with patch.dict("os.environ", {"FAKE_MODE": "forbidden"}):
+            res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner, driver_factory=spy_driver)
+        self.assertEqual(res.status, "FAIL")
+        self.assertIn("unexpected boom", scenario.format_result(res))
+        self.assertEqual(len(seen_cmds), 1)
 
 
 if __name__ == "__main__":

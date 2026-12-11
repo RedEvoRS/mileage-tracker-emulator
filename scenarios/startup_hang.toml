@@ -1,0 +1,27 @@
+name = "startup_hang"
+description = "Two startup watchdog hangs during card mount latch LittleFS fallback (E1003, E4001) across soft reset; cold power-on with normal firmware restores microSD."
+route = "routes/quick_trip.route"
+board_sim = true
+defines = ["WATCHDOG_BENCH_STARTUP_HANG"]
+timeout = 240
+
+step = [
+  { wait = 'WATCHDOG BENCH: blocking card mount until startup watchdog reset\.' },
+  { wait = 'STARTUP WATCHDOG: previous hang in card mount; consecutive startup hangs 1\.' },
+  { wait = 'WATCHDOG BENCH: blocking card mount until startup watchdog reset\.' },
+  { wait = 'STARTUP WATCHDOG: previous hang in card mount; consecutive startup hangs 2\.' },
+  { wait = 'STARTUP WATCHDOG: skipping card until next power-on; using internal flash for trips\.' },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server", count = 2 },
+  { do = "reset" },
+  { wait = 'STARTUP WATCHDOG: skipping card until next power-on; using internal flash for trips\.' },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server" },
+  { do = "quit" },
+  { restart = true },
+  { wait = 'Trip storage: microSD' },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server", count = 2 },
+  { do = "quit" },
+  { check = "events", snapshot_accepted = true, raised = [1003, 4001], no_active = true },
+]

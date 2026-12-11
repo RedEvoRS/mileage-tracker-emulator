@@ -27,15 +27,16 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ROUTE, DEVICE_ID, BOARD_PREFIX = "routes/quick_trip.route", "emu-01", "scn-"
 STREAMS = ("serial", "board", "server", "control", "runner", "gps")
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,27}")
+DEFINE_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}(=[0-9]{1,10})?")
 CODE_RE = re.compile(r"^[Ee]?([1-9][0-9]{3})$")
 TAGGED_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}) \[([a-z]+)\] (.*)$")
 MONTH_RE = re.compile(r"\d{4}-\d{2}")
 OLED_LIT = frozenset("▀▄█")
 TOP_KEYS = frozenset({
-    "name", "description", "route", "board_sim", "fast",
+    "name", "description", "route", "board_sim", "fast", "defines",
     "timeout", "build_timeout", "slow", "known_failure", "forbid_serial", "step",
 })
-ACTIONS = frozenset({"do", "wait", "sleep", "check"})
+ACTIONS = frozenset({"do", "wait", "sleep", "check", "restart"})
 
 
 class ValidationError(ValueError):
@@ -62,6 +63,7 @@ class Scenario:
     known_failure: str
     forbid_serial: list[re.Pattern[str]]
     steps: list[dict[str, object]]
+    defines: list[str] = field(default_factory=list)
 
     @property
     def board(self) -> str:
@@ -152,6 +154,17 @@ def _regex_list(v: object, where: str, non_empty: bool = False) -> list[re.Patte
     return [_regex(p, f"{where}[{i}]") for i, p in enumerate(_str_list(v, where, non_empty))]
 
 
+def _defines(v: object, where: str) -> list[str]:
+    if not isinstance(v, list):
+        raise ValidationError(f"{where}: must be a list of defines")
+    out: list[str] = []
+    for i, item in enumerate(v):
+        if not isinstance(item, str) or not DEFINE_RE.fullmatch(item):
+            raise ValidationError(f"{where}[{i}]: invalid define {item!r} (use NAME or NAME=NUMBER)")
+        out.append(item)
+    return out
+
+
 CHECK_FIELDS = {
     "events": {
         "snapshot_accepted": _bool, "no_active": _bool,
@@ -179,7 +192,7 @@ def _validate_step(raw: object, index: int, quit_seen: bool) -> tuple[dict[str, 
         raise ValidationError(f"{where}: must be a table")
     found = sorted(ACTIONS & set(raw))
     if len(found) != 1:
-        raise ValidationError(f"{where}: must set exactly one of do, wait, sleep, check")
+        raise ValidationError(f"{where}: must set exactly one of do, wait, sleep, check, restart")
     action = found[0]
     if action == "do":
         _check_keys(raw, {"do", "expect", "match", "timeout"}, where)
@@ -201,6 +214,13 @@ def _validate_step(raw: object, index: int, quit_seen: bool) -> tuple[dict[str, 
     if action == "sleep":
         _check_keys(raw, {"sleep"}, where)
         return {"action": "sleep", "sleep": _num(raw["sleep"], f"{where}.sleep")}, quit_seen
+    if action == "restart":
+        _check_keys(raw, {"restart", "defines"}, where)
+        if raw["restart"] is not True:
+            raise ValidationError(f"{where}.restart: must be true")
+        if not quit_seen:
+            raise ValidationError(f"{where}: 'restart' must follow 'do = \"quit\"'")
+        return {"action": "restart", "defines": _defines(raw.get("defines", []), f"{where}.defines")}, False
 
     kind = raw["check"]
     if not isinstance(kind, str) or kind not in CHECK_FIELDS:
@@ -259,6 +279,7 @@ def load_scenario(path: Path, root: Path = ROOT) -> Scenario:
         build_timeout=_num(raw.get("build_timeout", 600.0), f"{path}: build_timeout"),
         slow=_bool(raw.get("slow", False), f"{path}: slow"), known_failure=known_failure.strip(),
         forbid_serial=_regex_list(raw.get("forbid_serial", []), f"{path}: forbid_serial"), steps=steps,
+        defines=_defines(raw.get("defines", []), f"{path}: defines"),
     )
 
 
@@ -464,7 +485,7 @@ class RunnerDriver:
     def _exited(self) -> bool:
         return self.eof or (self.proc is not None and self.proc.poll() is not None)
 
-    def wait_ready(self, timeout: float) -> None:
+    def wait_ready(self, timeout: float, label: str = "startup") -> None:
         deadline = time.monotonic() + timeout
         while not self.ready:
             self.pump(timeout=min(0.1, max(0.01, deadline - time.monotonic())))
@@ -472,9 +493,9 @@ class RunnerDriver:
                 return
             if self._exited():
                 self.drain_after_exit()
-                raise StepFailure("startup", f"runner exited before ready (code {self.proc.returncode})", stream="runner")
+                raise StepFailure(label, f"runner exited before ready (code {self.proc.returncode})", stream="runner")
             if time.monotonic() >= deadline:
-                raise StepFailure("startup", f"runner did not become ready within {timeout:.0f}s", stream="runner")
+                raise StepFailure(label, f"runner did not become ready within {timeout:.0f}s", stream="runner")
 
     def send_command(self, cmd: str, expect: str, match_re: re.Pattern[str] | None,
                      timeout: float, deadline: float, label: str, *, is_quit: bool = False) -> str:
@@ -603,15 +624,32 @@ class RunnerDriver:
                     pass
 
 
+def build_runner_command(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None = None,
+                         tracker_dir: Path | None = None, fresh: bool = True,
+                         defines: list[str] | tuple[str, ...] = ()) -> list[str]:
+    cmd = [sys.executable, "-u", str(runner_script or (root / "esp-emu/run.py")),
+           "--board", sc.board]
+    if fresh:
+        cmd += ["--fresh", "--yes"]
+    cmd += ["--route", str(sc.route)]
+    if sc.board_sim:
+        cmd.append("--board-sim")
+    if sc.fast:
+        cmd.append("--fast")
+    for define in defines:
+        cmd += ["--define", define]
+    if tracker_dir is not None:
+        cmd += ["--tracker-dir", str(tracker_dir)]
+    return cmd
+
+
 def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None = None,
                  tracker_dir: Path | None = None, driver_factory=RunnerDriver) -> RunResult:
     state_dir = root / "state" / sc.board
-    cmd = [sys.executable, "-u", str(runner_script or (root / "esp-emu/run.py")),
-           "--board", sc.board, "--fresh", "--yes", "--route", str(sc.route)]
-    cmd += (["--board-sim"] if sc.board_sim else []) + (["--fast"] if sc.fast else [])
-    if tracker_dir is not None:
-        cmd += ["--tracker-dir", str(tracker_dir)]
+    cmd = build_runner_command(sc, root=root, runner_script=runner_script, tracker_dir=tracker_dir,
+                               fresh=True, defines=sc.defines)
     driver, started, failure = driver_factory(cmd, root), time.monotonic(), None
+    prior_streams: dict[str, list[str]] = {s: [] for s in STREAMS}
     checkers = {"events": check_events, "trips": check_trips, "sd": check_sd, "oled": check_oled}
     try:
         driver.start()
@@ -621,7 +659,9 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
             action = step["action"]
             label = (f"step {idx}: do {step['do']!r}" if action == "do" else
                      f"step {idx}: wait {step['stream']} /{step['pattern'].pattern}/" if action == "wait" else
-                     f"step {idx}: sleep {step['sleep']}s" if action == "sleep" else f"step {idx}: check {step['check']}")
+                     f"step {idx}: sleep {step['sleep']}s" if action == "sleep" else
+                     (f"step {idx}: restart ({', '.join(step['defines'])})" if step["defines"] else f"step {idx}: restart")
+                     if action == "restart" else f"step {idx}: check {step['check']}")
             if action == "do":
                 driver.send_command(str(step["do"]), str(step["expect"]), step["match"],
                                     float(step["timeout"]), deadline, label, is_quit=bool(step["is_quit"]))
@@ -630,9 +670,27 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
                                     float(step["timeout"]), deadline, label)
             elif action == "sleep":
                 driver.sleep(float(step["sleep"]), deadline, label)
+            elif action == "restart":
+                if sc.forbid_serial:
+                    driver.pump()
+                    check_forbid(driver.by_stream["serial"], sc.forbid_serial, "serial", "forbid_serial")
+                driver.stop()
+                for stream_name in STREAMS:
+                    prior_streams[stream_name].extend(driver.by_stream[stream_name])
+                restart_cmd = build_runner_command(
+                    sc, root=root, runner_script=runner_script, tracker_dir=tracker_dir,
+                    fresh=False, defines=step["defines"],
+                )
+                driver = driver_factory(restart_cmd, root)
+                wait_started = time.monotonic()
+                driver.start()
+                driver.wait_ready(sc.build_timeout, label=label)
+                deadline += time.monotonic() - wait_started
             elif step["check"] == "forbid":
                 driver.pump()
-                check_forbid(driver.by_stream[str(step["stream"])], step["patterns"], str(step["stream"]), label)
+                stream_name = str(step["stream"])
+                check_forbid(prior_streams[stream_name] + driver.by_stream[stream_name],
+                             step["patterns"], stream_name, label)
             else:
                 checkers[str(step["check"])](state_dir, step, label)
         if sc.forbid_serial:

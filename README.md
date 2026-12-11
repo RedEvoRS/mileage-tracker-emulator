@@ -368,8 +368,8 @@ the tab.
 
 `esp-emu/scenario.py` runs scripted situations from TOML files in
 `scenarios/`: a normal drive, a card pulled mid-trip, the server down, a wrong
-token, a receiver without NAV-PVT, USB pulled with a trip open, and an
-all-day drive that splits at 8 MiB. Each starts a fresh board, types the same
+token, a receiver without NAV-PVT, USB pulled with a trip open, the two
+watchdog bench hangs, and an all-day drive that splits at 8 MiB. Each starts a fresh board, types the same
 console commands you would, waits for log lines, then checks the stored trips,
 diagnostics, SD image and OLED. It prints `PASS` or `FAIL` with the failing step:
 
