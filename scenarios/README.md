@@ -58,12 +58,14 @@ sets exactly one action:
 - `do = "<cmd>"` — send a runner console command (`sd out`, `server down`, `usb off`,
   `quit`, ...) and check the `[control]` reply starts with `expect` (default `"ok"`)
   and matches optional `match`. `do = "quit"` waits for clean exit so following checks
-  run with the firmware idle.
+  run with the firmware idle. Optional `capture_utc = "<name>"` saves the first
+  ISO-8601 UTC timestamp in the control reply (for example `do = "gps status"`
+  returns the GPS world clock); it cannot be used with `quit`.
 - `wait = "<regex>"` — wait for `count` (default `1`) matches on `stream` (`serial`,
   `board`, `server`, `control`, `runner`, `gps`; default `serial`) within `timeout`
   (default `60` s). Matching advances the cursor so earlier lines never re-match.
   Optional `capture_utc = "<name>"` saves the first ISO-8601 UTC timestamp on the
-  matched line for a later `trips` check (`end_ref`).
+  matched line for a later `trips` check (`end_ref` or `crosses_ref`).
 - `sleep = <seconds>` — wait wall seconds while draining output (only where no event fits).
 - `check = "<kind>"`:
   - `events`: read-only `events.db` check (`snapshot_accepted`, `raised`, `cleared`,
@@ -79,7 +81,14 @@ sets exactly one action:
     `crosses_utc` verifying trackpoint timestamps span a UTC instant, and
     `end_ref` with optional `end_max_lag_seconds` [default `5`], `end_max_lead_seconds`
     [default `1`] and `trip_index` [default `0`] comparing the summary `end_time`
-    against a UTC instant captured by an earlier `wait`).
+    against a UTC instant captured by an earlier `wait` or `do`).
+    `crosses_ref = "<name>"` requires trackpoints strictly before and after a
+    captured UTC instant in the selected trip (`trip_index`, default `0`).
+    `max_point_gap_seconds = <positive seconds>` checks consecutive GPX
+    trackpoint timestamps in file order, requiring at least two strictly
+    increasing timestamps and no gap above the limit. It checks all trips
+    unless `trip_index` selects one. Trips are ordered by summary start time
+    and then filename; the first is index `0`.
   - `viewer`: drives the tracker's real `server/mileage-viewer` app through its
     Flask test client (login + CSRF, `/export.csv?year=...`, and
     `/admin/year/<year>`) in a subprocess under `--server-python`, using the
@@ -143,4 +152,16 @@ step = [
 | `garage_no_fix` | `routes/garage_trip.route` | Drive 800 m then `gps sky off` on stop; trip finalizes after 5 min (`E3005`), uploads exact driven distance, starts no phantom trip over ≥15 min parked or after `gps sky on`. |
 | `garage_noisy` | `routes/garage_trip.route` | Same drive ending in `gps sky weak` (typical concrete garage multipath); trip finalizes cleanly after 5 min cooldown with no added parked distance or phantom trips. |
 | `garage_noisy_worst` | `routes/garage_trip.route` | Same drive ending in `gps sky worst` (worst-plausible garage multipath with some trusted fixes >2 mph); tests whether cooldown finalizes without parked distance or phantom trips. `KNOWN-FAIL` on firmware v1.14: the trip ends 13.5 min after the stop and the server counts ~0.26 mi of parked noise (tracker #897, #898). |
-| `long_trip_split` (`slow = true`) | `routes/long_trip.route` | ~20.2 h continuous drive splits past 8 MiB into two pieces strictly below 8 MiB, each uploaded separately. |
+| `upload_during_trip` | `routes/upload_during_trip.route` | Debug mode on; a large queued trip uploads while trip 2 records. Trip 2 spans upload completion with no trackpoint gap over 3 s, no UART drain stall report, and no active diagnostics. |
+| `upload_during_trip_slow` | `routes/upload_during_trip.route` | Same drive with a 2.5 s wall-time delay before local `/upload` replies; exercises a longer reply wait while recording. |
+| `long_trip_split` (`slow = true`) | `routes/long_trip.route` | ~20.2 h continuous drive splits past 8 MiB into two pieces strictly below 8 MiB, each uploaded separately; debug mode forbids UART drain stalls and the second piece has no trackpoint gap over 3 s. |
+
+The upload scenarios use about 19 simulated minutes of driving to build the first
+queued GPX, then start a second drive before restoring the server. They capture
+the GPS world clock after trip 1 uploads and require trip 2 to have points on
+both sides of that instant. The gap check covers all of trip 2, including the
+upload window. The delayed variant uses `server delay 2.5`: delay is wall seconds,
+while firmware deadlines advance in emulated time in fast mode. Its measured
+`reply` duration in the serial upload line is the useful comparison with the
+firmware reply timeout; the ratio varies with host load. Neither variant models
+physical SD latency or radio throughput, so passing is emulator evidence only.

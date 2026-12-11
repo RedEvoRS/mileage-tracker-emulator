@@ -2,11 +2,17 @@ name = "long_trip_split"
 description = "Continuous drive over 8 MiB splits into two pieces below 8 MiB, each uploaded separately."
 route = "routes/long_trip.route"
 slow = true
+board_sim = true
 timeout = 18000
-forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:", "GPS UART drain gap"]
 
 step = [
   { wait = 'Setup complete\. Logging trips\.' },
+  { do = "boot hold" },
+  { sleep = 0.2 },
+  { do = "power short" },
+  { wait = 'Debug mode: on' },
+  { do = "boot release" },
   { wait = 'Trip started: /trips/t\d+\.gpx' },
   { wait = 'Trip split at \d+ bytes: /trips/t\d+\.gpx', timeout = 16000 },
   { wait = 'Trip started: /trips/t\d+\.gpx' },
@@ -14,6 +20,7 @@ step = [
   { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server", timeout = 120 },
   { do = "quit" },
   { check = "trips", count = 2, min_distance_miles = 5.0, min_total_distance_miles = 650.0, max_gpx_bytes = 8388607 },
+  { check = "trips", trip_index = 1, max_point_gap_seconds = 3.0 },
   { check = "events", snapshot_accepted = true, no_active = true },
   { check = "sd", absent = ["/trips/*.gpx"] },
 ]

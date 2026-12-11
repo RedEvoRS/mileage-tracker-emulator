@@ -4,11 +4,14 @@ import importlib.util
 import argparse
 from contextlib import closing
 import json
+from io import StringIO
 import os
 from pathlib import Path
 import signal
 import sqlite3
 import struct
+import sys
+from types import SimpleNamespace
 import tempfile
 import time
 import unittest
@@ -226,8 +229,11 @@ class FaultControlTests(unittest.TestCase):
         def stop_server():
             self.calls.append(("server", "stop"))
 
-        def start_server(token_ok, error_status):
-            self.calls.append(("server", "start", token_ok, error_status))
+        def start_server(token_ok, error_status, delay_seconds=0.0):
+            if delay_seconds:
+                self.calls.append(("server", "start", token_ok, error_status, delay_seconds))
+            else:
+                self.calls.append(("server", "start", token_ok, error_status))
 
         def power_cut():
             self.calls.append(("power_cut",))
@@ -330,6 +336,28 @@ class FaultControlTests(unittest.TestCase):
         self.assertIn("restarted", ctl.execute("server error off"))
         self.assertEqual(self.calls[-2:], [("server", "stop"), ("server", "start", True, 0)])
 
+        self.assertIn("restarted", ctl.execute("server delay 1.5"))
+        self.assertEqual(ctl.server_delay_s, 1.5)
+        self.assertEqual(self.calls[-2:], [("server", "stop"), ("server", "start", True, 0, 1.5)])
+        self.assertEqual(ctl.execute("server delay 1.5"), "ok server delay already 1.5s")
+        self.assertEqual(ctl.execute("server down"), "ok server down")
+        self.assertIn("applies on server up", ctl.execute("server delay 2"))
+        self.assertEqual(ctl.execute("server up"), "ok server up (delay=2s)")
+        self.assertEqual(self.calls[-1], ("server", "start", True, 0, 2.0))
+        self.assertIn("restarted", ctl.execute("server delay off"))
+        self.assertEqual(ctl.server_delay_s, 0.0)
+        self.assertEqual(self.calls[-2:], [("server", "stop"), ("server", "start", True, 0)])
+        for bad in ("server delay", "server delay -1", "server delay 31", "server delay nan", "server delay soon"):
+            self.assertTrue(ctl.execute(bad).startswith("error "), bad)
+
+    def test_gps_status_command_forwards_or_errors_when_off(self):
+        ctl = self.make_controller()
+        self.gps_replies["status"] = 'ok {"elapsed_ms":1000,"world_utc":"2026-12-10T10:00:01.000+00:00"}'
+        self.assertEqual(ctl.execute("gps status"), self.gps_replies["status"])
+        self.assertEqual(self.calls[-1], ("gps", "status"))
+        self.running = False
+        self.assertEqual(ctl.execute("gps status"), "error chip is powered off")
+
     def test_gps_controls_forward_live_and_persist_when_off(self):
         ctl = self.make_controller()
         self.assertEqual(ctl.execute("gps sky off"), "ok gps sky off")
@@ -425,10 +453,43 @@ class FaultControlTests(unittest.TestCase):
         self.assertEqual(runner.server_payload(cfg, Path("/tmp/d"), Path("/tmp/a"), token_ok=False, error_status=503),
                          dict(token=runner.WRONG_TOKEN, data=str(Path("/tmp/d")), port=8123,
                               app=str(Path("/tmp/a")), display_tz="UTC", error_status=503))
+        self.assertEqual(runner.server_payload(cfg, Path("/tmp/d"), Path("/tmp/a"), delay_seconds=1.25)["delay_seconds"], 1.25)
         cfg_tz = dict(port=8123, token="secret-fixture", display_tz="America/New_York")
         self.assertEqual(runner.server_payload(cfg_tz, Path("/tmp/d"), Path("/tmp/a"))["display_tz"], "America/New_York")
         self.assertIn("host='127.0.0.1'", runner.SERVER)
         self.assertIn("threaded=False", runner.SERVER)
+
+
+class ServerDelayTests(unittest.TestCase):
+    def test_delay_applies_after_upload_only_and_combines_with_error(self):
+        hooks = {}
+        def register(kind):
+            def decorator(fn):
+                hooks[kind] = fn
+                return fn
+            return decorator
+        fake_app = SimpleNamespace(before_request=register("before"), after_request=register("after"),
+                                   run=lambda **kwargs: None)
+        request = SimpleNamespace(path="/upload", get_data=lambda **kwargs: None)
+        config = dict(token="fixture", data="fixture", app="fixture", port=1234,
+                      error_status=503, delay_seconds=1.25)
+        with patch.dict(sys.modules, app=SimpleNamespace(app=fake_app),
+                        flask=SimpleNamespace(request=request)), \
+                patch.object(sys, "stdin", StringIO(json.dumps(config))), \
+                patch.object(sys, "path", list(sys.path)), patch.dict(os.environ), \
+                patch("time.sleep") as sleep:
+            exec(runner.SERVER, {})
+            self.assertEqual(hooks["before"](), ("simulated server error", 503))
+            response = object()
+            self.assertIs(hooks["after"](response), response)
+            sleep.assert_called_once_with(1.25)
+            sleep.reset_mock()
+            for path in ("/health", "/v1/device-events"):
+                request.path = path
+                self.assertIs(hooks["after"](response), response)
+            sleep.assert_not_called()
+            request.path = "/health"
+            self.assertIsNone(hooks["before"]())
 
 
 class EnrollmentRecordTests(unittest.TestCase):
