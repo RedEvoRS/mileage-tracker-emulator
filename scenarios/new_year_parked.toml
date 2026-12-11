@@ -1,0 +1,25 @@
+name = "new_year_parked"
+description = "Drive 0.75 mi, park 3 min across midnight (under 5 min cooldown), then drive 1.25 mi as one trip."
+route = "routes/new_year_parked.route"
+board_sim = true
+start_utc = "2025-12-31T23:56:24Z"
+display_tz = "UTC"
+timeout = 360
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:", "Trip split at"]
+
+# Leg 1 (~0.75 mi) ends ~90 s before midnight; 180 s park straddles midnight (stays in
+# cooldown without ending the trip); leg 2 (~1.25 mi) runs after midnight.
+# Asymmetric legs (~0.75 / ~1.25 mi, +-0.15 mi) verify each side gets its own leg.
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'GPS configured on attempt' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 300 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)' },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server" },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 1.8, max_distance_miles = 2.2, crosses_utc = "2026-01-01T00:00:00Z" },
+  { check = "viewer", year_miles = { "2025" = [0.60, 0.90], "2026" = [1.10, 1.40] }, shared_trips = 1, shares_match_total = true, new_year_splits = 1 },
+  { check = "events", snapshot_accepted = true, no_active = true },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]

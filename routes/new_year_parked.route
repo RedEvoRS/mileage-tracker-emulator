@@ -1,0 +1,17 @@
+# Synthetic drive that parks for 3 minutes across local midnight, then drives on.
+# The stop stays under the firmware's 5-minute trip cooldown so it stays one trip.
+# Whole-degree origin only; no real coordinates.
+origin 45 -93 260
+
+# Leave time for fresh-flash boot, GPS configuration, and UTC clock sync.
+park 30
+
+# Leg 1 before midnight: 0.75 mi at 30 mph (~96 s).
+drive 0 0.75mi 30
+
+# Stop for 3 minutes across midnight (midpoint at ~216 s from route start).
+park 180
+
+# Leg 2 after midnight: 1.25 mi at 30 mph (~156 s).
+drive 0 1.25mi 30
+park 1

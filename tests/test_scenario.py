@@ -149,6 +149,44 @@ class ValidationAndSelectionTests(unittest.TestCase):
         self.assertEqual(sc.steps[5], {"action": "restart", "defines": []})
         self.assertEqual(sc.steps[8], {"action": "restart", "defines": ["SECOND_FLAG=7"]})
 
+    def test_start_utc_display_tz_and_viewer_check_validation_and_commands(self):
+        path = self.write_toml("ny.toml", (
+            'name = "ny_sample"\ndescription = "New Year"\n'
+            'start_utc = "2026-01-01T04:57:27Z"\ndisplay_tz = "America/New_York"\n'
+            '[[step]]\ndo = "quit"\n'
+            '[[step]]\ncheck = "trips"\ncount = 1\ncrosses_utc = "2026-01-01T05:00:00Z"\n'
+            '[[step]]\ncheck = "viewer"\nyear_miles = { "2025" = [0.85, 1.15], "2026" = [0.85, 1.15] }\n'
+            'shared_trips = 1\nshares_match_total = true\nnew_year_splits = 1\n'
+        ))
+        sc = scenario.load_scenario(path, root=self.root)
+        self.assertEqual((sc.start_utc, sc.display_tz), ("2026-01-01T04:57:27Z", "America/New_York"))
+        fresh_cmd = scenario.build_runner_command(sc, root=self.root, fresh=True)
+        self.assertEqual(fresh_cmd[fresh_cmd.index("--start-utc") + 1], "2026-01-01T04:57:27Z")
+        self.assertEqual(fresh_cmd[fresh_cmd.index("--display-tz") + 1], "America/New_York")
+        restart_cmd = scenario.build_runner_command(sc, root=self.root, fresh=False)
+        self.assertNotIn("--start-utc", restart_cmd)
+        self.assertNotIn("--display-tz", restart_cmd)
+
+        bad_cases = [
+            ("bad_start", 'name="a"\ndescription="d"\nstart_utc="2026-01-01"\n[[step]]\nsleep=1\n', "UTC timestamp"),
+            ("bad_tz", 'name="a"\ndescription="d"\ndisplay_tz="Mars/Phobos"\n[[step]]\nsleep=1\n', "IANA timezone"),
+            ("bad_cross", 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\ncrosses_utc="nope"\n', "UTC timestamp"),
+            ("viewer_no_ym", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nnew_year_splits=1\n', "year_miles"),
+            ("viewer_one_year_shared", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2025"=[0,1]}\nshared_trips=1\n', "at least two years"),
+            ("viewer_bad_bounds", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2025"=[2,1]}\n', "min .* <= max"),
+            ("viewer_split_extra_yr", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2025"=[0,1]}\nnew_year_splits={"2026"=1}\n', "listed in 'year_miles'"),
+        ]
+        for label, body, err_re in bad_cases:
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(scenario.ValidationError, err_re):
+                    scenario.load_scenario(self.write_toml(f"{label}.toml", body), root=self.root)
+
+        # Every committed scenario in scenarios/ must validate cleanly.
+        real = scenario.select_scenarios([], run_all=True, include_slow=True,
+                                         scenarios_dir=ROOT / "scenarios", root=ROOT)
+        names = {s.name for s in real}
+        self.assertTrue({"new_year_utc", "new_year_west", "new_year_east", "new_year_parked"}.issubset(names))
+
     def test_validation_rejects_bad_keys_regex_missing_fields_and_post_quit(self):
         cases = [
             ("unknown_top", 'name="a"\ndescription="d"\nbogus=1\n[[step]]\nsleep=1\n', "unknown key"),
@@ -219,6 +257,66 @@ class CheckFixtureTests(unittest.TestCase):
             scenario.check_trips(self.state, {"max_gpx_bytes": 600}, "big")
         with self.assertRaisesRegex(scenario.StepFailure, "expected 1"):
             scenario.check_trips(self.state, {"count": 1}, "cnt")
+
+        gpx_cross = (b'<gpx xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>'
+                     b'<trkpt><time>2025-12-31T23:58:00Z</time></trkpt>'
+                     b'<trkpt><time>2026-01-01T00:02:00Z</time></trkpt>'
+                     b'</trkseg></trk></gpx>')
+        ny_state = self.state.parent / "scn-ny"
+        write_trip_pair(ny_state, "2026-01", "2025-12-31T23-58-00Z", distance_miles=2.0, gpx_bytes=gpx_cross)
+        scenario.check_trips(ny_state, {"count": 1, "crosses_utc": "2026-01-01T00:00:00Z"}, "ok-cross")
+        with self.assertRaisesRegex(scenario.StepFailure, "do not cross"):
+            scenario.check_trips(ny_state, {"crosses_utc": "2026-01-01T05:00:00Z"}, "no-cross")
+
+    def test_viewer_parsing_and_evaluation_fixtures(self):
+        vsim = scenario.viewer_sim
+        login_html = '<form><input type="hidden" name="csrf_token" value="tok-abc-123"></form>'
+        self.assertEqual(vsim.extract_csrf_token(login_html), "tok-abc-123")
+        with self.assertRaises(ValueError):
+            vsim.extract_csrf_token("<form></form>")
+
+        def make_csv(trip_id, share, total, total_all=None, extra_row=""):
+            header = "date,trip_id,device_id,distance_miles,category,gpx_file,row_type,received_after_close,trip_distance_miles\n"
+            t_all = share if total_all is None else total_all
+            return (header
+                    + f"2025-12-31,{trip_id},emu-01,{share},,2026-01/{trip_id}.gpx,trip,,{total}\n"
+                    + extra_row
+                    + f",,,{t_all},all,,total,,\n")
+
+        review_one = '<section><h2 id="new-year-heading">Drives crossing New Year (1)</h2></section>'
+        self.assertEqual(vsim.parse_year_review_splits(review_one), 1)
+        self.assertEqual(vsim.parse_year_review_splits("<main><h1>2025</h1></main>"), 0)
+
+        step = {
+            "year_miles": {"2025": (0.85, 1.15), "2026": (0.85, 1.15)},
+            "shared_trips": 1, "shares_match_total": True, "new_year_splits": 1,
+        }
+        good_report = {
+            "display_tz": "UTC",
+            "years": {
+                "2025": {"csv": make_csv("t1", "0.994", "1.997"), "review_html": review_one},
+                "2026": {"csv": make_csv("t1", "1.003", "1.997"), "review_html": review_one},
+            },
+        }
+        vsim.evaluate_viewer_report(good_report, step)
+
+        bad_cases = [
+            ("out_of_range", make_csv("t1", "0.200", "2.000"), make_csv("t1", "1.800", "2.000"), review_one, "outside"),
+            ("not_shared", make_csv("t1", "1.000", "1.000"), make_csv("t2", "1.000", "1.000"), review_one, "shared trip"),
+            ("sum_mismatch", make_csv("t1", "1.000", "2.100"), make_csv("t1", "1.000", "2.100"), review_one, "sum to 2.000"),
+            ("missing_total", make_csv("t1", "1.000", ""), make_csv("t1", "1.000", ""), review_one, "missing or disagreeing"),
+            ("wrong_splits", make_csv("t1", "1.000", "2.000"), make_csv("t1", "1.000", "2.000"), "<main/>", "New Year split"),
+            ("unreadable_row", make_csv("t1", "1.000", "2.000", extra_row=",bad,emu-01,,,2026-01/bad.gpx,unreadable,,\n"),
+             make_csv("t1", "1.000", "2.000"), review_one, "unreadable"),
+            ("csv_total_bad", make_csv("t1", "1.000", "2.000", total_all="1.500"),
+             make_csv("t1", "1.000", "2.000"), review_one, "total\\(all\\)"),
+        ]
+        for label, csv_25, csv_26, rev_25, err_re in bad_cases:
+            report = {"years": {"2025": {"csv": csv_25, "review_html": rev_25},
+                                "2026": {"csv": csv_26, "review_html": review_one}}}
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ValueError, err_re):
+                    vsim.evaluate_viewer_report(report, step)
 
     def test_check_sd_fat32_fixture(self):
         sd_img = self.state / "sd.img"

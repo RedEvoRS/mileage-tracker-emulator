@@ -16,7 +16,10 @@ import struct
 import sys
 import time
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sh1106 import FrameOutput, SH1106
+import viewer_sim
 
 
 NS = 1_000_000_000
@@ -223,7 +226,7 @@ class BME280(Regfile):
 
 
 class Board:
-    def __init__(self, state_path=None, emit=lambda event: None, wall_time=time.time):
+    def __init__(self, state_path=None, emit=lambda event: None, wall_time=time.time, start_utc_ns=None):
         self.emit = emit
         self.state_path = Path(state_path) if state_path else None
         self.wall_time = wall_time
@@ -248,6 +251,8 @@ class Board:
             self.pmu.off_source = state["pmu"].get("off_source", 0)
             self.pmu.power_on()
             self.air.air_c = state["air_c"]
+        elif start_utc_ns is not None:
+            self.rtc.utc_ns = int(start_utc_ns)
 
     def power_event(self, event):
         if event["event"] == "power_off":
@@ -516,7 +521,9 @@ def run(args):
     def emit(event):
         print(json.dumps(event, separators=(",", ":")), flush=True)
 
-    board = Board(args.state, emit)
+    start_utc = getattr(args, "start_utc", None)
+    start_utc_ns = viewer_sim.parse_start_utc(start_utc) if isinstance(start_utc, str) and start_utc else None
+    board = Board(args.state, emit, start_utc_ns=start_utc_ns)
     selector = selectors.DefaultSelector()
     listener = socket.socket()
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -608,7 +615,13 @@ def main():
     parser.add_argument("--state", required=True, help="persistent board JSON path")
     parser.add_argument("--clock-quantum-ms", type=float, default=0,
                         help="hold the clock; 0 leaves it to GPS or ESP-EMU")
+    parser.add_argument("--start-utc", help="Initial PCF8563 UTC on a fresh board (ISO-8601 with Z)")
     args = parser.parse_args()
+    if args.start_utc:
+        try:
+            viewer_sim.parse_start_utc(args.start_utc)
+        except ValueError as exc:
+            parser.error(str(exc))
     if address(args.control)[0] != "127.0.0.1":
         parser.error("--control must bind 127.0.0.1")
     if not math.isfinite(args.clock_quantum_ms) or not 0 <= args.clock_quantum_ms <= 1000:

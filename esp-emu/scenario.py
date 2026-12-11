@@ -4,6 +4,7 @@
 import argparse
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import fnmatch
 import json
 import math
@@ -18,22 +19,26 @@ import sys
 import threading
 import time
 import tomllib
+import xml.etree.ElementTree as ET
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mkfat32 import Fat32Reader
+import viewer_sim
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ROUTE, DEVICE_ID, BOARD_PREFIX = "routes/quick_trip.route", "emu-01", "scn-"
-STREAMS = ("serial", "board", "server", "control", "runner", "gps")
+STREAMS = ("serial", "board", "server", "viewer", "control", "runner", "gps")
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,27}")
 DEFINE_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}(=[0-9]{1,10})?")
 CODE_RE = re.compile(r"^[Ee]?([1-9][0-9]{3})$")
 TAGGED_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}) \[([a-z]+)\] (.*)$")
 MONTH_RE = re.compile(r"\d{4}-\d{2}")
+YEAR_RE = re.compile(r"\d{4}")
 OLED_LIT = frozenset("▀▄█")
 TOP_KEYS = frozenset({
     "name", "description", "route", "board_sim", "fast", "defines",
+    "start_utc", "display_tz",
     "timeout", "build_timeout", "slow", "known_failure", "forbid_serial", "step",
 })
 ACTIONS = frozenset({"do", "wait", "sleep", "check", "restart"})
@@ -64,6 +69,8 @@ class Scenario:
     forbid_serial: list[re.Pattern[str]]
     steps: list[dict[str, object]]
     defines: list[str] = field(default_factory=list)
+    start_utc: str | None = None
+    display_tz: str | None = None
 
     @property
     def board(self) -> str:
@@ -165,6 +172,55 @@ def _defines(v: object, where: str) -> list[str]:
     return out
 
 
+def _start_utc(v: object, where: str) -> str:
+    if not isinstance(v, str):
+        raise ValidationError(f"{where}: must be an ISO-8601 UTC string ending in 'Z'")
+    try:
+        viewer_sim.parse_start_utc(v)
+    except ValueError as exc:
+        raise ValidationError(f"{where}: {exc}") from None
+    return v
+
+
+def _display_tz(v: object, where: str) -> str:
+    if not isinstance(v, str):
+        raise ValidationError(f"{where}: must be an IANA timezone string")
+    try:
+        return viewer_sim.validate_display_tz(v)
+    except ValueError as exc:
+        raise ValidationError(f"{where}: {exc}") from None
+
+
+def _year_key(k: object, where: str) -> str:
+    if not isinstance(k, str) or not YEAR_RE.fullmatch(k) or int(k) == 0:
+        raise ValidationError(f"{where}: year key {k!r} must be a 4-digit year")
+    return k
+
+
+def _year_miles(v: object, where: str) -> dict[str, tuple[float, float]]:
+    if not isinstance(v, dict) or not v:
+        raise ValidationError(f"{where}: must be a non-empty table mapping year to [min, max]")
+    out: dict[str, tuple[float, float]] = {}
+    for k, bounds in v.items():
+        year = _year_key(k, where)
+        if not isinstance(bounds, list) or len(bounds) != 2:
+            raise ValidationError(f"{where}.{year}: must be a 2-element [min, max] list")
+        lo = _num(bounds[0], f"{where}.{year}[0]", allow_zero=True)
+        hi = _num(bounds[1], f"{where}.{year}[1]", allow_zero=True)
+        if lo > hi:
+            raise ValidationError(f"{where}.{year}: min ({lo}) must be <= max ({hi})")
+        out[year] = (lo, hi)
+    return out
+
+
+def _new_year_splits(v: object, where: str) -> int | dict[str, int]:
+    if isinstance(v, dict):
+        if not v:
+            raise ValidationError(f"{where}: must be a non-empty table or integer >= 0")
+        return {_year_key(k, where): _int(val, 0, f"{where}.{k}") for k, val in v.items()}
+    return _int(v, 0, where)
+
+
 CHECK_FIELDS = {
     "events": {
         "snapshot_accepted": _bool, "no_active": _bool,
@@ -176,6 +232,7 @@ CHECK_FIELDS = {
         "min_distance_miles": lambda v, w: _num(v, w, True),
         "max_distance_miles": lambda v, w: _num(v, w, True),
         "min_total_distance_miles": lambda v, w: _num(v, w, True),
+        "crosses_utc": _start_utc,
     },
     "sd": {
         "present": _norm_paths, "absent": _norm_paths,
@@ -183,6 +240,12 @@ CHECK_FIELDS = {
     },
     "oled": {"exists": _bool, "blank": _bool, "contains": _str, "not_contains": _str, "regex": _regex},
     "forbid": {"patterns": lambda v, w: _regex_list(v, w, True), "stream": _stream},
+    "viewer": {
+        "year_miles": _year_miles,
+        "shared_trips": lambda v, w: _int(v, 0, w),
+        "shares_match_total": _bool,
+        "new_year_splits": _new_year_splits,
+    },
 }
 
 
@@ -239,6 +302,14 @@ def _validate_step(raw: object, index: int, quit_seen: bool) -> tuple[dict[str, 
         if "patterns" not in out:
             raise ValidationError(f"{where} (forbid): missing required key 'patterns'")
         out.setdefault("stream", "serial")
+    if kind == "viewer":
+        if "year_miles" not in out:
+            raise ValidationError(f"{where} (viewer): missing required key 'year_miles'")
+        years = set(out["year_miles"])
+        if ("shared_trips" in out or out.get("shares_match_total")) and len(years) < 2:
+            raise ValidationError(f"{where} (viewer): 'shared_trips'/'shares_match_total' require at least two years")
+        if isinstance(out.get("new_year_splits"), dict) and not set(out["new_year_splits"]).issubset(years):
+            raise ValidationError(f"{where} (viewer): 'new_year_splits' years must be listed in 'year_miles'")
     return out, quit_seen
 
 
@@ -280,6 +351,8 @@ def load_scenario(path: Path, root: Path = ROOT) -> Scenario:
         slow=_bool(raw.get("slow", False), f"{path}: slow"), known_failure=known_failure.strip(),
         forbid_serial=_regex_list(raw.get("forbid_serial", []), f"{path}: forbid_serial"), steps=steps,
         defines=_defines(raw.get("defines", []), f"{path}: defines"),
+        start_utc=_start_utc(raw["start_utc"], f"{path}: start_utc") if "start_utc" in raw else None,
+        display_tz=_display_tz(raw["display_tz"], f"{path}: display_tz") if "display_tz" in raw else None,
     )
 
 
@@ -341,6 +414,21 @@ def check_events(state_dir: Path, step: dict[str, object], label: str) -> None:
         raise StepFailure(label, f"no active fault conditions (found active: {active})")
 
 
+def _gpx_trackpoint_times(gpx_path: Path) -> list[datetime]:
+    root = ET.fromstring(gpx_path.read_bytes())
+    times: list[datetime] = []
+    for elem in root.iter():
+        if elem.tag.rsplit("}", 1)[-1] != "trkpt":
+            continue
+        for child in elem:
+            if child.tag.rsplit("}", 1)[-1] == "time" and child.text and child.text.strip():
+                raw = child.text.strip().replace("Z", "+00:00")
+                dt = datetime.fromisoformat(raw)
+                times.append(dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc))
+                break
+    return times
+
+
 def check_trips(state_dir: Path, step: dict[str, object], label: str) -> None:
     data_dir, pairs = state_dir / "data", []
     if data_dir.is_dir():
@@ -370,6 +458,46 @@ def check_trips(state_dir: Path, step: dict[str, object], label: str) -> None:
         raise StepFailure(label, f"each trip distance_miles <= {step['max_distance_miles']} (found {dists})")
     if "min_total_distance_miles" in step and sum(dists) < step["min_total_distance_miles"]:
         raise StepFailure(label, f"total distance_miles >= {step['min_total_distance_miles']} (found {sum(dists):.3f})")
+    if "crosses_utc" in step:
+        if not pairs:
+            raise StepFailure(label, f"expected stored trip crossing {step['crosses_utc']}, found none")
+        cut_str = str(step["crosses_utc"])
+        cut = datetime.fromisoformat(cut_str[:-1] + "+00:00")
+        for gpx, _, _ in pairs:
+            try:
+                times = _gpx_trackpoint_times(gpx)
+            except (OSError, ET.ParseError, ValueError) as exc:
+                raise StepFailure(label, f"cannot parse GPX times in {gpx.name}: {exc}") from None
+            if not times or not (min(times) < cut < max(times)):
+                span = f"{min(times).isoformat()}..{max(times).isoformat()}" if times else "no timed trackpoints"
+                raise StepFailure(label, f"{gpx.name} GPX times do not cross {cut_str} ({span})")
+
+
+def check_viewer(state_dir: Path, step: dict[str, object], label: str, *,
+                 tracker_dir: Path | None = None, server_python: Path | None = None) -> None:
+    run_json = state_dir / "run.json"
+    display_tz = "UTC"
+    if run_json.is_file():
+        try:
+            display_tz = viewer_sim.validate_display_tz(
+                json.loads(run_json.read_text(encoding="utf-8")).get("display_tz", "UTC")
+            )
+        except (OSError, ValueError) as exc:
+            raise StepFailure(label, f"cannot read display_tz from {run_json}: {exc}") from None
+    resolved_tracker = (
+        tracker_dir if tracker_dir is not None
+        else Path(os.environ.get("TRACKER_DIR", ROOT.parent / "esp32-gps-mileage-tracker"))
+    ).expanduser().resolve()
+    resolved_python = Path(os.path.abspath((
+        server_python if server_python is not None
+        else Path(os.environ.get("SERVER_PYTHON", Path.home() / "venv-mileage/bin/python"))
+    ).expanduser()))
+    years = sorted(step["year_miles"])
+    try:
+        report = viewer_sim.run_viewer_query(state_dir, resolved_tracker, resolved_python, years, display_tz)
+        viewer_sim.evaluate_viewer_report(report, step)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        raise StepFailure(label, str(exc)) from None
 
 
 def check_sd(state_dir: Path, step: dict[str, object], label: str) -> None:
@@ -625,8 +753,8 @@ class RunnerDriver:
 
 
 def build_runner_command(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None = None,
-                         tracker_dir: Path | None = None, fresh: bool = True,
-                         defines: list[str] | tuple[str, ...] = ()) -> list[str]:
+                         tracker_dir: Path | None = None, server_python: Path | None = None,
+                         fresh: bool = True, defines: list[str] | tuple[str, ...] = ()) -> list[str]:
     cmd = [sys.executable, "-u", str(runner_script or (root / "esp-emu/run.py")),
            "--board", sc.board]
     if fresh:
@@ -636,21 +764,34 @@ def build_runner_command(sc: Scenario, *, root: Path = ROOT, runner_script: Path
         cmd.append("--board-sim")
     if sc.fast:
         cmd.append("--fast")
+    if fresh and sc.start_utc:
+        cmd += ["--start-utc", sc.start_utc]
+    if fresh and sc.display_tz:
+        cmd += ["--display-tz", sc.display_tz]
     for define in defines:
         cmd += ["--define", define]
     if tracker_dir is not None:
         cmd += ["--tracker-dir", str(tracker_dir)]
+    if server_python is not None:
+        cmd += ["--server-python", str(server_python)]
     return cmd
 
 
 def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None = None,
-                 tracker_dir: Path | None = None, driver_factory=RunnerDriver) -> RunResult:
+                 tracker_dir: Path | None = None, server_python: Path | None = None,
+                 driver_factory=RunnerDriver) -> RunResult:
     state_dir = root / "state" / sc.board
     cmd = build_runner_command(sc, root=root, runner_script=runner_script, tracker_dir=tracker_dir,
-                               fresh=True, defines=sc.defines)
+                               server_python=server_python, fresh=True, defines=sc.defines)
     driver, started, failure = driver_factory(cmd, root), time.monotonic(), None
     prior_streams: dict[str, list[str]] = {s: [] for s in STREAMS}
-    checkers = {"events": check_events, "trips": check_trips, "sd": check_sd, "oled": check_oled}
+    checkers = {
+        "events": check_events,
+        "trips": check_trips,
+        "sd": check_sd,
+        "oled": check_oled,
+        "viewer": lambda st, sp, lbl: check_viewer(st, sp, lbl, tracker_dir=tracker_dir, server_python=server_python),
+    }
     try:
         driver.start()
         driver.wait_ready(sc.build_timeout)
@@ -679,7 +820,7 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
                     prior_streams[stream_name].extend(driver.by_stream[stream_name])
                 restart_cmd = build_runner_command(
                     sc, root=root, runner_script=runner_script, tracker_dir=tracker_dir,
-                    fresh=False, defines=step["defines"],
+                    server_python=server_python, fresh=False, defines=step["defines"],
                 )
                 driver = driver_factory(restart_cmd, root)
                 wait_started = time.monotonic()
@@ -742,6 +883,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--slow", action="store_true", help="Include slow scenarios with --all")
     parser.add_argument("--scenarios-dir", type=Path, default=ROOT / "scenarios")
     parser.add_argument("--tracker-dir", type=Path, default=None)
+    parser.add_argument("--server-python", type=Path, default=None, help="Override path to server venv Python")
     parser.add_argument("--runner", type=Path, default=None, help="Override path to esp-emu/run.py")
     parser.add_argument("--validate-only", action="store_true", help="Validate scenario files without running")
     args = parser.parse_args(argv)
@@ -758,7 +900,8 @@ def main(argv: list[str] | None = None) -> int:
     install_signal_handlers()
     failed = False
     for sc in selected:
-        result = run_scenario(sc, root=ROOT, runner_script=args.runner, tracker_dir=args.tracker_dir)
+        result = run_scenario(sc, root=ROOT, runner_script=args.runner,
+                              tracker_dir=args.tracker_dir, server_python=args.server_python)
         print(format_result(result), flush=True)
         if result.status == "FAIL":
             failed = True

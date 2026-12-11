@@ -1,0 +1,25 @@
+name = "new_year_utc"
+description = "Single 2-mile drive across 2025-12-31 -> 2026-01-01 in UTC; viewer splits ~1 mi into each year."
+route = "routes/new_year_drive.route"
+board_sim = true
+start_utc = "2025-12-31T23:57:27Z"
+display_tz = "UTC"
+timeout = 300
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:", "Trip split at"]
+
+# 2.0 mi at 30 mph centered on 00:00:00 UTC (~1.0 mi per year).
+# Arming starts above 5 mph (~1.3 m into accel) and buffers the 10 s confirm window;
+# +-0.15 mi per year covers 1 Hz alignment, boot/reset timing and simulated GPS jitter.
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'GPS configured on attempt' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 240 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)' },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server" },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 1.8, max_distance_miles = 2.2, crosses_utc = "2026-01-01T00:00:00Z" },
+  { check = "viewer", year_miles = { "2025" = [0.85, 1.15], "2026" = [0.85, 1.15] }, shared_trips = 1, shares_match_total = true, new_year_splits = 1 },
+  { check = "events", snapshot_accepted = true, no_active = true },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]
