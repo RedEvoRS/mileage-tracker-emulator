@@ -41,7 +41,7 @@ class SoakHelperTests(unittest.TestCase):
         worker._cmd = lambda driver, text, **kw: commands.append(text) or (
             "ok sd out (card will stay out at next boot)" if text == "sd out" else "ok")
         worker._boot_from_stopped = lambda *a: None
-        worker._sleep_emu = lambda *a: 1.208
+        worker._sleep_emu = lambda driver, seconds: commands.append(f"delay {seconds}") or seconds
         worker._emu_time = lambda *a: self.fail("must not query GPS after PMU stopped")
         worker._drain_findings = lambda driver: []
         spec = soak.CycleSpec(4147441205, "s", "shutdown_seal", 1.208, variant="ii", absent_s=9.178)
@@ -51,6 +51,8 @@ class SoakHelperTests(unittest.TestCase):
         self.assertFalse(worker.injection["injected_while_running"])
         self.assertIn("phase_missed", worker.injection)
         self.assertEqual(commands[-1], "sd in")
+        self.assertLess(commands.index("usb off"), commands.index("delay 2"))
+        self.assertLess(commands.index("delay 2"), commands.index("power long"))
 
     def test_fat_diff_distinguishes_entry_updates_from_invalid_writes(self):
         with tempfile.TemporaryDirectory() as tmp:

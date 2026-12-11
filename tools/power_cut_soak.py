@@ -383,6 +383,9 @@ class SoakWorker:
                 wait_any(driver, [("ack", "server", RE_EVENTS_200)], 60, "s_ack")
             else:
                 self._cmd(driver, "usb off")
+                # Give the VBUS interrupt batch time to clear before injecting
+                # a long-press IRQ; a physical hold also takes time to mature.
+                self._sleep_emu(driver, 2)
                 self._cmd(driver, "power long")
                 wait_any(driver, [("seal", "serial", RE_PREP_POWEROFF)], 45, "s_shutdown")
         try:
@@ -462,6 +465,7 @@ class SoakWorker:
             report = fatcheck.check_image(self.sd_path)
         self.injection["e4008_persisted"] = any(
             "E4008" in o["active_codes"] or "E4008" in o["current_boot_codes"] for o in followups)
+        self.injection["e4008_followup_complete"] = len(followups) == 2 and not any(f["stop"] for f in findings)
         return stopped_by, findings, report
 
     def _log(self, msg: str) -> None:
