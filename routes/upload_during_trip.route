@@ -1,0 +1,12 @@
+# Synthetic two-trip route for upload_during_trip.
+# Whole-degree origin only; heading west keeps 3-digit negative longitude (~118.5 B/pt).
+# Trip 1 (~19 min driving + 5 min cooldown) builds a large queued GPX while the server is down.
+# The 350 s park lets trip 1 finalize and fail its first upload attempt before trip 2 starts.
+# Trip 2 (~5 min driving) stays active well past trip 1's upload before parking to finalize.
+origin 45 -100 260
+
+park 20
+drive 270 18km 35
+park 350
+drive 90 4km 30
+park 1

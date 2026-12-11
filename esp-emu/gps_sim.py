@@ -279,7 +279,8 @@ def status_reply(model, world):
     elapsed_ms = max(0, (world.utc_ns - world.route_start_ns) // 1_000_000)
     duration_ms = int(model.lib.gps_duration_ms(model.handle))
     distance_m = float(model.lib.gps_distance_m(model.handle))
-    payload = dict(elapsed_ms=elapsed_ms, duration_ms=duration_ms, distance_m=round(distance_m, 1))
+    payload = dict(elapsed_ms=elapsed_ms, duration_ms=duration_ms,
+                   distance_m=round(distance_m, 1), world_utc=utc_text(world.utc_ns))
     return "ok " + json.dumps(payload, separators=(",", ":"))
 
 

@@ -281,9 +281,11 @@ CHECK_FIELDS = {
         "max_distance_miles": lambda v, w: _num(v, w, True),
         "min_total_distance_miles": lambda v, w: _num(v, w, True),
         "crosses_utc": _start_utc,
+        "crosses_ref": _ref_name,
         "end_ref": _ref_name,
         "end_max_lag_seconds": lambda v, w: _num(v, w, True),
         "end_max_lead_seconds": lambda v, w: _num(v, w, True),
+        "max_point_gap_seconds": lambda v, w: _num(v, w),
         "trip_index": lambda v, w: _int(v, 0, w),
     },
     "sd": {
@@ -310,14 +312,17 @@ def _validate_step(raw: object, index: int, quit_seen: bool) -> tuple[dict[str, 
         raise ValidationError(f"{where}: must set exactly one of do, wait, sleep, check, restart")
     action = found[0]
     if action == "do":
-        _check_keys(raw, {"do", "expect", "match", "timeout"}, where)
+        _check_keys(raw, {"do", "expect", "match", "timeout", "capture_utc"}, where)
         if quit_seen:
             raise ValidationError(f"{where}: cannot run 'do' after 'do = \"quit\"'")
         cmd = _str(raw["do"], f"{where}.do").strip()
         is_quit = cmd.lower() == "quit"
+        if is_quit and "capture_utc" in raw:
+            raise ValidationError(f"{where}: 'capture_utc' cannot be used with 'do = \"quit\"'")
         return {"action": "do", "do": cmd, "expect": _str(raw.get("expect", "ok"), f"{where}.expect"),
                 "match": _regex(raw["match"], f"{where}.match") if "match" in raw else None,
-                "timeout": _num(raw.get("timeout", 30.0), f"{where}.timeout"), "is_quit": is_quit}, is_quit
+                "timeout": _num(raw.get("timeout", 30.0), f"{where}.timeout"), "is_quit": is_quit,
+                "capture_utc": _ref_name(raw["capture_utc"], f"{where}.capture_utc") if "capture_utc" in raw else None}, is_quit
     if action == "wait":
         _check_keys(raw, {"wait", "stream", "timeout", "count", "capture_utc"}, where)
         if quit_seen:
@@ -354,8 +359,11 @@ def _validate_step(raw: object, index: int, quit_seen: bool) -> tuple[dict[str, 
             raise ValidationError(f"{where} (events): 'within' polls the running board, so it must come before do = \"quit\"")
         if len(raw) == 2:
             raise ValidationError(f"{where} (events): 'within' needs at least one assertion")
-    if kind == "trips" and any(k in out for k in ("end_max_lag_seconds", "end_max_lead_seconds", "trip_index")) and "end_ref" not in out:
-        raise ValidationError(f"{where} (trips): 'end_max_lag_seconds'/'end_max_lead_seconds'/'trip_index' require 'end_ref'")
+    if kind == "trips":
+        if any(k in out for k in ("end_max_lag_seconds", "end_max_lead_seconds")) and "end_ref" not in out:
+            raise ValidationError(f"{where} (trips): 'end_max_lag_seconds'/'end_max_lead_seconds' require 'end_ref'")
+        if "trip_index" in out and not any(k in out for k in ("end_ref", "crosses_ref", "max_point_gap_seconds")):
+            raise ValidationError(f"{where} (trips): 'trip_index' requires 'end_ref', 'crosses_ref' or 'max_point_gap_seconds'")
     if kind == "sd" and ("file" in out) != ("contains" in out or "regex" in out):
         raise ValidationError(f"{where} (sd): 'file' must be paired with 'contains' and/or 'regex'")
     if kind == "forbid":
@@ -400,11 +408,12 @@ def load_scenario(path: Path, root: Path = ROOT) -> Scenario:
     for idx, item in enumerate(raw_steps, 1):
         try:
             parsed, quit_seen = _validate_step(item, idx, quit_seen)
-            if parsed["action"] == "wait" and parsed.get("capture_utc"):
+            if parsed["action"] in ("wait", "do") and parsed.get("capture_utc"):
                 captured.add(str(parsed["capture_utc"]))
-            if parsed["action"] == "check" and parsed["check"] == "trips" and "end_ref" in parsed:
-                if parsed["end_ref"] not in captured:
-                    raise ValidationError(f"step {idx} (trips): end_ref {parsed['end_ref']!r} not captured by an earlier wait step")
+            if parsed["action"] == "check" and parsed["check"] == "trips":
+                for ref_key in ("end_ref", "crosses_ref"):
+                    if ref_key in parsed and parsed[ref_key] not in captured:
+                        raise ValidationError(f"step {idx} (trips): {ref_key} {parsed[ref_key]!r} not captured by an earlier wait/do step")
         except ValidationError as exc:
             raise ValidationError(f"{path}: {exc}") from None
         steps.append(parsed)
@@ -581,6 +590,49 @@ def check_trips(state_dir: Path, step: dict[str, object], label: str, *,
             if not times or not (min(times) < cut < max(times)):
                 span = f"{min(times).isoformat()}..{max(times).isoformat()}" if times else "no timed trackpoints"
                 raise StepFailure(label, f"{gpx.name} GPX times do not cross {cut_str} ({span})")
+    if "crosses_ref" in step:
+        ref_name = str(step["crosses_ref"])
+        ref_dt = (captured_utc or {}).get(ref_name)
+        if ref_dt is None:
+            raise StepFailure(label, f"captured UTC reference {ref_name!r} is missing")
+        trip_idx = int(step.get("trip_index", 0))
+        if trip_idx >= len(pairs):
+            raise StepFailure(label, f"trip_index {trip_idx} out of range (found {len(pairs)} trip(s))")
+        gpx = pairs[trip_idx][0]
+        try:
+            times = _gpx_trackpoint_times(gpx)
+        except (OSError, ET.ParseError, ValueError) as exc:
+            raise StepFailure(label, f"cannot parse GPX times in {gpx.name}: {exc}") from None
+        if not times or not (min(times) < ref_dt < max(times)):
+            span = f"{min(times).isoformat()}..{max(times).isoformat()}" if times else "no timed trackpoints"
+            raise StepFailure(label, f"{gpx.name} GPX times do not cross {ref_name}={ref_dt.isoformat()} ({span})")
+    if "max_point_gap_seconds" in step:
+        limit = float(step["max_point_gap_seconds"])
+        if "trip_index" in step:
+            trip_idx = int(step["trip_index"])
+            if trip_idx >= len(pairs):
+                raise StepFailure(label, f"trip_index {trip_idx} out of range (found {len(pairs)} trip(s))")
+            targets = [pairs[trip_idx][0]]
+        else:
+            if not pairs:
+                raise StepFailure(label, "expected stored trip(s) for max_point_gap_seconds check, found none")
+            targets = [p[0] for p in pairs]
+        for gpx in targets:
+            try:
+                times = _gpx_trackpoint_times(gpx)
+            except (OSError, ET.ParseError, ValueError) as exc:
+                raise StepFailure(label, f"cannot parse GPX times in {gpx.name}: {exc}") from None
+            if len(times) < 2:
+                raise StepFailure(label, f"{gpx.name} has fewer than 2 timed trackpoints (found {len(times)})")
+            if any(t2 <= t1 for t1, t2 in zip(times[:-1], times[1:], strict=True)):
+                raise StepFailure(label, f"{gpx.name} trackpoint times must be strictly increasing")
+            worst_gap, (a, b) = max(
+                (((t2 - t1).total_seconds(), (t1, t2)) for t1, t2 in zip(times[:-1], times[1:], strict=True)),
+                key=lambda item: item[0],
+            )
+            if worst_gap > limit:
+                raise StepFailure(label, f"{gpx.name} trackpoint gap {worst_gap:.2f}s exceeds max {limit:g}s "
+                                         f"({a.isoformat()} -> {b.isoformat()})")
     if "end_ref" in step:
         ref_name = str(step["end_ref"])
         ref_dt = (captured_utc or {}).get(ref_name)
@@ -939,8 +991,13 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
                      (f"step {idx}: restart ({', '.join(step['defines'])})" if step["defines"] else f"step {idx}: restart")
                      if action == "restart" else f"step {idx}: check {step['check']}")
             if action == "do":
-                driver.send_command(str(step["do"]), str(step["expect"]), step["match"],
-                                    float(step["timeout"]), deadline, label, is_quit=bool(step["is_quit"]))
+                reply = driver.send_command(str(step["do"]), str(step["expect"]), step["match"],
+                                            float(step["timeout"]), deadline, label, is_quit=bool(step["is_quit"]))
+                if step.get("capture_utc"):
+                    found_ts = ISO_UTC_RE.search(reply)
+                    if not found_ts:
+                        raise StepFailure(label, f"no ISO-8601 UTC timestamp in control reply: {reply!r}", stream="control")
+                    captured_utc[str(step["capture_utc"])] = _parse_iso_utc(found_ts.group(0))
             elif action == "wait":
                 matches = driver.wait_pattern(str(step["stream"]), step["pattern"], int(step["count"]),
                                               float(step["timeout"]), deadline, label)
