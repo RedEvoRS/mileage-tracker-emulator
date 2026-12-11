@@ -353,6 +353,13 @@ class FaultControlTests(unittest.TestCase):
         self.assertEqual(ctl.gps_state["sky"], "on")
         self.assertEqual(len(self.calls), 3)
 
+    def test_gps_status_queries_only_while_running(self):
+        ctl = self.make_controller()
+        self.assertEqual(ctl.execute("gps status"), "ok")
+        self.assertEqual(self.calls[-1], ("gps", "status"))
+        self.running = False
+        self.assertEqual(ctl.execute("gps status"), "error chip is powered off")
+
     def test_reset_power_cut_board_passthrough_and_errors(self):
         ctl = self.make_controller(has_board=True)
         self.assertEqual(ctl.execute("reset"), "ok soft reset")

@@ -471,6 +471,28 @@ board stops immediately and copies `sd.img`, the pre-cycle `sd_prev.img`, logs,
 `events.db`, serial tail, and FAT0/FAT1 sector 0 hex dumps into
 `state/soak-failures/<timestamp>_<board>_c<cycle>_s<seed>/`.
 
+Use `--only-type s` for mounted-card removal and reinsertion. It chooses a
+GPX append, upload/delete, diagnostics acknowledgment, boot mount window, or
+shutdown seal, then one of five seeded variants: keep running, soft reset,
+power cut after reinsertion, power cut while absent and insert while off, or
+a quick reseat. The requested absence is 0–30 emulated seconds (0.01–0.2 for
+the reseat); `gps status` measures the GPS model's actual elapsed time.
+Control latency can extend the interval, so inspect `injection` in the record
+before treating a reseat as achieved within one second. A PMU shutdown during
+absence is recorded separately. A recovery boot and acknowledgment are checked
+before the cycle record is appended.
+
+For a campaign, pass `--arm C --firmware v1.07 --run-id <run>` together with
+`--records-jsonl <results>/records.jsonl --summary-json <results>/summary-<run>.json
+--failure-root <results>/failures`. Records append after each cycle, including
+driver failures. Failure bundles contain at most 20 full image pairs per
+failure directory; later bundles retain the report, FAT sector dumps and serial
+tail. Each record includes FAT-sector differences and `signature_782()` results:
+the fraction of zero sectors before the data area, invalid matching FAT heads,
+ack CRC checks with original and restored headers, and the `/diag` listing.
+These observations describe the emulator's completed sector writes. They do
+not model connector bounce, torn writes or card controller power-loss behavior.
+
 ## Checks
 
 These need no emulator and no board. Run them from this repository before

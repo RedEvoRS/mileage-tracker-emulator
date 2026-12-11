@@ -13,9 +13,11 @@ import argparse
 from array import array
 from dataclasses import dataclass, field
 import json
+import mmap
 from pathlib import Path
 import struct
 import sys
+import zlib
 
 SECTOR, FAT_MASK, EOC, BAD_CLUSTER, FIRST_RESERVED = 512, 0x0FFFFFFF, 0x0FFFFFF8, 0x0FFFFFF7, 0x0FFFFFF0
 FSINFO_SIGS = (0x41615252, 0x61417272, 0xAA550000)
@@ -346,6 +348,77 @@ def format_report(report: FatCheckReport, *, dump_fat0: bool = False) -> str:
                 lines.append(f"  {label} sector 0:")
                 lines.extend("    " + ln for ln in hex_dump(sec).splitlines())
     return "\n".join(lines)
+
+
+def signature_782(path: str | Path) -> dict[str, object]:
+    """Recognize the wiped-FAT/ack signature independently of consistency status.
+
+    Directory reads include the first cluster even when its FAT entry is zero,
+    because that is precisely the damage being investigated. Never repair it.
+    """
+    result = dict(fat_region_zeroed=0.0, fat0_overwritten_both=False,
+                  ack_record_in_fat=False, diag_single_ack_cluster0=False, full_match=False)
+    with Path(path).open("rb") as f:
+        found = _find_boot_lba(f, Path(path).stat().st_size)
+        if found is None:
+            return {**result, "error": "invalid BPB"}
+        start, boot = found
+        spc, reserved, fats = boot[13], struct.unpack_from("<H", boot, 14)[0], boot[16]
+        fat_sz, root = struct.unpack_from("<I", boot, 36)[0], struct.unpack_from("<I", boot, 44)[0]
+        data = start + reserved + fats * fat_sz
+        fat_lbas = [start + reserved + i * fat_sz for i in range(fats)]
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as raw:
+            if fats < 2 or not fat_sz or data * SECTOR >= len(raw):
+                return {**result, "error": "invalid FAT geometry"}
+            sectors = [raw[lba * SECTOR:(lba + 1) * SECTOR] for lba in fat_lbas[:2]]
+            indices = [lba for lba in range(start + 9, data) if lba not in fat_lbas]
+            zero = bytes(SECTOR)
+            result["fat_region_zeroed"] = (
+                sum(raw[lba * SECTOR:(lba + 1) * SECTOR] == zero for lba in indices) / len(indices)
+                if indices else 0.0)
+            expected = 0x0FFFFF00 | boot[21]
+            result["fat0_overwritten_both"] = (
+                sectors[0] == sectors[1]
+                and all(struct.unpack_from("<I", s)[0] & FAT_MASK != expected for s in sectors))
+            ack_checks = []
+            for sector in sectors:
+                stored = struct.unpack_from("<I", sector, 76)[0]
+                as_is = sector[:4] == b"ELG2" and zlib.crc32(sector[:76]) == stored
+                restored = zlib.crc32(b"ELG2" + bytes(4) + sector[8:76]) == stored
+                ack_checks.append(dict(as_is=as_is, restored_header=restored))
+            result["ack_crc"] = ack_checks
+            result["ack_record_in_fat"] = all(c["as_is"] or c["restored_header"] for c in ack_checks)
+
+            def entries(cluster):
+                seen, found_entries = set(), []
+                while 2 <= cluster < (len(raw) // SECTOR - data) // spc + 2 and cluster not in seen:
+                    seen.add(cluster)
+                    offset = (data + (cluster - 2) * spc) * SECTOR
+                    for pos in range(offset, offset + spc * SECTOR, 32):
+                        e = raw[pos:pos + 32]
+                        if not e or e[0] == 0:
+                            return found_entries
+                        if e[0] != 0xE5 and e[11] != 0x0F and not e[11] & 8:
+                            found_entries.append(dict(name=_short_name(e), directory=bool(e[11] & 16),
+                                cluster=(struct.unpack_from("<H", e, 20)[0] << 16)
+                                        | struct.unpack_from("<H", e, 26)[0],
+                                size=struct.unpack_from("<I", e, 28)[0]))
+                    fat_offset = fat_lbas[0] * SECTOR + cluster * 4
+                    if fat_offset + 4 > (fat_lbas[0] + fat_sz) * SECTOR:
+                        break
+                    cluster = struct.unpack_from("<I", raw, fat_offset)[0] & FAT_MASK
+                return found_entries
+
+            diag = next((e for e in entries(root) if e["name"].upper() == "DIAG" and e["directory"]), None)
+            listing = entries(diag["cluster"]) if diag else []
+            result["diag_entries"] = listing
+            result["diag_single_ack_cluster0"] = (
+                len(listing) == 1 and listing[0]["name"].upper().startswith("ACK-")
+                and not listing[0]["directory"] and listing[0]["cluster"] == 0 and listing[0]["size"] == 0)
+            result["full_match"] = (result["fat_region_zeroed"] == 1.0
+                and result["fat0_overwritten_both"] and result["ack_record_in_fat"]
+                and result["diag_single_ack_cluster0"])
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:

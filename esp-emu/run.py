@@ -702,6 +702,10 @@ class Controller:
                 self.sd_inserted = True
                 return "ok sd in (firmware remounts on reboot)"
             return "error usage: sd out | sd in"
+        if words == ["gps", "status"]:
+            if not self._emu_running():
+                return "error chip is powered off"
+            return self._gps_control("status")
         if head == "wifi":
             if len(words) == 2 and words[1] in ("off", "on"):
                 want_on = words[1] == "on"

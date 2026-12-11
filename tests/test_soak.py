@@ -3,9 +3,13 @@
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+import struct
 import sys
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tools") not in sys.path:
@@ -15,6 +19,73 @@ import power_cut_soak as soak  # noqa: E402
 
 
 class SoakHelperTests(unittest.TestCase):
+    def test_fat_diff_distinguishes_entry_updates_from_invalid_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            previous, current = Path(tmp) / "old.img", Path(tmp) / "new.img"
+            raw = bytearray(1536)
+            for base in (512, 1024):
+                struct.pack_into("<III", raw, base, 0x0FFFFFF8, 0x0FFFFFFF, 0x0FFFFFFF)
+            previous.write_bytes(raw)
+            struct.pack_into("<I", raw, 512 + 3 * 4, 0x0FFFFFFF)
+            current.write_bytes(raw)
+            rep = soak.fatcheck.FatCheckReport(str(current), bpb=dict(
+                start_lba=0, reserved=1, num_fats=2, fat_sz=1, clusters=100, media=0xF8))
+            diff = soak.fat_write_diff(previous, current, rep)
+            self.assertEqual(diff["changed_sectors"], [1])
+            self.assertEqual(diff["invalid_updates"], [])
+            struct.pack_into("<I", raw, 512, 0)
+            current.write_bytes(raw)
+            diff = soak.fat_write_diff(previous, current, rep)
+            self.assertEqual(diff["invalid_updates"][0]["cluster"], 0)
+            self.assertEqual(diff["invalid_sector_dumps"][0]["lba"], 1)
+
+    def test_hotswap_planning_covers_all_variants_and_phases(self):
+        specs = [soak.plan_cycle(seed, {"s": 1}) for seed in range(300)]
+        self.assertEqual({s.variant for s in specs}, {"i", "ii", "iii", "iv", "v"})
+        self.assertEqual({s.submode for s in specs},
+                         {"gpx_append", "upload_delete", "ack_write", "boot_mount", "shutdown_seal"})
+        self.assertTrue(all(0 <= s.absent_s <= (0.2 if s.variant == "v" else 30) for s in specs))
+        self.assertEqual(specs[42], soak.plan_cycle(42, {"s": 1}))
+
+    def test_hotswap_order_for_all_variants(self):
+        for variant in ("i", "ii", "iii", "iv", "v"):
+            with self.subTest(variant=variant):
+                worker = soak.SoakWorker("unit", 1, 1, {"s": 1}, SimpleNamespace(),
+                                         threading.Event(), threading.Lock())
+                commands, delays = [], []
+                worker._cmd = lambda driver, text, commands=commands, **kw: commands.append(text) or "ok"
+                worker._boot_from_stopped = lambda *a: None
+                worker._sleep_emu = lambda driver, seconds, delays=delays: delays.append(seconds) or seconds
+                worker._emu_time = lambda driver: 1.0
+                worker._drain_findings = lambda driver: []
+                spec = soak.CycleSpec(1, "s", "gpx_append", 0.2, variant=variant, absent_s=0.1)
+                with patch.object(soak, "wait_any"):
+                    stopped, _ = worker._run_hotswap(SimpleNamespace(events=[]), spec, "cut_hold")
+                self.assertEqual(stopped, "cut_hold")
+                self.assertIn("sd out", commands)
+                self.assertIn("sd in", commands)
+                self.assertLess(commands.index("sd out"), commands.index("sd in"))
+                if variant == "iv":
+                    self.assertLess(commands.index("power cut hold"), commands.index("sd in"))
+                else:
+                    self.assertGreater(commands.index("power cut hold"), commands.index("sd in"))
+                self.assertEqual("reset" in commands, variant == "ii")
+                self.assertEqual(15 in delays, variant in ("i", "v"))
+
+    def test_jsonl_is_appended_per_completed_cycle(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(arm="C", firmware="v1.07", run_id="unit",
+                                   records_jsonl=Path(tmp) / "records.jsonl")
+            worker = soak.SoakWorker("unit", 1, 1, {"s": 1}, args, threading.Event(), threading.Lock())
+            rec = soak.CycleRecord("unit", 1, 1, 10, "s", "gpx_append", 0.2, None, "ok")
+            worker._append_record(rec)
+            worker._append_record(rec)
+            rows = [json.loads(line) for line in args.records_jsonl.read_text().splitlines()]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["event"], "sd_out_in")
+            self.assertEqual(rows[0]["firmware"], "v1.07")
+
     def test_parse_weights_and_plan_cycle_are_deterministic(self):
         weights = soak.parse_weights("a=10, c=20, g=5")
         self.assertEqual(weights["a"], 10.0)
