@@ -111,7 +111,9 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(model.settings["sky"], 2)
         gps.apply_command(model, "SKY WORST", (540, BASE))
         self.assertEqual(model.settings["sky"], 3)
-        self.assertEqual(model.apply.call_count, 7)
+        gps.apply_command(model, "sky urban", (540, BASE))
+        self.assertEqual(model.settings["sky"], 4)
+        self.assertEqual(model.apply.call_count, 8)
         for bad in ("", "sky", "sky maybe", "power off", "ack nak", "sky on extra", "antenna weak"):
             with self.assertRaises(ValueError):
                 gps.apply_command(model, bad, (600, BASE))
@@ -247,7 +249,7 @@ class BridgeTests(unittest.TestCase):
         self.assertIn(ubx(5, 1, b"\x06\x8a"), recovered)
         self.assertIn(b",A,", recovered)
         t = 9000
-        for mode in ("weak", "worst"):
+        for mode in ("weak", "worst", "urban"):
             gps.apply_command(self.model, f"sky {mode}", (t, BASE + t))
             degraded = self.drain(t + 25, t + 4000)
             self.assertIn(b",A,", degraded)

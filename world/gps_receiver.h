@@ -16,13 +16,13 @@ namespace emu {
 
 struct WorldClock { uint64_t monoMs; int64_t utcMs; }; // monoMs = sketch millis() since boot; utcMs = world UTC (Unix epoch ms)
 enum class GpsAckMode { Ack, Nak, Silent };
-enum class GpsSkyQuality { Clear = 0, Weak = 1, Worst = 2 };
+enum class GpsSkyQuality { Clear = 0, Weak = 1, Worst = 2, Urban = 3 };
 
 struct GpsSettings {
     bool powered = true;          // ALDO4 at 3.3 V and GPS_EN high
     bool antennaConnected = true;
     bool skyVisible = true;       // false = no fix (garage/tunnel)
-    GpsSkyQuality skyQuality = GpsSkyQuality::Clear; // Weak/Worst = noisy multipath fix under concrete
+    GpsSkyQuality skyQuality = GpsSkyQuality::Clear; // Degraded modes retain a valid, noisy fix
     GpsAckMode ackMode = GpsAckMode::Ack;
     uint32_t timeToFixMs = 2000;  // hot start ~2 s; cold start ~33 s
 };
