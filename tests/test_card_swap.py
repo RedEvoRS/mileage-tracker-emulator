@@ -82,6 +82,32 @@ class BootSectorGuardTests(unittest.TestCase):
         self.assertEqual(len(events), 2)
         self.assertTrue(all(e["repaired"] for e in events))
 
+    def test_zero_write_right_after_a_repair_is_repaired_again(self):
+        # The card model has been seen writing zeros twice, a millisecond apart.
+        before = self.image.read_bytes()
+        guard, _ = self.guard(on_sleep=lambda n: n == 5 and self.poke(bytes(512)))
+        real_write = guard._write
+        pokes = []
+
+        def write_then_zero_again(data):
+            real_write(data)
+            if not pokes:
+                pokes.append(1)
+                self.poke(bytes(512))
+        guard._write = write_then_zero_again
+        events = self.run_window(guard)
+        self.assertEqual(self.image.read_bytes(), before)
+        self.assertEqual([(e["kind"], e["repaired"]) for e in events], [("boot_sector_zeroed", True)] * 2)
+
+    def test_zero_write_in_the_last_moment_is_still_repaired(self):
+        before = self.image.read_bytes()
+        guard, fake = self.guard(window_s=0.05, poll_s=0.01)
+        sleeps = []
+        fake.on_sleep = lambda n: (sleeps.append(n), n == 5 and self.poke(bytes(512)))
+        events = self.run_window(guard)
+        self.assertEqual(self.image.read_bytes(), before)
+        self.assertEqual(len(events), 1)
+
     def test_other_changes_are_reported_once_and_left_alone(self):
         other = b"\x00" * 100 + b"formatted by someone else" + b"\x00" * 387
         guard, _ = self.guard(on_sleep=lambda n: n == 3 and self.poke(other))

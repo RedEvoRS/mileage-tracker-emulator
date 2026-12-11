@@ -49,9 +49,12 @@ class CrosscheckTests(unittest.TestCase):
         stray = crosscheck.unmatched_writes([write(32), write(0, zero=True), write(2088), write(2089)], blocks)
         self.assertEqual([w.lba for w in stray], [0])
         self.assertEqual(crosscheck.unmatched_writes([write(32), write(2089)], blocks), [])
-        far = [crosscheck.WireBlock(i, 24, i) for i in range(1, 100)] + [crosscheck.WireBlock(500, 24, 100)]
-        self.assertEqual([w.lba for w in crosscheck.unmatched_writes([write(500)], far)], [500])
-
+        # A lost serial line leaves one write unexplained, not every write after it.
+        many = [crosscheck.WireBlock(lba, 24, i) for i, lba in enumerate(range(100, 200), 1)]
+        writes = [write(lba) for lba in range(100, 200)] + [write(150)]
+        self.assertEqual([w.lba for w in crosscheck.unmatched_writes(writes, many)], [150])
+        missing = many[:20] + many[21:]
+        self.assertEqual([w.lba for w in crosscheck.unmatched_writes([write(lba) for lba in range(100, 200)], missing)], [120])
 
 class PatchTests(unittest.TestCase):
     CORE = (

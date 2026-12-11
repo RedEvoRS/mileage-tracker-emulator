@@ -125,24 +125,33 @@ class BootSectorGuard:
         start = self._clock()
         deadline = start + self.window_s
         while not cancel.is_set() and self._clock() < deadline:
-            try:
-                current = self._read()
-            except OSError:
-                current = reference
-            if current != reference:
-                repaired = self._handle(reference, current, round((self._clock() - start) * 1000, 1))
-                if not repaired:
-                    reference = current  # report each different state once
+            reference = self._check(reference, start)
             self._sleep(self.poll_s)
+        # The card model has been seen writing zeros twice a millisecond apart, so look once more
+        # after the last repair: sector 0 must not be left zeroed.
+        self._check(reference, start)
+
+    def _check(self, reference, start):
+        """Compare sector 0 with `reference`; returns the reference to keep using."""
+        try:
+            current = self._read()
+        except OSError:
+            return reference
+        if current == reference:
+            return reference
+        repaired = self._handle(reference, current, round((self._clock() - start) * 1000, 1))
+        # Keep the old boot sector as the reference only while it can be put back; a change that was
+        # left alone (or a failed restore) is reported once, then accepted so it is not repeated.
+        return reference if repaired else current
 
     def _handle(self, reference, current, after_ms):
-        """Record one change of sector 0 and repair it if it is the known zero write."""
+        """Record one change of sector 0 and put the old boot sector back if it was zeroed."""
         zeroed = current == ZERO_SECTOR and reference != ZERO_SECTOR
         repaired = False
         if zeroed:
             try:
                 self._write(reference)
-                repaired = self._read() == reference
+                repaired = True
             except OSError:
                 repaired = False
         self._record(dict(kind="boot_sector_zeroed" if zeroed else "boot_sector_changed",
