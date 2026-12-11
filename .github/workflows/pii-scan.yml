@@ -1,0 +1,49 @@
+name: PII scan
+
+# The only CI in this repo. The emulator itself and its tests run locally,
+# never here; this job only checks that nothing personal gets published.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new commit replaces an older run for the same PR; other events get their own group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pii-scan:
+    # The repo is public, so files, commit messages and author emails must
+    # carry nothing personal. PII_DENYLIST is a repo secret (one term per
+    # line: real name, personal email, street, SSID, ...). Without it the
+    # scanner can't check names, so the job fails instead of passing quietly.
+    # Pull requests from forks can't read secrets and fail here too; review
+    # those by hand.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Require the denylist
+        env:
+          PII_DENYLIST: ${{ secrets.PII_DENYLIST }}
+        run: |
+          if [ -z "$PII_DENYLIST" ]; then
+            echo "::error::The PII_DENYLIST secret is missing or empty, so names can't be checked."
+            exit 1
+          fi
+      - name: Scan files, and on a PR its commits, for personal info
+        env:
+          PII_DENYLIST: ${{ secrets.PII_DENYLIST }}
+          COMMITS: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || '' }}
+        run: python tools/check_pii.py ${COMMITS:+--commits "$COMMITS"}
