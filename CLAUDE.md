@@ -13,7 +13,8 @@ project to the tracker, in its own public repo.
   MAX-M10S GPS and the microSD card. It also runs a throwaway copy of the
   tracker's ingest server for uploads.
 - **Local only.** The emulator is never run in CI. Tests in this repo are run
-  by hand on a developer's PC.
+  by hand on a developer's PC. The only CI job is the personal-information
+  scan (`.github/workflows/pii-scan.yml`).
 - **Platform:** ESP-EMU is Linux/macOS only, so on Windows it runs in WSL2
   (Ubuntu). The firmware build can use Windows `arduino-cli`.
 - **Tracker checkout:** tools take the tracker repo's path as a setting. They
@@ -44,6 +45,11 @@ file names no issue numbers on purpose. File every finding as its own issue.
 - **Before every push:** run `python tools/check_pii.py --commits
   origin/main..HEAD` with the denylist in the `PII_DENYLIST` environment
   variable. Python must pass `ruff check` (rules F, E9 and B).
+- **`main` is protected.** Changes reach it only through a pull request; it
+  can't be force-pushed or deleted. The `pii-scan` check must pass on a branch
+  that is up to date with `main`. To bring a branch up to date, merge `main`
+  into it locally with `TZ=UTC` and push; GitHub's "Update branch" button makes
+  a merge commit that isn't dated in UTC, and the scan rejects it.
 - **Docs for newcomers:** assume a reader who knows ESP32 basics but not this
   project. No dated test-result blurbs in the README; evidence goes in issues
   and PRs.

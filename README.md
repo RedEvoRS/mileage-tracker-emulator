@@ -399,6 +399,12 @@ python3 -m ruff check --select F,E9,B esp-emu tests tools
 python3 tools/check_pii.py --commits origin/main..HEAD
 ```
 
+The last command is also the only check that runs on GitHub. The `pii-scan`
+workflow scans every pull request and every push to `main`, using the
+`PII_DENYLIST` repository secret for names and other personal terms. A pull
+request can't merge into `main` until it passes. Nothing else runs in CI: the
+emulator and its tests need a PC with WSL and the tracker checkout.
+
 `run_gps_tests.sh` needs the tracker checkout (`TRACKER_DIR`) and TinyGPSPlus
 (`TINYGPS_DIR`, default `~/Documents/Arduino/libraries/TinyGPSPlus/src`).
 `run_oled_tests.sh` needs U8g2 2.36.18 (`U8G2_DIR`) and regenerates the
@@ -446,6 +452,7 @@ routes/                 Route files for the GPS model
 tests/                  Tests (run locally), OLED pixel fixtures in tests/fixtures/oled/
 docs/                   The ESP-EMU trial report and how-to
 tools/check_pii.py      Personal-information scan, run before every push
+.github/workflows/       pii-scan.yml: the same scan on every pull request (the only CI)
 ```
 
 ## License
