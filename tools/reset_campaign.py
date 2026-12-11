@@ -100,8 +100,11 @@ class ResetWorker(SoakWorker):
         self.command("usb on")
         self.command("power resume")
 
+    def inspect_image(self, point):
+        return fatcheck.check_image(self.sd_path)
+
     def check_at_event(self):
-        self.off_report = fatcheck.check_image(self.sd_path)
+        self.off_report = self.inspect_image("at_event")
         self.off_signature = fatcheck.signature_782(self.sd_path, self.off_report)
         if self.off_report.status == "damaged" or self.off_signature["full_match"]:
             self.failure_image = self.state_dir / "sd_at_reset.img"
@@ -304,7 +307,7 @@ class ResetWorker(SoakWorker):
         args.results_dir.mkdir(parents=True, exist_ok=True)
         write_soak_route(self.route_path)
         cmd = self._build_cmd()
-        if args.reset_mode != "soft":
+        if args.reset_mode in ("mixed", "wdt710", "updel-wdt"):
             cmd.append("--reset-bench")
         self.driver = RunnerDriver(cmd, ROOT)
         self._log(f"starting {args.firmware} {args.reset_mode} ({self.cycle_count} cycles)")
@@ -321,7 +324,7 @@ class ResetWorker(SoakWorker):
             self.serial_checked = len(self.driver.by_stream["serial"])
             self.db_rowid, _ = poll_events_db(self.db_path, 0, all_codes=True)
             for idx in range(1, self.cycle_count + 1):
-                if self.stop_event.is_set():
+                if self.stop_event.is_set() or (args.stop_at_epoch and time.time() >= args.stop_at_epoch):
                     break
                 seed = self.fixed_cycle_seed if self.fixed_cycle_seed is not None else rng.randrange(2**32)
                 step, spec = self.make_plan(idx, seed)
@@ -345,7 +348,7 @@ class ResetWorker(SoakWorker):
                         self.held = True
                     elif not self.command("power cut hold", "any").startswith(("ok", "error chip is powered off")):
                         raise
-                report = fatcheck.check_image(self.sd_path)
+                report = self.inspect_image("next_boot" if event != "incomplete" else "incomplete")
                 sig = fatcheck.signature_782(self.sd_path, report)
                 if self.off_report is not None:
                     self.evidence["post_boot_fat"] = report.status
@@ -378,7 +381,8 @@ class ResetWorker(SoakWorker):
                                   round(time.monotonic() - started, 3), stop, firmware=args.firmware,
                                   run_id=args.run_id, event=event, phase=spec.submode,
                                   session="wdt710" if step is not None and args.firmware == "v1.07" else args.reset_mode,
-                                  next_boot_codes=sorted(codes), signature=sig, fat_detail=report.benign + report.damaged,
+                                  next_boot_codes=sorted(codes), signature=sig,
+                                  fat_detail=report.benign + report.damaged + self.evidence.get("sector_detail", []),
                                   evidence=self.evidence)
                 if stop or any(f["kind"] == "E4008" for f in findings):
                     rec.failure_dir = self.bundle(rec, report)

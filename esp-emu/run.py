@@ -61,9 +61,30 @@ if c.get('error_status'):
         if request.path != '/health':
             request.get_data(cache=False)
             return ('simulated server error', code)
+handler = None
+if c.get('upload_gate'):
+    from pathlib import Path
+    import time
+    from werkzeug.serving import WSGIRequestHandler
+
+    class PacedUploadReply(WSGIRequestHandler):
+        def end_headers(self):
+            if self.command == 'POST' and self.path == '/upload':
+                try:
+                    release = float(Path(c['upload_gate']).read_text())
+                except (FileNotFoundError, ValueError):
+                    release = 0
+                release = min(release, time.monotonic() + 12)
+                while time.monotonic() < release:
+                    self.send_header('X-Emulator-Wait', '1')
+                    self.flush_headers()
+                    time.sleep(min(0.2, max(0.0, release - time.monotonic())))
+            super().end_headers()
+
+    handler = PacedUploadReply
 # Single-threaded so ingest's SIGALRM-bounded body drain runs on the main thread
 # (matching Gunicorn sync workers) and 401 replies do not reset large uploads.
-app.app.run(host='127.0.0.1', port=c['port'], debug=False, threaded=False, use_reloader=False)
+app.app.run(host='127.0.0.1', port=c['port'], debug=False, threaded=False, use_reloader=False, request_handler=handler)
 """
 
 
@@ -873,8 +894,11 @@ def run(args, state, config, merged, elf, lock_fd=None):
         nonlocal server
         proc = session.start("server", [str(args.server_python), "-B", "-u", "-c", SERVER],
                              stdin=subprocess.PIPE, cwd=str(ROOT))
-        json.dump(server_payload(config, data, args.tracker_dir / "server/mileage-ingest",
-                                 token_ok=token_ok, error_status=error_status), proc.stdin)
+        payload = server_payload(config, data, args.tracker_dir / "server/mileage-ingest",
+                                 token_ok=token_ok, error_status=error_status)
+        if args.pace_upload_reply:
+            payload["upload_gate"] = str(state / "upload-release.at")
+        json.dump(payload, proc.stdin)
         proc.stdin.close()
         try:
             wait_health(proc, config["port"])
@@ -1206,6 +1230,8 @@ def main():
     parser.add_argument("--define", action="append", default=[], metavar="NAME[=NUMBER]",
                         help="Add a compile-time define, such as a firmware bench flag "
                              "(WATCHDOG_BENCH_STARTUP_HANG); repeatable")
+    parser.add_argument("--pace-upload-reply", action="store_true",
+                        help="pace local GPX response headers until the board-specific test deadline")
     parser.add_argument("--reset-bench", action="store_true",
                         help="Prepare normal, startup-hang and loop-hang banks for reset replay")
     parser.add_argument("--web", nargs="?", const=0, default=None, type=int, metavar="PORT",

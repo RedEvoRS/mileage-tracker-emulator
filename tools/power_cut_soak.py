@@ -548,7 +548,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--server-python", type=Path, default=None)
     ap.add_argument("--esp-emu", type=Path, default=None)
     ap.add_argument("--arduino-cli", default=None)
-    ap.add_argument("--reset-mode", choices=("soft", "wdt710", "mixed"))
+    ap.add_argument("--reset-mode", choices=("soft", "wdt710", "mixed", "updel", "updel-wdt"))
+    ap.add_argument("--stop-at-epoch", type=int, help="stop admitting reset cycles at this Unix timestamp")
     ap.add_argument("--firmware", choices=("v1.07", "v1.14"))
     ap.add_argument("--run-id")
     ap.add_argument("--results-dir", type=Path)
@@ -568,7 +569,11 @@ def main(argv: list[str] | None = None) -> int:
             if re.fullmatch(r"[A-Za-z0-9_-]+", args.run_id) is None:
                 ap.error("specify --summary-json or use a filename-safe run ID")
             args.summary_json = args.results_dir / f"summary-{args.run_id}.json"
-        worker_class = ResetWorker
+        if args.reset_mode.startswith("updel"):
+            from upload_delete import UploadDeleteWorker
+            worker_class = UploadDeleteWorker
+        else:
+            worker_class = ResetWorker
 
     if args.only_type and args.weights:
         ap.error("specify either --only-type or --weights, not both")
