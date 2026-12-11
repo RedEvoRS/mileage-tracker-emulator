@@ -179,6 +179,74 @@ class CardFaultTests(unittest.TestCase):
             flagged = card_faults.trace_signature(before, writes)["trace_fat_nonfat"]
             self.assertEqual(flagged[0]["sector"], layout.reserved)
 
+    def test_high_alias_moves_files_then_aliases_record_into_fat1_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image, layout, before = self.populated(tmp)
+            layout.set_fat(14, fatcheck.EOC)
+            layout.set_fat(18, fatcheck.EOC)
+            layout.write_cluster(2, _make_dir_entry(b"DIAG       ", 16, 15) + _make_dir_entry(b"TRIPS      ", 16, 14))
+            layout.write_cluster(14, _make_dir_entry(b"T000001 GPX", 32, 18, 300))
+            layout.write_cluster(18, b"<gpx/>")
+            soak.snapshot_image(image, before)
+            detail = card_faults.apply_fault(image, before, "ack_alias_high_all", 5, held=True)
+            self.assertTrue(detail["applied"], detail)
+            moved = {m["name"]: m["new"] for m in detail["relocated"]}
+            self.assertTrue(all(c >= 20 for new in moved.values() for c in new), moved)
+            trip = card_faults.list_dir(image, "trips")[0]
+            self.assertEqual(trip["cluster"], moved["T000001.GPX"][0])
+            start = layout.data_off + (trip["cluster"] - 2) * layout.cluster_bytes
+            self.assertEqual(image.read_bytes()[start:start + 6], b"<gpx/>")
+            state = card_faults.sector0_state(image)
+            self.assertTrue(state["fat1"]["elg2_header"] and state["fat1"]["record_crc_ok"] and state["fat1"]["tail_zero"])
+            self.assertFalse(state["copies_equal"])
+            raw = image.read_bytes()
+            fat2 = struct.unpack_from("<I", raw, layout.fat1_off + trip["cluster"] * 4)[0]
+            self.assertEqual(fat2 & fatcheck.FAT_MASK, fatcheck.EOC | 7)  # the real chain, kept in copy 2
+
+    def test_high_zero_puts_acks_on_zero_record_words(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image, layout, before = self.populated(tmp)
+            layout.set_fat(14, fatcheck.EOC)
+            layout.set_fat(18, fatcheck.EOC)
+            layout.write_cluster(2, _make_dir_entry(b"DIAG       ", 16, 15) + _make_dir_entry(b"TRIPS      ", 16, 14))
+            layout.write_cluster(14, _make_dir_entry(b"T000001 GPX", 32, 18, 300))
+            layout.write_cluster(18, b"<gpx/>")
+            soak.snapshot_image(image, before)
+            detail = card_faults.apply_fault(image, before, "ack_alias_high_zero", 5, held=True)
+            self.assertTrue(detail["applied"], detail)
+            record = card_faults.ack_record(937, 476, 8)
+            zero = [c for c, w in enumerate(struct.unpack("<20I", record[:80])) if c >= 2 and w == 0]
+            moved = {m["name"]: m["new"][0] for m in detail["relocated"]}
+            self.assertIn(moved["ACK-0"], zero)
+            self.assertIn(moved["ACK-1"], zero)
+            self.assertGreaterEqual(moved["T000001.GPX"], 20)
+
+    def test_high_far_keeps_acks_beyond_fat_sector_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image, layout, before = self.populated(tmp)
+            layout.set_fat(14, fatcheck.EOC)
+            layout.set_fat(18, fatcheck.EOC)
+            layout.write_cluster(2, _make_dir_entry(b"DIAG       ", 16, 15) + _make_dir_entry(b"TRIPS      ", 16, 14))
+            layout.write_cluster(14, _make_dir_entry(b"T000001 GPX", 32, 18, 300))
+            soak.snapshot_image(image, before)
+            detail = card_faults.apply_fault(image, before, "ack_alias_high_far", 5, held=True)
+            self.assertTrue(detail["applied"], detail)
+            moved = {m["name"]: m["new"][0] for m in detail["relocated"]}
+            self.assertGreaterEqual(moved["ACK-1"], 128)
+            self.assertTrue(20 <= moved["T000001.GPX"] <= 127)
+            self.assertEqual(struct.unpack_from("<I", image.read_bytes(), 512 + 492)[0], 40)  # FSInfo hint
+
+    def test_fat0_history_names_the_write_before_the_flush(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image, layout, before = self.populated(tmp)
+            sector = bytearray(512)
+            struct.pack_into("<I", sector, 4 * 40, fatcheck.EOC)
+            writes = [(layout.data_off // 512 + 14, b"x" * 512), (layout.reserved, bytes(sector))]
+            history = card_faults.fat0_history(before, writes)
+            self.assertEqual(history[0]["sector"], "FAT1[0]")
+            self.assertIn(40, history[0]["changed_words"])
+            self.assertEqual(len(history[0]["before"]), 1)
+
     def test_ack_record_crc(self):
         record = card_faults.ack_record(1, 477)
         self.assertEqual(zlib.crc32(record[:76]), struct.unpack_from("<I", record, 76)[0])

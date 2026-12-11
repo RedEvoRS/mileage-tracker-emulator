@@ -39,6 +39,10 @@ ACTIONS = {"ack_cut": 35, "early_cut": 15, "drive_cut": 20, "upload_cut": 15, "s
 # The real card's layout: 1,170 reserved sectors, two 7,607-sector FATs, data at
 # 8 MiB. Smaller clusters keep the image at 256 MiB.
 LAYOUT = dict(size_mib=256, spc=4, reserved=1170, fat_sectors=7607)
+# Same sector layout with 4 KiB clusters, so a short trip fits one cluster as
+# it does on the real card (32 KiB clusters there; FAT32 needs 65,525+ clusters).
+LAYOUT_4K = dict(size_mib=512, spc=8, reserved=1170, fat_sectors=7607)
+SCRIPTS = ("delete", "ack_delete", "alloc_delete")
 RE_NOTE = re.compile(r"Trip storage|Trip started|Trip finalized|Upload /trips|fsck:|ERROR|WARNING|\bE\d{4}\b|"
                      r"Guru Meditation|abort\(\)|assert failed|Preparing PMU|Setup complete|rst:0x")
 RE_UPLOADED = re.compile(r"Upload /trips/(t\d+)\.gpx.*HTTP 200")
@@ -212,6 +216,10 @@ class CardWorker(soak.SoakWorker):
         writes = self._take_trace()
         if not injected and self.args.strace and "error" not in sig:
             sig.update(card_faults.trace_signature(self.step_prev, writes))
+            if self.args.script:
+                sig["fat0_history"] = card_faults.fat0_history(self.step_prev, writes)
+        if self.args.script and "error" not in sig:
+            sig["sector0"] = card_faults.sector0_state(self.sd_path)
         stop = bool(error or any(f["stop"] for f in findings))
         rec = soak.CycleRecord(
             self.board, self.worker_seed, idx, injection.get("seed", spec.cycle_seed), spec.cycle_type,
@@ -300,6 +308,42 @@ class CardWorker(soak.SoakWorker):
             return
         self._hold(driver)
 
+    def _wait_uploads(self, driver, wanted: int, timeout: float) -> int:
+        """Serial 'HTTP 200' trip uploads seen since the last wait; stops at `wanted`."""
+        seen, deadline = 0, time.monotonic() + timeout
+        while seen < wanted and time.monotonic() < deadline:
+            try:
+                soak.wait_any(driver, [("up", "serial", RE_UPLOADED)], max(0.5, deadline - time.monotonic()), "upload")
+                seen += 1
+            except StepFailure:
+                if driver.eof:
+                    raise
+                break
+        return seen
+
+    def _script_step(self, driver, script, rng) -> None:
+        """Boot, record/upload/delete trips as `script` says, then switch off cleanly."""
+        queued = len([e for e in card_faults.list_dir(self.sd_path, "trips") if e["size"]])
+        self._boot_from_stopped(driver, self.stopped_by)
+        soak.wait_any(driver, [("setup", "serial", soak.RE_SETUP)], 90, "fault_setup")
+        if script == "ack_delete":  # the ack write comes first, while the vehicle is still on
+            self._optional(driver, soak.RE_EVENTS_200, "server", 30)
+        if script == "alloc_delete":  # a new trip is allocated, then uploaded and deleted
+            self._optional(driver, soak.RE_TRIP_START, "serial", 30)
+            self._sleep(driver, 1.5)
+        self._cmd(driver, "usb off")  # the tracker uploads once the vehicle is off
+        if script == "alloc_delete":
+            self._optional(driver, soak.RE_TRIP_END, "serial", 30)
+            queued += 1
+        self._wait_uploads(driver, queued, self.args.upload_wait)
+        self._sleep(driver, rng.uniform(0.3, 1.0))
+        self._cmd(driver, "power long")
+        if self._optional(driver, soak.RE_PMU_STOPPED, "runner", 35):
+            self.stopped_by = "pmu_off"
+            return
+        self._hold(driver)
+        self._cmd(driver, "usb on", expect="any")
+
     def _populate(self, driver) -> None:
         """A healthy card with acks, journal segments and queued trips."""
         driver.wait_ready(self.args.ready_timeout)
@@ -359,7 +403,11 @@ class CardWorker(soak.SoakWorker):
             soak.snapshot_image(self.sd_path, self.step_prev)
             t0, error = time.monotonic(), None
             try:
-                self._step(driver, action, rng)
+                if self.args.script and step == 1:
+                    action = self.args.script[(idx - 1) % len(self.args.script)]
+                    self._script_step(driver, action, rng)
+                else:
+                    self._step(driver, action, rng)
             except StepFailure as exc:
                 error = str(exc)[:300]
                 if driver.eof:
@@ -374,7 +422,7 @@ class CardWorker(soak.SoakWorker):
         idx, restarts = 0, 0
         deadline = time.monotonic() + self.args.max_minutes * 60
         while idx < self.cycle_count and not self.stop_event.is_set() and time.monotonic() < deadline:
-            write_state(self.state_dir)
+            write_state(self.state_dir, LAYOUT_4K if self.args.layout == "4k" else LAYOUT)
             soak.write_soak_route(self.route_path)
             self.serial_checked = self.db_rowid = self.note_cursor = 0
             self.stopped_by = "cut_hold"
@@ -421,6 +469,11 @@ def main(argv: list[str] | None = None) -> int:
                     help=f"comma list from {','.join(card_faults.MODELS)}")
     ap.add_argument("--signature", action="store_true", help="inject straight into the healthy card, no pre-cycle")
     ap.add_argument("--followups", type=int, default=3)
+    ap.add_argument("--script", default=None,
+                    help=f"comma list from {','.join(SCRIPTS)}: boot 1 of sequence N uploads/deletes trips "
+                         "as the Nth entry (cycled) says; later follow-ups are seeded as usual")
+    ap.add_argument("--upload-wait", type=float, default=30, help="seconds to wait for the queued uploads")
+    ap.add_argument("--layout", choices=("2k", "4k"), default="2k", help="card cluster size")
     ap.add_argument("--ack-timeout", type=float, default=6)
     ap.add_argument("--ready-timeout", type=float, default=1800, help="includes the first firmware build")
     ap.add_argument("--max-minutes", type=float, default=600)
@@ -436,6 +489,9 @@ def main(argv: list[str] | None = None) -> int:
     if not (args.cycles and args.firmware and args.run_id and args.tracker_dir):
         ap.error("--cycles, --firmware, --run-id and --tracker-dir are required")
     args.models = args.models.split(",")
+    args.script = args.script.split(",") if args.script else None
+    if args.script and set(args.script) - set(SCRIPTS):
+        ap.error("unknown script")
     if set(args.models) - set(card_faults.MODELS) or args.followups < 1 or args.boards < 1:
         ap.error("unknown model, or fewer than one board or follow-up")
     args.output.mkdir(parents=True, exist_ok=True)

@@ -18,7 +18,8 @@ import fatcheck
 FAILURE_MODELS = ("torn", "dropped", "au_revert", "au_erase", "remapped", "fat_wipe_782")
 # Hand-built starting states aimed at particular firmware paths.
 START_STATES = ("fat_first_sector_ack", "ack_corrupt", "diag_dir_zero", "diag_missing",
-                "fat_wipe_diag_zero", "ack_alias_fat0", "ack_alias_used_card")
+                "fat_wipe_diag_zero", "ack_alias_fat0", "ack_alias_used_card", "ack_alias_high", "ack_alias_high_all", "ack_alias_high_zero",
+                "ack_alias_high_far")
 MODELS = FAILURE_MODELS + START_STATES
 SECTOR = 512
 REAL_HEADER = struct.pack("<II", 0, 0x7FFFFFFF)  # bytes 0-7 as found on the real card
@@ -129,6 +130,62 @@ def _set_next_free(f, g: dict, cluster: int = 0xFFFFFFFF) -> None:
             f.write(struct.pack("<I", cluster))
 
 
+def relocate_files(f, g: dict, rows: list[dict], floor: int = 20, low_slots: list[int] | None = None,
+                   hint: int | None = None) -> list[dict]:
+    """TEST EDIT: move each file's data to the first free clusters at or above
+    `floor`, in both FAT copies and the directory entry. Names unchanged.
+
+    `rows` come from list_dir(); only plain files with data move. The image
+    must be healthy (FAT 1 is trusted). Returns what moved, for the record.
+    """
+    cluster_bytes = g["spc"] * SECTOR
+    window = 1024
+    f.seek(g["fat"] * SECTOR)
+    fat = list(struct.unpack(f"<{window}I", f.read(window * 4)))
+    moved, cursors = [], {}
+    for row in sorted(rows, key=lambda r: r["offset"]):
+        cursor = cursors.get(row.get("floor", floor), row.get("floor", floor))
+        if row["attr"] & 16 or not row["size"] or row["cluster"] < 2:
+            continue
+        chain, c = [], row["cluster"]
+        while 2 <= c < window and len(chain) < 64:
+            chain.append(c)
+            c = fat[c] & fatcheck.FAT_MASK
+            if c >= 0x0FFFFFF8:
+                break
+        new = []
+        if row.get("low") and len(chain) == 1 and low_slots:  # a named spot below `floor`
+            slot = next((c for c in low_slots if fat[c] == 0), None)
+            if slot is not None:
+                new.append(slot)
+                fat[slot] = 0x0FFFFFFF
+        while len(new) < len(chain):
+            while fat[cursor] != 0 and cursor < window - 1:
+                cursor += 1
+            new.append(cursor)
+            fat[cursor] = 0x0FFFFFFF  # reserved until linked below
+        cursors[row.get("floor", floor)] = cursor
+        for src, dst in zip(chain, new, strict=True):
+            f.seek((g["data"] + (src - 2) * g["spc"]) * SECTOR)
+            block = f.read(cluster_bytes)
+            f.seek((g["data"] + (dst - 2) * g["spc"]) * SECTOR)
+            f.write(block)
+        for src in chain:
+            fat[src] = 0
+        for i, dst in enumerate(new):
+            fat[dst] = new[i + 1] if i + 1 < len(new) else 0x0FFFFFFF
+        f.seek(row["offset"] + 20)
+        f.write(struct.pack("<H", new[0] >> 16))
+        f.seek(row["offset"] + 26)
+        f.write(struct.pack("<H", new[0] & 0xFFFF))
+        moved.append(dict(name=row["name"], folder=row.get("folder"), old=chain, new=new))
+    for copy in range(2):
+        f.seek((g["fat"] + copy * g["fat_sz"]) * SECTOR)
+        f.write(struct.pack(f"<{window}I", *fat))
+    _set_next_free(f, g, hint or max(cursors.values(), default=floor) + 1)
+    return moved
+
+
 def _wipe_fats(f, g: dict) -> dict:
     """Sectors 9..data-1 read back as zero, as on the real card."""
     first, count = g["start"] + 9, g["data"] - g["start"] - 9
@@ -142,8 +199,35 @@ def _wipe_fats(f, g: dict) -> dict:
 
 def _start_state(image: Path, model: str, g: dict) -> dict:
     detail: dict = dict(effective=True)
-    alias = model in ("ack_alias_fat0", "ack_alias_used_card")
+    alias = model.startswith("ack_alias_")
     needs_slots = alias or model in ("fat_first_sector_ack", "ack_corrupt")
+    if model.startswith("ack_alias_high"):
+        # TEST EDIT first: queued trips move to clusters 20..127 (so firmware updates
+        # to them touch FAT entries outside the record's words). _all also moves the
+        # ack and segment files there, _zero puts them on zero words of the record,
+        # _far puts them beyond FAT sector 0 and leaves the allocator hint inside it.
+        # Directories stay where they are.
+        with image.open("r+b") as f:
+            trips = [{**r, "folder": "trips"} for r in list_dir(image, "trips")]
+            diag = [{**r, "folder": "diag"} for r in list_dir(image, "diag")]
+            low = hint = None
+            if model == "ack_alias_high":
+                diag = []
+            elif model == "ack_alias_high_zero":
+                # Zero record words read as free clusters, so truncating such a file
+                # finds nothing to free.
+                diag = [{**r, "low": True} for r in diag]
+                record = max((rec for _, _, rec in ack_slots(image)), key=lambda x: struct.unpack_from("<Q", x, 8)[0])
+                low = [c for c, w in enumerate(struct.unpack("<20I", record[:80])) if c >= 2 and w == 0]
+                detail["zero_word_clusters"] = low
+            elif model == "ack_alias_high_far":
+                diag = [{**r, "floor": 128} for r in diag]
+                hint = 40
+            detail["relocated"] = relocate_files(f, g, trips + diag, low_slots=low, hint=hint)
+        high = [c for item in detail["relocated"] if item["folder"] == "trips" for c in item["new"]]
+        detail["relocated_max_cluster"] = max(high, default=0)
+        if not high or not 20 <= min(high) <= max(high) <= 127:
+            return dict(reason=f"trip clusters outside 20..127: {high[:8]}")
     slots = ack_slots(image) if needs_slots else []
     if needs_slots and not slots:
         return dict(reason="no valid ELG2 ack slot")
@@ -386,3 +470,74 @@ def trace_signature(before: Path, writes: list[tuple[int, bytes]]) -> dict:
                 flagged.append(dict(order=order, sector=lba, invalid_clusters=bad[:16], head=data[:16].hex()))
             shadow[lba] = data
     return dict(trace_writes=len(writes), trace_writes_below_data=below_data, trace_fat_nonfat=flagged[:16])
+
+
+def sector0_state(image: Path) -> dict:
+    """Both FAT copies' first sector: header, record CRC with ELG2 restored, tail."""
+    g = geometry(image)
+    out = {}
+    with image.open("rb") as f:
+        for name, lba in (("fat1", g["fat"]), ("fat2", g["fat"] + g["fat_sz"])):
+            f.seek(lba * SECTOR)
+            d = f.read(SECTOR)
+            restored = b"ELG2" + bytes(4) + d[8:76]
+            out[name] = dict(header=d[:8].hex(), record_crc_ok=zlib.crc32(restored) == struct.unpack_from("<I", d, 76)[0],
+                             elg2_header=d[:4] == b"ELG2", tail_zero=not any(d[80:]), nonzero_words=[
+                                 i for i, w in enumerate(struct.unpack("<128I", d)) if w and i >= 20][:16])
+        f.seek(g["fat"] * SECTOR)
+        a = f.read(SECTOR)
+        f.seek((g["fat"] + g["fat_sz"]) * SECTOR)
+        out["copies_equal"] = a == f.read(SECTOR)
+    return out
+
+
+def fat0_history(before: Path, writes: list[tuple[int, bytes]], *, window: int = 3) -> list[dict]:
+    """Every write to either FAT copy's first sector, in order, with the words it
+    changed (against the previous content of that sector) and the `window`
+    writes just before it, named by what they belong to (dir/file/FAT/other)."""
+    g = geometry(before)
+    fat1, fat2 = g["fat"], g["fat"] + g["fat_sz"]
+    owners: dict[int, str] = {g["root"]: "dir:/"}
+    for folder in ("trips", "diag"):
+        for e in list_dir(before, folder):
+            owners[e["cluster"]] = f"{folder}/{e['name']}"
+        for cluster in fatcheck_dirs(before, folder, g):
+            owners[cluster] = f"dir:/{folder}"
+
+    def role(lba: int) -> str:
+        if lba == fat1 or lba == fat2:
+            return "FAT1[0]" if lba == fat1 else "FAT2[0]"
+        if fat1 <= lba < fat1 + g["fat_sz"]:
+            return f"FAT1[{lba - fat1}]"
+        if fat2 <= lba < fat2 + g["fat_sz"]:
+            return f"FAT2[{lba - fat2}]"
+        if lba < g["data"]:
+            return f"reserved[{lba}]"
+        cluster = (lba - g["data"]) // g["spc"] + 2
+        return owners.get(cluster, f"data:c{cluster}")
+
+    state, out = {}, []
+    with before.open("rb") as f:
+        for lba in (fat1, fat2):
+            f.seek(lba * SECTOR)
+            state[lba] = f.read(SECTOR)
+    for order, (lba, data) in enumerate(writes):
+        if lba in (fat1, fat2):
+            old = struct.unpack("<128I", state[lba])
+            new = struct.unpack("<128I", data)
+            out.append(dict(order=order, sector=role(lba), changed_words={i: [f"{old[i]:x}", f"{new[i]:x}"]
+                                                                          for i in range(128) if old[i] != new[i]}
+                            if len([1 for i in range(128) if old[i] != new[i]]) <= 24 else "many",
+                            record_words_0_19_same=old[:20] == new[:20],
+                            tail_zero_after=not any(data[80:]), before=[role(w[0]) for w in writes[max(0, order - window):order]]))
+            state[lba] = data
+    return out[:12]
+
+
+def fatcheck_dirs(image: Path, folder: str, g: dict) -> list[int]:
+    """Cluster of the named root subfolder (empty list if absent)."""
+    with image.open("rb") as f:
+        for _, e in _short_entries(f, g, g["root"]):
+            if e[0] != 0xE5 and e[11] != 0x0F and e[11] & 16 and fatcheck._short_name(e).upper() == folder.upper():
+                return [struct.unpack_from("<H", e, 20)[0] << 16 | struct.unpack_from("<H", e, 26)[0]]
+    return []
