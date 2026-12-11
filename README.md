@@ -556,6 +556,13 @@ Normal soft-reset cycles use a cold power-on to establish the target phase,
 then send the runner's chip-only `reset`. The trigger line and seeded offset
 identify a timing window around each operation.
 
+`--reset-mode updel` waits for the firmware to upload a trip and delete it from
+the card, then cuts power or soft-resets up to three seconds after the
+delete. `updel-wdt` does the same with a real watchdog reset while a paced
+upload reply is still arriving. Both compare card sectors 0, 1 and 6 with the
+image from before the cycle (only the FSInfo counters may change) and record
+which GPX files grew after the delete.
+
 The driver holds the ESP-EMU process for stable FAT inspection, preserving
 chip and card state across the two consecutive watchdog resets. Every
 completed attempt appends to `records.jsonl`. An `incomplete` attempt includes
