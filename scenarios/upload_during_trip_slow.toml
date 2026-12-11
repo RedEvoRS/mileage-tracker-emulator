@@ -25,7 +25,7 @@ step = [
   # Trip 2: bring server up once trip 2 is ACTIVE; trip 1 must upload before trip 2 ends.
   { wait = 'Trip started: /trips/t0*2\.gpx', timeout = 90 },
   # Delay is wall time; fast mode advances firmware time faster (see scenarios README).
-  { do = "server delay 2.5" },
+  { do = "server delay 1.5" },
   { do = "server up" },
   { wait = 'Upload /trips/t0*1\.gpx .* -> HTTP 200 \(deleted\)', timeout = 120 },
   { do = "gps status", capture_utc = "t1_uploaded" },

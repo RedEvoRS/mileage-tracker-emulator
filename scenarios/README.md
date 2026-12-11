@@ -153,17 +153,20 @@ step = [
 | `garage_noisy` | `routes/garage_trip.route` | Same drive ending in `gps sky weak` (typical concrete garage multipath); trip finalizes cleanly after 5 min cooldown with no added parked distance or phantom trips. |
 | `garage_noisy_worst` | `routes/garage_trip.route` | Same drive ending in `gps sky worst` (worst-plausible garage multipath with some trusted fixes >2 mph); tests whether cooldown finalizes without parked distance or phantom trips. `KNOWN-FAIL` on firmware v1.14: the trip ends 13.5 min after the stop and the server counts ~0.26 mi of parked noise (tracker #897, #898). |
 | `upload_during_trip` | `routes/upload_during_trip.route` | Debug mode on; a large queued trip uploads while trip 2 records. Trip 2 spans upload completion with no trackpoint gap over 3 s, no UART drain stall report, and no active diagnostics. |
-| `upload_during_trip_slow` | `routes/upload_during_trip.route` | Same drive with a 2.5 s wall-time delay before local `/upload` replies; exercises a longer reply wait while recording. |
+| `upload_during_trip_slow` | `routes/upload_during_trip.route` | Same drive with a 1.5 s wall-time delay before local `/upload` replies; exercises a longer reply wait while recording. |
 | `long_trip_split` (`slow = true`) | `routes/long_trip.route` | ~20.2 h continuous drive splits past 8 MiB into two pieces strictly below 8 MiB, each uploaded separately; debug mode forbids UART drain stalls and the second piece has no trackpoint gap over 3 s. |
 
 The upload scenarios use about 19 simulated minutes of driving to build the first
 queued GPX, then start a second drive before restoring the server. They capture
 the GPS world clock after trip 1 uploads and require trip 2 to have points on
 both sides of that instant. The gap check covers all of trip 2, including the
-upload window. The delayed variant uses `server delay 2.5`: delay is wall seconds,
-while firmware deadlines advance in emulated time in fast mode. Its measured
-`reply` duration in the serial upload line is the useful comparison with the
-firmware reply timeout; the ratio varies with host load. If a faster host reaches
-the reply timeout, reduce the delayed variant's wall-time delay to target about
-8-9 firmware seconds. Neither variant models
+upload window. The delayed variant uses `server delay 1.5`: delay is wall seconds,
+while firmware deadlines advance in emulated time in fast mode, so the firmware
+sees a longer wait. Its measured `reply` duration in the serial upload line is
+the useful comparison with the firmware's 10 s reply timeout. The ratio varies
+with host load: with debug mode and the board simulator on, one run measured
+2.2 to 3.4 firmware seconds per wall second, so 1.5 s becomes roughly 3-5
+firmware seconds. The reply would reach the timeout only above about 6.5
+firmware seconds per wall second; if a faster host gets there, lower the delay.
+Neither variant models
 physical SD latency or radio throughput, so passing is emulator evidence only.
