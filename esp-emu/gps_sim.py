@@ -23,6 +23,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import viewer_sim
 
 ROOT = Path(__file__).resolve().parents[1]
+SKY_MODES = {"off": 0, "on": 1, "weak": 2, "worst": 3}
 
 
 def compiler(tools_python=None):
@@ -94,7 +95,7 @@ class GpsModel:
 
     def apply(self, mono_ms, utc_ms):
         s = self.settings
-        self.check(self.lib.gps_apply(self.handle, s["powered"], s["antenna"], s["sky"], s["ack"], s["fix_ms"], mono_ms, utc_ms))
+        self.check(self.lib.gps_apply(self.handle, int(s["powered"]), int(s["antenna"]), int(s["sky"]), s["ack"], s["fix_ms"], mono_ms, utc_ms))
 
     def rebase(self, mono_ms, utc_ms):
         self.check(self.lib.gps_rebase(self.handle, mono_ms, utc_ms))
@@ -260,15 +261,17 @@ class CosimClock:
 
 def apply_command(model, line, now):
     words = line.strip().lower().split()
-    if len(words) != 2 or words[1] not in ("on", "off"):
-        raise ValueError("expected: sky|antenna|ack on|off")
+    if len(words) != 2:
+        raise ValueError("expected: sky on|off|weak|worst | antenna|ack on|off")
     name, value = words
-    if name in ("sky", "antenna"):
-        model.settings[name] = value == "on"
-    elif name == "ack":
+    if name == "sky" and value in SKY_MODES:
+        model.settings["sky"] = SKY_MODES[value]
+    elif name == "antenna" and value in ("on", "off"):
+        model.settings["antenna"] = value == "on"
+    elif name == "ack" and value in ("on", "off"):
         model.settings["ack"] = 0 if value == "on" else 2
     else:
-        raise ValueError("expected: sky|antenna|ack on|off")
+        raise ValueError("expected: sky on|off|weak|worst | antenna|ack on|off")
     model.apply(*now)
 
 
@@ -343,8 +346,9 @@ def serve(args):
     start_utc_ns = viewer_sim.parse_start_utc(start_utc) if isinstance(start_utc, str) and start_utc else None
     world = WorldClock(args.world_state, args.route, start_utc_ns=start_utc_ns)
     model = GpsModel(args.library, args.route, world.route_start_ns // 1_000_000)
-    if getattr(args, "sky", None) == "off":
-        model.settings["sky"] = False
+    sky_arg = getattr(args, "sky", None)
+    if sky_arg in SKY_MODES:
+        model.settings["sky"] = SKY_MODES[sky_arg]
     if getattr(args, "antenna", None) == "off":
         model.settings["antenna"] = False
     if getattr(args, "ack", None) == "off":
@@ -443,7 +447,7 @@ def main():
     parser.add_argument("--world-state", type=Path, required=True)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--control", help="optional loopback HOST:PORT for runtime fault control")
-    parser.add_argument("--sky", choices=("on", "off"), default="on")
+    parser.add_argument("--sky", choices=("on", "off", "weak", "worst"), default="on")
     parser.add_argument("--antenna", choices=("on", "off"), default="on")
     parser.add_argument("--ack", choices=("on", "off"), default="on")
     parser.add_argument("--start-utc", help="Initial world UTC (ISO-8601 with Z; fresh board only)")

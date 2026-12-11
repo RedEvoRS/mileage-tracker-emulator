@@ -9,6 +9,7 @@ import sqlite3
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -51,7 +52,7 @@ def write_fat32_trip(image_path: Path, filename_83: bytes, payload: bytes) -> No
 
 
 def make_events_db(state_dir: Path, *, status_seq: int = 1,
-                   events: list[tuple[int, str]] = (), conditions: list[tuple[int, str]] = ()) -> None:
+                   events: list[tuple] = (), conditions: list[tuple[int, str]] = ()) -> None:
     db_path = state_dir / "data/diagnostics/events.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(db_path)) as db, db:
@@ -59,17 +60,28 @@ def make_events_db(state_dir: Path, *, status_seq: int = 1,
         db.execute("CREATE TABLE events (device_id TEXT, boot_id TEXT, sequence INTEGER, code INTEGER, canonical_json TEXT)")
         db.execute("CREATE TABLE device_conditions (device_id TEXT, code INTEGER, state TEXT)")
         db.execute("INSERT INTO devices VALUES ('emu-01', ?)", (status_seq,))
-        for seq, (code, trans) in enumerate(events, 1):
-            db.execute("INSERT INTO events VALUES ('emu-01', 'b1', ?, ?, ?)", (seq, code, json.dumps({"code": code, "transition": trans})))
+        for seq, item in enumerate(events, 1):
+            code, trans = item[0], item[1]
+            payload = {"code": code, "transition": trans}
+            if len(item) > 2 and item[2] is not None:
+                payload["context"] = item[2]
+            db.execute("INSERT INTO events VALUES ('emu-01', 'b1', ?, ?, ?)", (seq, code, json.dumps(payload)))
         for code, state in conditions:
             db.execute("INSERT INTO device_conditions VALUES ('emu-01', ?, ?)", (code, state))
 
 
-def write_trip_pair(state_dir: Path, month: str, name: str, *, distance_miles: float, gpx_bytes: bytes = b"<gpx/>") -> None:
+def write_trip_pair(state_dir: Path, month: str, name: str, *, distance_miles: float,
+                    gpx_bytes: bytes = b"<gpx/>", start_time: str | None = None,
+                    end_time: str | None = None) -> None:
     folder = state_dir / "data" / month
     folder.mkdir(parents=True, exist_ok=True)
     (folder / f"{name}.gpx").write_bytes(gpx_bytes)
-    (folder / f"{name}.json").write_text(json.dumps({"trip_id": name, "distance_miles": distance_miles}), encoding="utf-8")
+    summary = {"trip_id": name, "distance_miles": distance_miles}
+    if start_time is not None:
+        summary["start_time"] = start_time
+    if end_time is not None:
+        summary["end_time"] = end_time
+    (folder / f"{name}.json").write_text(json.dumps(summary), encoding="utf-8")
 
 
 FAKE_RUNNER = """
@@ -109,6 +121,9 @@ for raw in sys.stdin:
         emit("control", "error unknown command: bad")
     elif cmd == "slow cmd":
         time.sleep(2); emit("control", "ok late")
+    elif cmd == "power cut":
+        emit("gps", "GPS stopped: sent=100 B; world UTC=2026-12-10T10:01:02.000+00:00")
+        emit("control", "ok power cut; rebooted")
     elif cmd:
         emit("control", f"ok {cmd}")
 log.close()
@@ -222,6 +237,59 @@ class ValidationAndSelectionTests(unittest.TestCase):
                 with self.assertRaisesRegex(scenario.ValidationError, err_re):
                     scenario.load_scenario(self.write_toml(f"{label}.toml", body), root=self.root)
 
+    def test_sd_flag_event_context_match_and_capture_utc_validation(self):
+        path = self.write_toml("shakedown.toml", (
+            'name = "sd_cut"\ndescription = "Cut"\nsd = false\n'
+            '[[step]]\nwait = "GPS stopped:.*world UTC="\nstream = "gps"\ncapture_utc = "cut"\n'
+            '[[step]]\ndo = "quit"\n'
+            '[[step]]\ncheck = "trips"\ncount = 1\nend_ref = "cut"\nend_max_lag_seconds = 5\nend_max_lead_seconds = 1\ntrip_index = 0\n'
+            '[[step]]\ncheck = "events"\nmatch = [{ code = "E4010", transition = "notice", context = { backend = "littlefs" } }]\n'
+        ))
+        sc = scenario.load_scenario(path, root=self.root)
+        self.assertFalse(sc.sd)
+        self.assertIn("--no-sd", scenario.build_runner_command(sc, root=self.root, fresh=True))
+        self.assertIn("--no-sd", scenario.build_runner_command(sc, root=self.root, fresh=False))
+        self.assertEqual(sc.steps[0]["capture_utc"], "cut")
+        self.assertEqual(sc.steps[3]["match"], [{"code": 4010, "transition": "notice", "context": {"backend": "littlefs"}}])
+
+        bad_cases = [
+            ("unknown_ref", 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\nend_ref="missing"\n', "not captured"),
+            ("lag_no_ref", 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\nend_max_lag_seconds=5\n', "require 'end_ref'"),
+            ("bad_ref_name", 'name="a"\ndescription="d"\n[[step]]\nwait="x"\ncapture_utc="Bad Ref"\n', "ref name"),
+            ("empty_match", 'name="a"\ndescription="d"\n[[step]]\ncheck="events"\nmatch=[]\n', "non-empty list"),
+            ("match_no_crit", 'name="a"\ndescription="d"\n[[step]]\ncheck="events"\nmatch=[{code=4010}]\n', "transition.*context"),
+            ("match_bad_trans", 'name="a"\ndescription="d"\n[[step]]\ncheck="events"\nmatch=[{code=4010,transition="bogus"}]\n', "must be one of"),
+            ("match_bad_ctx_val", 'name="a"\ndescription="d"\n[[step]]\ncheck="events"\nmatch=[{code=4010,context={x=1.5}}]\n', "string, integer or boolean"),
+        ]
+        for label, body, err_re in bad_cases:
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(scenario.ValidationError, err_re):
+                    scenario.load_scenario(self.write_toml(f"{label}.toml", body), root=self.root)
+
+    def test_events_within_validation(self):
+        path = self.write_toml("poll.toml", (
+            'name = "poll"\ndescription = "Poll"\n'
+            '[[step]]\ncheck = "events"\nwithin = 90\ncleared = [3002]\nno_active = true\n'
+            '[[step]]\ndo = "quit"\n'
+            '[[step]]\ncheck = "events"\nno_active = true\n'
+        ))
+        sc = scenario.load_scenario(path, root=self.root)
+        self.assertEqual(sc.steps[0]["within"], 90.0)
+        self.assertNotIn("within", sc.steps[2])
+
+        head = 'name="a"\ndescription="d"\n'
+        bad_cases = [
+            ("after_quit", head + '[[step]]\ndo="quit"\n[[step]]\ncheck="events"\nwithin=5\nno_active=true\n', 'before do = "quit"'),
+            ("no_assertion", head + '[[step]]\ncheck="events"\nwithin=5\n', "at least one assertion"),
+            ("zero", head + '[[step]]\ncheck="events"\nwithin=0\nno_active=true\n', "must be > 0"),
+            ("not_a_number", head + '[[step]]\ncheck="events"\nwithin="soon"\nno_active=true\n', "finite number"),
+            ("other_check", head + '[[step]]\ncheck="trips"\nwithin=5\ncount=1\n', "unknown key"),
+        ]
+        for label, body, err_re in bad_cases:
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(scenario.ValidationError, err_re):
+                    scenario.load_scenario(self.write_toml(f"{label}.toml", body), root=self.root)
+
     def test_all_and_slow_selection(self):
         fast_p = self.write_toml("a_fast.toml", 'name="fast_one"\ndescription="f"\n[[step]]\nsleep=0.1\n')
         slow_p = self.write_toml("b_slow.toml", 'name="slow_one"\ndescription="s"\nslow=true\n[[step]]\nsleep=0.1\n')
@@ -241,10 +309,22 @@ class CheckFixtureTests(unittest.TestCase):
         self.state.mkdir(parents=True)
 
     def test_check_events_fixtures(self):
-        make_events_db(self.state, status_seq=4, events=[(5003, "raise"), (5003, "clear"), (3004, "notice"), (4001, "raise")],
+        make_events_db(self.state, status_seq=4,
+                       events=[(5003, "raise"), (5003, "clear"), (3004, "notice"), (4001, "raise"),
+                               (4010, "notice", {"backend": "sd", "points": 25})],
                        conditions=[(5003, "clear"), (4001, "active")])
-        scenario.check_events(self.state, {"snapshot_accepted": True, "raised": [5003, 3004, 4001], "cleared": [5003], "active": [4001], "absent": [5004]}, "ok")
-        for step, msg in [({"no_active": True}, "no active"), ({"absent": [5003]}, "E5003 absent"), ({"cleared": [4001]}, "E4001 cleared")]:
+        scenario.check_events(self.state, {
+            "snapshot_accepted": True, "raised": [5003, 3004, 4001, 4010], "cleared": [5003],
+            "active": [4001], "absent": [5004, 4007],
+            "match": [{"code": 4010, "transition": "notice", "context": {"backend": "sd", "points": 25}}],
+        }, "ok")
+        for step, msg in [
+            ({"no_active": True}, "no active"),
+            ({"absent": [5003]}, "E5003 absent"),
+            ({"cleared": [4001]}, "E4001 cleared"),
+            ({"match": [{"code": 4010, "context": {"backend": "littlefs"}}]}, "E4010 matching"),
+            ({"match": [{"code": 4010, "context": {"points": True}}]}, "E4010 matching"),
+        ]:
             with self.assertRaisesRegex(scenario.StepFailure, msg):
                 scenario.check_events(self.state, step, "fail")
 
@@ -267,6 +347,17 @@ class CheckFixtureTests(unittest.TestCase):
         scenario.check_trips(ny_state, {"count": 1, "crosses_utc": "2026-01-01T00:00:00Z"}, "ok-cross")
         with self.assertRaisesRegex(scenario.StepFailure, "do not cross"):
             scenario.check_trips(ny_state, {"crosses_utc": "2026-01-01T05:00:00Z"}, "no-cross")
+
+        cut_state = self.state.parent / "scn-cut"
+        write_trip_pair(cut_state, "2026-12", "2026-12-10T10-00-00Z", distance_miles=0.3,
+                        start_time="2026-12-10T10:00:00+00:00", end_time="2026-12-10T10:01:00+00:00")
+        ref = {"cut": scenario._parse_iso_utc("2026-12-10T10:01:02.500+00:00")}
+        scenario.check_trips(cut_state, {"count": 1, "end_ref": "cut", "end_max_lag_seconds": 5.0}, "ok-end", captured_utc=ref)
+        with self.assertRaisesRegex(scenario.StepFailure, "differs from cut"):
+            scenario.check_trips(cut_state, {"end_ref": "cut", "end_max_lag_seconds": 1.0}, "late-end", captured_utc=ref)
+        with self.assertRaisesRegex(scenario.StepFailure, "differs from cut"):
+            scenario.check_trips(cut_state, {"end_ref": "cut", "end_max_lead_seconds": 0.5}, "lead-end",
+                                 captured_utc={"cut": scenario._parse_iso_utc("2026-12-10T10:00:58+00:00")})
 
     def test_viewer_parsing_and_evaluation_fixtures(self):
         vsim = scenario.viewer_sim
@@ -464,6 +555,58 @@ class FakeRunnerEngineTests(unittest.TestCase):
         self.assertNotIn("--board-sim", second)
         self.assertNotIn("--fast", second)
         self.assertEqual([second[i + 1] for i, a in enumerate(second) if a == "--define"], ["SECOND_FLAG=2"])
+
+    def test_capture_utc_flows_from_wait_to_trips_check(self):
+        sc = self.write_sc("capture_case", (
+            'name="capture_case"\ndescription="Capture UTC"\ntimeout=10\n'
+            '[[step]]\nwait="Setup complete"\ntimeout=5\n'
+            '[[step]]\ndo="power cut"\n'
+            '[[step]]\nwait="GPS stopped:.*world UTC="\nstream="gps"\ncapture_utc="cut"\ntimeout=5\n'
+            '[[step]]\ndo="quit"\n'
+            '[[step]]\ncheck="trips"\ncount=1\nend_ref="cut"\nend_max_lag_seconds=5\n'
+        ))
+        write_trip_pair(self.root / "state/scn-capture_case", "2026-12", "2026-12-10T10-00-00Z",
+                        distance_miles=0.2, start_time="2026-12-10T10:00:00+00:00",
+                        end_time="2026-12-10T10:01:00+00:00")
+        res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner)
+        self.assertEqual(res.status, "PASS", scenario.format_result(res))
+
+    def test_events_within_polls_until_the_clear_is_uploaded(self):
+        sc = self.write_sc("poll_case", (
+            'name="poll_case"\ndescription="Poll events"\ntimeout=10\n'
+            '[[step]]\nwait="Setup complete"\ntimeout=5\n'
+            '[[step]]\ncheck="events"\nwithin=5\nsnapshot_accepted=true\nraised=[3002]\ncleared=[3002]\nno_active=true\n'
+            '[[step]]\ndo="quit"\n'
+        ))
+        state = self.root / "state/scn-poll_case"
+        make_events_db(state, events=[(3002, "raise")], conditions=[(3002, "active")])
+
+        def upload_clear():
+            with closing(sqlite3.connect(state / "data/diagnostics/events.db")) as db, db:
+                db.execute("INSERT INTO events VALUES ('emu-01', 'b1', 2, 3002, ?)",
+                           (json.dumps({"code": 3002, "transition": "clear"}),))
+                db.execute("UPDATE device_conditions SET state='clear' WHERE code=3002")
+
+        timer = threading.Timer(1.2, upload_clear)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner)
+        self.assertEqual(res.status, "PASS", scenario.format_result(res))
+        self.assertFalse(timer.is_alive())
+
+    def test_events_within_reports_the_last_failure_when_time_runs_out(self):
+        sc = self.write_sc("poll_timeout", (
+            'name="poll_timeout"\ndescription="Poll events"\ntimeout=10\n'
+            '[[step]]\nwait="Setup complete"\ntimeout=5\n'
+            '[[step]]\ncheck="events"\nwithin=0.5\nno_active=true\n'
+            '[[step]]\ndo="quit"\n'
+        ))
+        make_events_db(self.root / "state/scn-poll_timeout", events=[(3002, "raise")], conditions=[(3002, "active")])
+        res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner)
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.failure.step_label, "step 2: check events")
+        self.assertIn("found active: [3002]", res.failure.expected)
+        self.assertIn("still failing after 0.5 s", res.failure.expected)
 
     def test_forbid_serial_checked_before_restart(self):
         sc = self.write_sc("forbid_before_restart", (

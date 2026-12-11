@@ -245,6 +245,8 @@ accepts a Windows path and converts it; `-Distro` chooses another WSL
 distribution. Environment variables for the WSL programs can be set inside
 WSL; `TRACKER_DIR` is also accepted by the PowerShell launcher.
 
+Pass `--no-sd` to `run.py` to boot with no microSD card attached from power-on (trips and diagnostics use internal flash only).
+
 `--board-sim` starts `esp-emu/board_sim.py`, replacing the fixed I2C register
 board. Board commands (`usb`, `power short`/`long`, `boot`, `battery`,
 `battery-mv`, `die`, `air`, `rtc`) go to its local control socket, alongside the
@@ -269,7 +271,7 @@ print an error and never stop the run.
 | `server down` / `server up` | Stops or restarts the throwaway local ingest server on `127.0.0.1` | Uploads fail (`HTTP -1`, `E5003`) and stay queued; after `server up`, retries succeed with `HTTP 200` and clear `E5003` |
 | `server token wrong` / `server token right` | Restarts the local server with a mismatched throwaway token or restores the board's token (the firmware keeps its own) | Uploads fail with `HTTP 401` (`E5004`); after `server token right`, retries upload with `HTTP 200` and clear `E5004`. Diagnostics `/v1/device-events` keeps a 60-minute backoff after a 401 until that time elapses or a `reset` clears it |
 | `server error on` / `server error off` | Makes the local server return `HTTP 503` for uploads and diagnostics (`/health` stays `200`), then restores normal replies | Uploads fail with `HTTP 503` (`E5008`) and stay queued; `server error off` lets retries succeed with `HTTP 200`. With `server token wrong` also set, the 503 wins |
-| `gps sky off` / `gps sky on` | Removes or restores GPS fixes while keeping the antenna healthy | Prevents trips from starting (`E3002` after 2 minutes idle) or ends an active trip after 5 minutes without a fix (`E3005`, `"No GPS fix for 5 min during trip -- finalizing."`) |
+| `gps sky on` / `off` / `weak` / `worst` | Switches GPS sky visibility while keeping the antenna healthy: clear sky (`on`), complete fix loss (`off`), or seeded degraded-sky multipath under concrete (`weak` = typical garage where >90% of fixes fail the in-trip trust gate; `worst` = worst-plausible garage where a fraction pass with speed jitter sometimes exceeding 2 mph) | `off` prevents trips from starting (`E3002` after 2 minutes idle) or ends an active trip after 5 minutes without a fix (`E3005`, `"No GPS fix for 5 min during trip -- finalizing."`). `weak` and `worst` keep valid 3D fixes with correlated 4–15 m position walk, elevated `hAcc`/`sAcc` and speed jitter to exercise the firmware's NAV-PVT trust gate and 5-minute cooldown |
 | `gps antenna off` / `gps antenna on` | Simulates an unplugged GPS antenna (high AGC and weak satellite signals) | After the firmware's 2-minute check window, raises `E3009` (`GPS_ANTENNA_SUSPECT`); `gps antenna on` clears it on the next RF check |
 | `gps ack off` / `gps ack on` | Stops or restores `UBX-CFG-VALSET` replies from the GPS receiver | Applies at the next boot or reset: five retries time out (`E3004`, `"GPS not configured after 5 attempts"`), and after a `power cut` the firmware falls back to RMC speed |
 | `reset` | Sends ESP-EMU `reset --soft` inside the running emulator process | Software reset; RAM clears while the external GPS keeps its settings |
@@ -280,6 +282,15 @@ the same runner session.
 
 **Limits of emulated faults:**
 
+- **Degraded sky (`weak` / `worst`) models a MAX-M10S under concrete.** Both modes
+  keep a valid 3D fix (`antStatus=OK`, moderate AGC so `E3009` does not fire) while
+  applying a deterministic, seeded correlated AR(1) random walk, fluctuating `hAcc`/`sAcc`,
+  and parked speed jitter. `weak` models a deep concrete deck (5 SVs, ~18 m typical `hAcc`,
+  ~1.65 m/s typical `sAcc`, ~5% of fixes passing the in-trip 10 m / 1.0 m/s gate); `worst`
+  models a partial-sky garage deck or ramp with strong multipath reflections (7 SVs,
+  ~11.5 m typical `hAcc`, ~1.15 m/s typical `sAcc`, ~26% passing the in-trip gate and
+  occasional speed bursts over 2 mph). Real concrete structures vary widely, so bench and
+  garage checks on hardware remain the final word.
 - **Same-boot WiFi switching is opt-in (`--gdb-wifi`).** ESP-EMU v1.5.0 has no
   runtime AP switch, so by default `wifi off` and `wifi on` change `--wifi-ssid`
   on the next ESP-EMU restart (`power cut` or a PMU `power long` / `power short`

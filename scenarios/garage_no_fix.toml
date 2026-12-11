@@ -1,0 +1,28 @@
+name = "garage_no_fix"
+description = "Driving into a garage with complete GPS fix loss finalizes after 5 min, uploads exact driven distance, and starts no phantom trip."
+route = "routes/garage_trip.route"
+board_sim = true
+timeout = 540
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { wait = 'Parked GPS continues:', stream = "gps", timeout = 90 },
+  { do = "gps sky off" },
+  { wait = 'No GPS fix for 5 min during trip -- finalizing\.', timeout = 150 },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx' },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 90 },
+  # Stay parked with sky off until >= 15 min emulated total since stop
+  { wait = 'Parked GPS continues:', stream = "gps", count = 22, timeout = 240 },
+  # Restore sky while still parked: still no new trip
+  { do = "gps sky on" },
+  { wait = 'Parked GPS continues:', stream = "gps", count = 3, timeout = 90 },
+  # Wait for the recovery to reach the server; a fixed wait can quit before the upload
+  { check = "events", within = 90, raised = [3005, 3002], cleared = [3005, 3002], no_active = true },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.45, max_distance_miles = 0.55 },
+  { check = "forbid", patterns = ['Trip started: /trips/t0*2\.gpx'] },
+  { check = "events", snapshot_accepted = true, raised = [3005, 3002], cleared = [3005, 3002], no_active = true },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]

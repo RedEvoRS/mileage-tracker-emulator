@@ -1,0 +1,46 @@
+name = "cut_during_repair"
+description = "Mid-trip power cut followed by repeated power cuts across fixed boot delays bracketing in-place repair still preserves and uploads the trip once without E4007."
+route = "routes/cut_trip.route"
+board_sim = true
+timeout = 300
+forbid_serial = ["Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = 'Trip storage: microSD' },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { sleep = 3.0 },
+  { do = "power cut" },
+  { wait = 'GPS stopped:.*world UTC=', stream = "gps", capture_utc = "cut" },
+
+  # Fixed delays after boot banner spanning before, around/during, and after fsck repair
+  { wait = '=== Stage 4: Trip Logger ===' },
+  { sleep = 0.04 },
+  { do = "power cut" },
+
+  { wait = '=== Stage 4: Trip Logger ===' },
+  { sleep = 0.11 },
+  { do = "power cut" },
+
+  { wait = '=== Stage 4: Trip Logger ===' },
+  { sleep = 0.14 },
+  { do = "power cut" },
+
+  { wait = '=== Stage 4: Trip Logger ===' },
+  { sleep = 0.17 },
+  { do = "power cut" },
+
+  { wait = '=== Stage 4: Trip Logger ===' },
+  { sleep = 0.30 },
+  { do = "power cut" },
+
+  # Final normal boot: trip must upload exactly once with all points up to the first cut
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 90 },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server", timeout = 90 },
+  { wait = 'Parked GPS continues:', stream = "gps", count = 2, timeout = 60 },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.08, end_ref = "cut", end_max_lag_seconds = 5.0 },
+  { check = "events", snapshot_accepted = true, absent = [4007], no_active = true },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]
