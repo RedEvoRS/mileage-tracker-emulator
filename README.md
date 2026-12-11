@@ -274,6 +274,7 @@ print an error and never stop the run.
 | `gps ack off` / `gps ack on` | Stops or restores `UBX-CFG-VALSET` replies from the GPS receiver | Applies at the next boot or reset: five retries time out (`E3004`, `"GPS not configured after 5 attempts"`), and after a `power cut` the firmware falls back to RMC speed |
 | `reset` | Sends ESP-EMU `reset --soft` inside the running emulator process | Software reset; RAM clears while the external GPS keeps its settings |
 | `power cut` | Stops ESP-EMU abruptly without the firmware's clean shutdown, resets the simulated PMU/OLED (`--board-sim`), and boots again as from power-on | Cold boot (`rst:0x1 (POWERON)`, `power-off source 0x00`). Mid-trip cuts leave the open GPX unclosed so the next boot repairs it (`fsck: repaired ...`, `E4010`) and uploads it without losing earlier trips |
+| `power cut hold` / `power resume` | Same abrupt cut as `power cut`, but leaves ESP-EMU stopped until `power resume` so offline tools can inspect `sd.img` while the chip is off | Same cold boot on `power resume` |
 
 SD presence, WiFi state and GPS fault settings stay active across reboots inside
 the same runner session.
@@ -431,6 +432,49 @@ page assets and `oled.png` with strict CSP and frame/sniff headers, and
 requires a per-run token header plus `Content-Type: application/json` for
 `POST /command`.
 
+## Power-cut soak
+
+`tools/power_cut_soak.py` runs repeated seeded power-cut and reboot cycles on
+one or more `soak-*` boards (`--board-sim --fast`), checking the SD image with
+`tools/fatcheck.py` after every cut while ESP-EMU is held stopped (`power cut
+hold` / `power resume`) and watching the next boot's serial log and local
+`events.db` for `E4011`, `E4008`, `E4006`, `E4007` and crashes (`Guru
+Meditation` / `Backtrace:`).
+
+**What it can and can't find:**
+
+- **Can find:** firmware, FatFs or driver write-ordering bugs, or a write to the
+  wrong SD sector, across hundreds of cuts while driving (`a`), uploading and
+  deleting (`b`), acknowledging diagnostics (`c`), early in boot (`d`), during
+  clean idle power-off (`e`), racing USB return or a cut against shutdown (`f`),
+  and during/after an ingest outage (`g`).
+- **Can't rule out:** card-internal damage, controller firmware bugs, or torn
+  sector writes. Because ESP-EMU commits every completed SD sector write and
+  never tears a sector, a clean soak does not prove a physical microSD card
+  survives real power loss.
+
+Run a soak from WSL or Linux (with `TRACKER_DIR` set if not a sibling checkout):
+
+```bash
+python3 tools/power_cut_soak.py --cycles 300 --boards 3 --seed 1
+python3 tools/power_cut_soak.py --cycles 50 --board soak-01 --weights a=25,b=20,c=25,d=20,f=10
+python3 tools/fatcheck.py state/soak-01/sd.img            # standalone offline FAT32 check
+```
+
+To replay a failing run or an individual cycle seed:
+
+```bash
+python3 tools/power_cut_soak.py --board soak-replay --seed <worker_seed> --cycles <cycle>
+python3 tools/power_cut_soak.py --board soak-replay --cycle-seed <cycle_seed>
+```
+
+Every run writes a JSON summary to `state/soak-summary-<timestamp>.json` (or
+`--summary-json`), keeping board state and logs under `state/soak-*`. If the
+checker reports `damaged` or the firmware reports `E4011` or a crash, that
+board stops immediately and copies `sd.img`, the pre-cycle `sd_prev.img`, logs,
+`events.db`, serial tail, and FAT0/FAT1 sector 0 hex dumps into
+`state/soak-failures/<timestamp>_<board>_c<cycle>_s<seed>/`.
+
 ## Checks
 
 These need no emulator and no board. Run them from this repository before
@@ -497,6 +541,8 @@ world/                  GPS receiver model (C++), its C interface, GPS and OLED 
 routes/                 Route files for the GPS model
 tests/                  Tests (run locally), OLED pixel fixtures in tests/fixtures/oled/
 docs/                   The ESP-EMU trial report and how-to
+tools/fatcheck.py       Offline FAT32 consistency checker for SD card images
+tools/power_cut_soak.py Seeded power-cut soak driver across driving, upload, ack, boot and shutdown
 tools/check_pii.py      Personal-information scan, run before every push
 .github/workflows/       pii-scan.yml: the same scan on every pull request (the only CI)
 ```

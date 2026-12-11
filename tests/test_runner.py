@@ -232,6 +232,14 @@ class FaultControlTests(unittest.TestCase):
         def power_cut():
             self.calls.append(("power_cut",))
 
+        def power_cut_hold():
+            self.calls.append(("power_cut_hold",))
+            self.running = False
+
+        def power_resume():
+            self.calls.append(("power_resume",))
+            self.running = True
+
         return runner.Controller(
             sd_path=Path("/tmp/with space/sd.img"),
             has_board=has_board,
@@ -242,6 +250,8 @@ class FaultControlTests(unittest.TestCase):
             stop_server=stop_server,
             start_server=start_server,
             power_cut=power_cut,
+            power_cut_hold=power_cut_hold,
+            power_resume=power_resume,
             wifi_control=wifi_control,
             wifi_fallback_reason=wifi_fallback_reason,
         )
@@ -361,6 +371,17 @@ class FaultControlTests(unittest.TestCase):
         self.running = False
         self.assertEqual(ctl.execute("reset"), "error chip is powered off")
         self.assertEqual(ctl.execute("power cut"), "error chip is powered off")
+        self.assertEqual(ctl.execute("power cut hold"), "error chip is powered off")
+        self.assertEqual(ctl.execute("power resume"), "error chip is not held off from power cut")
+
+        self.running = True
+        self.assertEqual(ctl.execute("power resume"), "error chip is already running")
+        self.assertEqual(ctl.execute("power cut hold"), "ok power cut; held off")
+        self.assertFalse(self.running)
+        self.assertTrue(ctl.cut_held)
+        self.assertEqual(ctl.execute("power resume"), "ok power resumed")
+        self.assertTrue(self.running)
+        self.assertFalse(ctl.cut_held)
 
         no_board = self.make_controller(has_board=False)
         self.assertIn("--board-sim", no_board.execute("usb off"))
