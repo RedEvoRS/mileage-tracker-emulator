@@ -176,6 +176,16 @@ def write_soak_route(path: Path, legs: int = 6000) -> Path:
     return path
 
 
+def resumed_rng(worker_seed: int, completed_cycles: int) -> random.Random:
+    """Continue the same seeded sequence after a clean process rollover."""
+    if completed_cycles < 0:
+        raise ValueError("completed cycles must be non-negative")
+    rng = random.Random(worker_seed)
+    for _ in range(completed_cycles):
+        rng.randrange(0, 2**32)
+    return rng
+
+
 def snapshot_image(src: Path, dst: Path) -> None:
     """Copy a raw SD image while skipping all-zero 1 MiB blocks."""
     tmp = dst.with_suffix(".tmp")
@@ -263,8 +273,8 @@ def preserve_failure(state_dir: Path, board: str, rec: CycleRecord, fat_report: 
         "cycle": asdict(rec), "fatcheck": fat_report.to_dict(), "replay_full_history": replay,
         "replay_single_cycle": (f"python3 tools/power_cut_soak.py --board {replay_board} "
                                 f"--cycle-seed {rec.cycle_seed} --only-type {rec.cycle_type}"),
-        "replay_note": ("Use the recorded firmware. Full history covers this run only. "
-                        + ("Restore its initial board state before replaying a resumed run." if resumed
+        "replay_note": ("Use the recorded firmware. Full history replays the worker seed sequence through this cycle. "
+                        + ("Restore the original starting board state for a resumed history." if resumed
                            else "Single-cycle replay starts with a fresh card.")),
         "serial_tail": serial_tail[-40:],
     }
@@ -284,10 +294,11 @@ def preserve_failure(state_dir: Path, board: str, rec: CycleRecord, fat_report: 
 class SoakWorker:
     def __init__(self, board: str, worker_seed: int, cycle_count: int, weights: dict[str, float],
                  args: argparse.Namespace, stop_event: threading.Event, print_lock: threading.Lock,
-                 fixed_cycle_seed: int | None = None):
+                 fixed_cycle_seed: int | None = None, start_cycle: int = 0):
         self.board, self.worker_seed, self.cycle_count = board, worker_seed, cycle_count
         self.weights, self.args, self.stop_event, self.print_lock = weights, args, stop_event, print_lock
         self.fixed_cycle_seed = fixed_cycle_seed
+        self.start_cycle = start_cycle
         self.state_dir = ROOT / "state" / board
         self.route_path = ROOT / "state" / f".{board}.soak.route"
         self.sd_path, self.prev_path = self.state_dir / "sd.img", self.state_dir / "sd_prev.img"
@@ -474,7 +485,7 @@ class SoakWorker:
 
     def run(self) -> list[CycleRecord]:
         write_soak_route(self.route_path)
-        driver, worker_rng = RunnerDriver(self._build_cmd(), ROOT), random.Random(self.worker_seed)
+        driver, worker_rng = RunnerDriver(self._build_cmd(), ROOT), resumed_rng(self.worker_seed, self.start_cycle)
         try:
             self._log(f"starting (worker_seed={self.worker_seed}, cycles={self.cycle_count})")
             with self.args.startup_lock if self.args.stagger_start else nullcontext():
@@ -493,7 +504,7 @@ class SoakWorker:
                 self._cmd(driver, "power cut hold")
             stopped_by = "cut_hold"
 
-            for idx in range(1, self.cycle_count + 1):
+            for idx in range(self.start_cycle + 1, self.cycle_count + 1):
                 if self.stop_event.is_set() or (self.args.deadline is not None and time.monotonic() >= self.args.deadline):
                     break
                 if (self.state_dir / ".soak-stop").exists():
@@ -654,6 +665,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--only-type", choices=CYCLE_TYPES, default=None)
     ap.add_argument("--weights", default=None)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--cycle-offsets", type=Path,
+                    help="JSON board-to-completed-cycle counts; continue seeds with --resume")
     ap.add_argument("--start-utc", default=DEFAULT_START_UTC)
     ap.add_argument("--fast-scale", type=float, default=7.0)
     ap.add_argument("--keep-prev-image", action=argparse.BooleanOptionalAction, default=True)
@@ -694,13 +707,28 @@ def main(argv: list[str] | None = None) -> int:
         base, rem = divmod(args.cycles, args.boards)
         counts = [base + (1 if i < rem else 0) for i in range(args.boards)]
 
+    offsets = {}
+    if args.cycle_offsets:
+        if not args.resume or args.cycle_seed is not None:
+            ap.error("--cycle-offsets requires --resume and cannot be combined with --cycle-seed")
+        try:
+            offsets = json.loads(args.cycle_offsets.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            ap.error(f"cannot read cycle offsets: {exc}")
+        limits = dict(zip(boards, counts, strict=True))
+        if not isinstance(offsets, dict) or any(
+            b not in limits or type(n) is not int or not 0 <= n <= limits[b] for b, n in offsets.items()
+        ):
+            ap.error("cycle offsets must map selected boards to counts between zero and their cycle target")
+
     stop_event, print_lock = threading.Event(), threading.Lock()
     signal.signal(signal.SIGINT, lambda *_: stop_event.set())
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
 
     workers = [
-        SoakWorker(b, args.seed + i, n, weights, args, stop_event, print_lock, fixed_cycle_seed=args.cycle_seed)
+        SoakWorker(b, args.seed + i, n, weights, args, stop_event, print_lock, fixed_cycle_seed=args.cycle_seed,
+                   start_cycle=offsets.get(b, 0))
         for i, (b, n) in enumerate(zip(boards, counts, strict=True)) if n > 0
     ]
     started, all_records, errors = time.monotonic(), [], []
@@ -716,7 +744,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[{w.board}] ERROR: {exc}", file=sys.stderr, flush=True)
 
     summary = summarize_records(all_records, time.monotonic() - started)
-    summary.update(seed=args.seed, boards=boards, weights=weights, errors=errors,
+    summary.update(seed=args.seed, boards=boards, weights=weights, cycle_offsets=offsets, errors=errors,
                    records=[asdict(r) for r in all_records])
     out_json = args.summary_json or (
         ROOT / "state" / f"soak-summary-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"

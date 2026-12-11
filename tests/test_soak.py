@@ -17,6 +17,17 @@ import power_cut_soak as soak  # noqa: E402
 
 
 class SoakHelperTests(unittest.TestCase):
+    def test_seed_sequence_continues_without_repeating_after_rollover(self):
+        for seed, offset in ((782100, 121), (782101, 138), (782102, 126)):
+            uninterrupted = soak.resumed_rng(seed, 0)
+            all_seeds = [uninterrupted.randrange(0, 2**32) for _ in range(offset + 20)]
+            continued = soak.resumed_rng(seed, offset)
+            tail = [continued.randrange(0, 2**32) for _ in range(20)]
+            self.assertEqual(tail, all_seeds[offset:])
+            self.assertNotEqual(tail[0], all_seeds[0])
+        with self.assertRaises(ValueError):
+            soak.resumed_rng(1, -1)
+
     def test_failure_replay_keeps_late_trip_plan(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

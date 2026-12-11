@@ -491,6 +491,8 @@ include `h=8` in `--weights` to add late-trip cuts to a mixed run.
 `--stagger-start` starts one board at a time while Linux load is below 23;
 create `state/<board>/.soak-stop` to stop that board between cycles.
 Use `--start-load-limit 0` to keep serial startup without the load wait.
+For a clean rollover, `--resume --cycle-offsets <json>` accepts completed
+cycle counts by board, preserving each worker's seed sequence and cycle numbers.
 
 ## Checks
 
