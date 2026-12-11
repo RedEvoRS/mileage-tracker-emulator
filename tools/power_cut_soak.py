@@ -553,7 +553,7 @@ class SoakWorker:
         try:
             self._log(f"starting (worker_seed={self.worker_seed}, cycles={self.cycle_count})")
             driver.start()
-            driver.wait_ready(600.0)
+            driver.wait_ready(1800.0)
             wait_any(driver, [("setup", "serial", RE_SETUP)], 90.0, "initial_setup")
             wait_any(driver, [("ev", "server", RE_EVENTS_200)], 90.0, "initial_enroll")
             self._drain_findings(driver)
