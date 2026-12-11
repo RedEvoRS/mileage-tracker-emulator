@@ -22,6 +22,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import shlex
 import signal
 import sqlite3
 import struct
@@ -284,7 +285,8 @@ def wait_any(driver: RunnerDriver, targets: list[tuple[str, str, re.Pattern[str]
 
 
 def preserve_failure(state_dir: Path, board: str, rec: CycleRecord, fat_report: fatcheck.FatCheckReport,
-                     serial_tail: list[str], prev_img: Path | None, failure_root: Path | None = None) -> Path:
+                     serial_tail: list[str], prev_img: Path | None, failure_root: Path | None = None,
+                     tracker_dir: Path | None = None) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     root = failure_root or ROOT / "state" / "soak-failures"
     out_dir = root / f"{stamp}_{board}_c{rec.cycle}_s{rec.cycle_seed}"
@@ -303,10 +305,16 @@ def preserve_failure(state_dir: Path, board: str, rec: CycleRecord, fat_report: 
             if not full and (name in ("sd.img", "sd_prev.img", "events.db", "esp-emu.log") or name is None):
                 continue
             shutil.copy2(src, out_dir / (name or src.name))
-    replay = f"python3 tools/power_cut_soak.py --board soak-replay --seed {rec.worker_seed} --cycles {rec.cycle}"
+    replay_board = f"c782{rec.arm.lower()}-replay" if rec.arm else "soak-replay"
+    replay_base = f"python3 tools/power_cut_soak.py --board {replay_board}"
+    if rec.cycle_type == "s":
+        replay_base += " --only-type s"
+    if tracker_dir:
+        replay_base += " --tracker-dir " + shlex.quote(str(tracker_dir))
+    replay = f"{replay_base} --seed {rec.worker_seed} --cycles {rec.cycle}"
     payload = {
         "cycle": asdict(rec), "fatcheck": fat_report.to_dict(), "replay_full_history": replay,
-        "replay_single_cycle": f"python3 tools/power_cut_soak.py --board soak-replay --cycle-seed {rec.cycle_seed}",
+        "replay_single_cycle": f"{replay_base} --cycle-seed {rec.cycle_seed}",
         "serial_tail": serial_tail[-40:],
     }
     (out_dir / "report.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -722,7 +730,7 @@ class SoakWorker:
                 if stop_board or sig["full_match"] or any(f["kind"] == "E4008" for f in findings):
                     fdir = preserve_failure(self.state_dir, self.board, rec, fat_rep, driver.by_stream["serial"],
                                             self.prev_path if self.args.keep_prev_image else None,
-                                            self.args.failure_root)
+                                            self.args.failure_root, self.args.tracker_dir)
                     rec.failure_dir = str(fdir)
                 self._append_record(rec)
                 if stop_board:

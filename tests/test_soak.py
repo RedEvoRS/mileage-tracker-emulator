@@ -20,6 +20,19 @@ import power_cut_soak as soak  # noqa: E402
 
 
 class SoakHelperTests(unittest.TestCase):
+    def test_failure_replay_keeps_hotswap_type_firmware_checkout_and_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rec = soak.CycleRecord("unit", 3, 2, 42, "s", "ack_write", 0.1, None, "ok", arm="C")
+            report = soak.fatcheck.FatCheckReport("fixture")
+            bundle = soak.preserve_failure(root / "board", "unit", rec, report, [], None,
+                                           root / "failures", Path("/synthetic/fw v107"))
+            payload = json.loads((bundle / "report.json").read_text())
+            for key in ("replay_full_history", "replay_single_cycle"):
+                self.assertIn("--board c782c-replay", payload[key])
+                self.assertIn("--only-type s", payload[key])
+                self.assertIn("fw v107", payload[key])
+
     def test_boot_observation_separates_delayed_old_events(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "events.db"
