@@ -119,12 +119,12 @@ class RunnerTests(unittest.TestCase):
             config = dict(port=12345, token="fixture-token", enrolled=False)
 
             def compile_fixture(*args, **kwargs):
-                output = root / "build/emu-01/binaries"
+                output = root / "alternate-build/emu-01/binaries"
                 output.mkdir(parents=True, exist_ok=True)
                 for suffix in ("merged.bin", "elf"):
                     (output / f"04_trip_logger.ino.{suffix}").write_bytes(b"fixture")
 
-            with patch.object(runner, "ROOT", root), \
+            with patch.object(runner, "ROOT", root), patch.object(runner, "build_root", return_value=root / "alternate-build"), \
                     patch.object(runner.subprocess, "check_output", return_value=b"{}"), \
                     patch.object(runner.subprocess, "run", side_effect=compile_fixture) as compile_call:
                 runner.build(args, config)
@@ -233,7 +233,7 @@ class FakeGuard:
 
 
 class FaultControlTests(unittest.TestCase):
-    def make_controller(self, *, has_board=True, running=True, wifi_control=None, wifi_fallback_reason=None):
+    def make_controller(self, *, has_board=True, running=True, wifi_control=None, wifi_fallback_reason=None, **extra):
         self.running = running
         self.calls = []
         self.emu_replies = {}
@@ -286,7 +286,7 @@ class FaultControlTests(unittest.TestCase):
             wifi_control=wifi_control,
             wifi_fallback_reason=wifi_fallback_reason,
             card_guard=self.guard, notify=self.notes.append,
-            sleep=lambda seconds: None, clock=lambda: 0.0,
+            sleep=lambda seconds: None, clock=lambda: 0.0, **extra,
         )
 
     def test_sd_out_and_in_track_state_and_honor_emu_errors(self):
@@ -385,6 +385,18 @@ class FaultControlTests(unittest.TestCase):
         self.assertIn("next boot", ctl.execute("gps sky on"))
         self.assertEqual(ctl.gps_state["sky"], "on")
         self.assertEqual(len(self.calls), 3)
+
+    def test_inspection_and_firmware_selection(self):
+        actions = []
+        ctl = self.make_controller(inspect_chip=lambda value: actions.append(value) or "ok",
+                                   select_firmware=lambda bank: actions.append(bank) or "ok")
+        self.assertEqual(ctl.execute("inspect hold"), "ok")
+        self.assertEqual(ctl.execute("inspect release"), "ok")
+        self.assertTrue(ctl.execute("firmware startup").startswith("error"))
+        self.assertEqual(actions, [True, False])
+        ctl.execute("power cut hold")
+        self.assertEqual(ctl.execute("firmware startup"), "ok")
+        self.assertEqual(actions[-1], "startup")
 
     def test_gps_status_queries_only_while_running(self):
         ctl = self.make_controller()

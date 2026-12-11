@@ -71,39 +71,77 @@ class FatLayout:
 
 
 class FatCheckTests(unittest.TestCase):
-    def test_signature_782_requires_all_four_parts_and_checks_crc(self):
+    def test_signature_782_recovers_ack_crc_and_directory_on_wiped_fat(self):
         with tempfile.TemporaryDirectory() as tmp:
             img, lay = self._fresh_image(tmp)
             self.assertFalse(fatcheck.signature_782(img)["full_match"])
             lay.write_cluster(lay.root_clus, _make_dir_entry(b"DIAG       ", 0x10, 3))
             lay.write_cluster(3, _make_dir_entry(b"ACK-1      ", 0x20, 0))
+            with img.open("r+b") as f:
+                f.seek(9 * 512)
+                f.write(bytes(lay.data_off - 9 * 512))
             ack = bytearray(512)
             ack[:4] = b"ELG2"
             struct.pack_into("<Q", ack, 8, 1)
             struct.pack_into("<Q", ack, 32, 477)
             struct.pack_into("<I", ack, 76, zlib.crc32(ack[:76]))
-            with img.open("r+b") as f:
-                f.seek(9 * 512)
-                f.write(bytes(lay.data_off - 9 * 512))
-            lay.write_fat_sector0(bytes(ack))
-            sig = fatcheck.signature_782(img)
-            self.assertTrue(sig["full_match"], sig)
-            self.assertTrue(sig["ack_crc"][0]["as_is"])
             struct.pack_into("<II", ack, 0, 0, 0x7FFFFFFF)
-            lay.write_fat_sector0(bytes(ack))
+            lay.write_fat_sector0(ack)
             sig = fatcheck.signature_782(img)
+            self.assertEqual(sig["fat_region_zeroed"], 1)
             self.assertTrue(sig["full_match"], sig)
-            self.assertFalse(sig["ack_crc"][0]["as_is"])
-            self.assertTrue(sig["ack_crc"][0]["restored_header"])
-            ack[40] ^= 1
-            lay.write_fat_sector0(bytes(ack))
+            self.assertFalse(sig["ack_crc_as_is"])
+            self.assertTrue(sig["ack_crc_restored_header"])
+            ack[20] ^= 1
+            lay.write_fat_sector0(ack)
             self.assertFalse(fatcheck.signature_782(img)["ack_record_in_fat"])
+            self.assertFalse(fatcheck.signature_782(img)["full_match"])
 
     def _fresh_image(self, tmp: str) -> tuple[Path, FatLayout]:
         img = Path(tmp) / "card.img"
         with patch("builtins.print"):
             mkfat32.create_fat32(str(img), size_mib=36, spc=1)
         return img, FatLayout(img)
+
+    def test_signature_782_reads_an_intact_ack_record_as_is(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            img, lay = self._fresh_image(tmp)
+            lay.write_cluster(lay.root_clus, _make_dir_entry(b"DIAG       ", 0x10, 3))
+            lay.write_cluster(3, _make_dir_entry(b"ACK-1      ", 0x20, 0))
+            ack = bytearray(512)
+            ack[:4] = b"ELG2"
+            struct.pack_into("<Q", ack, 8, 1)
+            struct.pack_into("<I", ack, 76, zlib.crc32(ack[:76]))
+            lay.write_fat_sector0(bytes(ack))
+            sig = fatcheck.signature_782(img)
+            self.assertTrue(sig["ack_crc_as_is"], sig)
+            self.assertTrue(sig["ack_record_in_fat"])
+            self.assertTrue(sig["diag_single_ack_cluster0"])
+            self.assertTrue(sig["full_match"], sig)  # a fresh card has an all-zero FAT region
+
+    def test_signature_requires_four_independent_features(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            img, lay = self._fresh_image(tmp)
+            healthy = fatcheck.signature_782(img)
+            self.assertFalse(healthy["full_match"])
+            self.assertFalse(healthy["fat0_overwritten_both"])
+            lay.write_cluster(lay.root_clus, _make_dir_entry(b"DIAG       ", 0x10, 3))
+            lay.write_cluster(3, _make_dir_entry(b"ACK-1      ", 0x20, 0))
+            sector = bytearray(512)
+            sector[:4] = b"ELG2"
+            struct.pack_into("<Q", sector, 8, 1)
+            struct.pack_into("<I", sector, 76, zlib.crc32(sector[:76]))
+            struct.pack_into("<II", sector, 0, 0, 0x7fffffff)
+            lay.write_fat_sector0(sector)
+            sig = fatcheck.signature_782(img)
+            self.assertTrue(sig["full_match"], sig)
+            self.assertFalse(sig["ack_crc_as_is"])
+            self.assertTrue(sig["ack_crc_restored_header"])
+            sector[30] ^= 1
+            lay.write_fat_sector0(sector)
+            sig = fatcheck.signature_782(img)
+            self.assertFalse(sig["full_match"])
+            self.assertFalse(sig["ack_record_in_fat"])
 
     def test_clean_blank_and_populated_images_are_ok(self):
         with tempfile.TemporaryDirectory() as tmp:

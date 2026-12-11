@@ -35,10 +35,6 @@ import web_ui
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build_root():
-    return Path(os.environ.get("EMU_BUILD_ROOT", ROOT / "build")).expanduser()
-
-
 DEFAULT_ROUTE = ROOT / "routes/quick_trip.route"
 FQBN = "esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashSize=8M,PSRAM=enabled"
 SSID, SSID_OFF, PASSWORD = "emu-wifi", "emu-wifi-off", "emu-wifi-pass"
@@ -68,9 +64,30 @@ if c.get('error_status'):
         if request.path != '/health':
             request.get_data(cache=False)
             return ('simulated server error', code)
+handler = None
+if c.get('upload_gate'):
+    from pathlib import Path
+    import time
+    from werkzeug.serving import WSGIRequestHandler
+
+    class PacedUploadReply(WSGIRequestHandler):
+        def end_headers(self):
+            if self.command == 'POST' and self.path == '/upload':
+                try:
+                    release = float(Path(c['upload_gate']).read_text())
+                except (FileNotFoundError, ValueError):
+                    release = 0
+                release = min(release, time.monotonic() + 12)
+                while time.monotonic() < release:
+                    self.send_header('X-Emulator-Wait', '1')
+                    self.flush_headers()
+                    time.sleep(min(0.2, max(0.0, release - time.monotonic())))
+            super().end_headers()
+
+    handler = PacedUploadReply
 # Single-threaded so ingest's SIGALRM-bounded body drain runs on the main thread
 # (matching Gunicorn sync workers) and 401 replies do not reset large uploads.
-app.app.run(host='127.0.0.1', port=c['port'], debug=False, threaded=False, use_reloader=False)
+app.app.run(host='127.0.0.1', port=c['port'], debug=False, threaded=False, use_reloader=False, request_handler=handler)
 """
 
 
@@ -148,7 +165,12 @@ def tracker_version(tracker):
                 os.environ[name] = value
 
 
-def build(args, config):
+def build_root():
+    """Firmware build output; a Linux disk in WSL builds much faster."""
+    return Path(os.environ.get("EMU_BUILD_ROOT", ROOT / "build")).expanduser().resolve()
+
+
+def build(args, config, *, variant=None):
     tracker = args.tracker_dir
     source = tracker / "firmware/04_trip_logger"
     if not (source / "04_trip_logger.ino").is_file():
@@ -173,6 +195,8 @@ def build(args, config):
         digest.update(b"defines\0" + " ".join(defines).encode("ascii"))
     key = digest.hexdigest()
     folder = build_root() / args.board
+    if variant:
+        folder = folder / variant
     sketch, output = folder / "04_trip_logger", folder / "binaries"
     merged, elf = output / "04_trip_logger.ino.merged.bin", output / "04_trip_logger.ino.elf"
     cache = folder / "inputs.sha256"
@@ -539,7 +563,7 @@ class Controller:
 
     def __init__(self, *, sd_path, has_board, emu_running, emu_control, gps_control,
                  board_control, stop_server, start_server, power_cut,
-                 power_cut_hold=None, power_resume=None,
+                 power_cut_hold=None, power_resume=None, inspect_chip=None, select_firmware=None,
                  wifi_control=None, wifi_fallback_reason=None, usb_on=True,
                  reseat_hold_ms=card_swap.RESEAT_HOLD_MS, card_guard=None, notify=print,
                  sleep=time.sleep, clock=time.monotonic):
@@ -554,6 +578,8 @@ class Controller:
         self._power_cut = power_cut
         self._power_cut_hold = power_cut_hold
         self._power_resume = power_resume
+        self._inspect_chip = inspect_chip
+        self._select_firmware = select_firmware
         self._wifi_control = wifi_control
         self._wifi_fallback_reason = wifi_fallback_reason
         self.usb_on = bool(usb_on)
@@ -662,6 +688,12 @@ class Controller:
             board_help = "; board: usb, power short|long, boot, battery, battery-mv, die, air, rtc" if self.has_board else ""
             return ("ok commands: sd out|in|reseat [ms]|guard, wifi off|on, server down|up|token wrong|right|error on|off, "
                     f"gps sky|antenna|ack off|on, reset, power cut [hold], power resume, quit{board_help}")
+        if head == "inspect" and self._inspect_chip and words[1:] in (["hold"], ["release"]):
+            return self._inspect_chip(words[1] == "hold")
+        if head == "firmware" and self._select_firmware and len(words) == 2:
+            if self._emu_running():
+                return "error select firmware while powered off"
+            return self._select_firmware(words[1])
         if head == "reset":
             if len(words) != 1:
                 return "error usage: reset"
@@ -764,10 +796,6 @@ class Controller:
                 self.sd_inserted = True
                 return "ok sd in (firmware remounts on reboot)"
             return "error usage: sd out | sd in | sd reseat [ms] | sd guard"
-        if words == ["gps", "status"]:
-            if not self._emu_running():
-                return "error chip is powered off"
-            return self._gps_control("status")
         if head == "wifi":
             if len(words) == 2 and words[1] in ("off", "on"):
                 want_on = words[1] == "on"
@@ -831,6 +859,10 @@ class Controller:
                 return f"ok server error {words[2]} (server is down; applies on server up)"
             return "error usage: server down | server up | server token wrong|right | server error on|off"
         if head == "gps":
+            if words == ["gps", "status"]:
+                if not self._emu_running():
+                    return "error chip is powered off"
+                return self._gps_control("status")
             if len(words) == 3 and words[1] in ("sky", "antenna", "ack") and words[2] in ("on", "off"):
                 kind, state = words[1], words[2]
                 if self._emu_running():
@@ -843,7 +875,7 @@ class Controller:
                     return f"ok gps {kind} {state}"
                 self.gps_state[kind] = state
                 return f"ok gps {kind} {state} (saved for next boot)"
-            return "error usage: gps sky|antenna|ack off|on"
+            return "error usage: gps status | sky|antenna|ack off|on"
         if head in BOARD_COMMANDS:
             if not self.has_board:
                 return f"error {head} requires --board-sim"
@@ -925,8 +957,11 @@ def run(args, state, config, merged, elf, lock_fd=None):
         nonlocal server
         proc = session.start("server", [str(args.server_python), "-B", "-u", "-c", SERVER],
                              stdin=subprocess.PIPE, cwd=str(ROOT))
-        json.dump(server_payload(config, data, args.tracker_dir / "server/mileage-ingest",
-                                 token_ok=token_ok, error_status=error_status), proc.stdin)
+        payload = server_payload(config, data, args.tracker_dir / "server/mileage-ingest",
+                                 token_ok=token_ok, error_status=error_status)
+        if args.pace_upload_reply:
+            payload["upload_gate"] = str(state / "upload-release.at")
+        json.dump(payload, proc.stdin)
         proc.stdin.close()
         try:
             wait_health(proc, config["port"])
@@ -943,8 +978,34 @@ def run(args, state, config, merged, elf, lock_fd=None):
         old, server = server, None
         session.stop_process(old)
 
+    inspection_held = False
+
+    def inspect_chip(hold):
+        # SD writes reach the backing file synchronously. Waiting for the
+        # kernel stop gives the checker a stable view without another reset.
+        nonlocal inspection_held
+        if emu is None:
+            return "error chip is powered off"
+        if hold != inspection_held:
+            emu.send_signal(signal.SIGSTOP if hold else signal.SIGCONT)
+            os.waitid(os.P_PID, emu.pid, os.WSTOPPED if hold else os.WCONTINUED)
+            inspection_held = hold
+        return "ok"
+
+    def select_firmware(name):
+        nonlocal elf
+        banks = getattr(args, "firmware_banks", {})
+        if name not in banks:
+            return "error unknown firmware bank"
+        image, selected_elf = banks[name]
+        install_firmware(image, flash)
+        elf = selected_elf
+        return "ok " + name
+
     def stop_chip():
         nonlocal emu, gps, wifi_hook
+        if inspection_held:
+            inspect_chip(False)
         old_hook, old_emu, old_gps = wifi_hook, emu, gps
         wifi_hook = emu = gps = None
         emu_clean = False
@@ -1020,6 +1081,7 @@ def run(args, state, config, merged, elf, lock_fd=None):
         power_cut=do_power_cut,
         power_cut_hold=do_power_cut_hold,
         power_resume=do_power_resume,
+        inspect_chip=inspect_chip, select_firmware=select_firmware,
         wifi_control=set_wifi_live if wifi_symbols is not None else None,
         wifi_fallback_reason=wifi_fallback_reason,
         usb_on=saved_usb_state(state / "board.json") if args.board_sim else True,
@@ -1235,6 +1297,10 @@ def main():
     parser.add_argument("--define", action="append", default=[], metavar="NAME[=NUMBER]",
                         help="Add a compile-time define, such as a firmware bench flag "
                              "(WATCHDOG_BENCH_STARTUP_HANG); repeatable")
+    parser.add_argument("--pace-upload-reply", action="store_true",
+                        help="pace local GPX response headers until the board-specific test deadline")
+    parser.add_argument("--reset-bench", action="store_true",
+                        help="Prepare normal, startup-hang and loop-hang banks for reset replay")
     parser.add_argument("--web", nargs="?", const=0, default=None, type=int, metavar="PORT",
                         help="Serve local web control page on 127.0.0.1 (PORT 0 or omitted picks a free port)")
     parser.add_argument("--viewer", nargs="?", const=0, default=None, type=int, metavar="PORT",
@@ -1336,6 +1402,14 @@ def main():
         gps_module = runpy.run_path(str(ROOT / "esp-emu/gps_sim.py"))
         args.gps_library = gps_module["build_library"](args.tools_python)
         merged, elf = build(args, config)
+        if args.reset_bench:
+            if args.define:
+                parser.error("--reset-bench requires a normal base image")
+            args.firmware_banks = {"normal": (merged, elf)}
+            for name, flag in (("startup", "WATCHDOG_BENCH_STARTUP_HANG"), ("loop", "WATCHDOG_BENCH_HANG")):
+                bench = argparse.Namespace(**vars(args))
+                bench.define = [flag]
+                args.firmware_banks[name] = build(bench, config, variant=name)
         run(args, state, config, merged, elf, lock_fd=lock.fileno())
     return 0
 

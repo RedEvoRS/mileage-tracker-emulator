@@ -1,25 +1,91 @@
 """Unit tests for tools/power_cut_soak.py helpers (no emulator required)."""
 
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
+import json
+import shlex
 import sqlite3
 import struct
-import json
 import sys
 import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 import power_cut_soak as soak  # noqa: E402
+from reset_campaign import ResetWorker, reset_findings  # noqa: E402
 
 
 class SoakHelperTests(unittest.TestCase):
+    def test_shutdown_long_press_waits_for_usb_irq_batch_in_emulated_time(self):
+        for actual_scale in (2, 7, 20):
+            with self.subTest(actual_scale=actual_scale):
+                clock = {"seconds": 0.0}
+                worker = soak.SoakWorker.__new__(soak.SoakWorker)
+                worker.args = SimpleNamespace(fast_scale=7)
+                worker._boot_from_stopped = lambda *a: None
+                worker._drain_findings = lambda *a: []
+                worker._emu_time = lambda *a, clock=clock: clock["seconds"]
+
+                def delay(driver, seconds, clock=clock, actual_scale=actual_scale):
+                    clock["seconds"] += seconds * actual_scale
+
+                def command(driver, text, clock=clock, **kwargs):
+                    if text == "usb off":
+                        clock["seconds"] = 0.0
+                    if text == "power long":
+                        self.assertGreaterEqual(clock["seconds"], 2 - 1e-9)
+                    return "ok"
+
+                worker._sleep, worker._cmd = delay, command
+                spec = soak.plan_cycle(3712333466, {"f": 1})
+                with patch.object(soak, "wait_any", return_value=("ready", "synthetic")):
+                    stopped, findings = worker._run_cycle(object(), spec, "cut_hold")
+                self.assertEqual((stopped, findings), ("cut_hold", []))
+
+    def test_seed_sequence_continues_without_repeating_after_rollover(self):
+        for seed, offset in ((782100, 121), (782101, 138), (782102, 126)):
+            uninterrupted = soak.resumed_rng(seed, 0)
+            all_seeds = [uninterrupted.randrange(0, 2**32) for _ in range(offset + 20)]
+            continued = soak.resumed_rng(seed, offset)
+            tail = [continued.randrange(0, 2**32) for _ in range(20)]
+            self.assertEqual(tail, all_seeds[offset:])
+            self.assertNotEqual(tail[0], all_seeds[0])
+        with self.assertRaises(ValueError):
+            soak.resumed_rng(1, -1)
+
+    def test_failure_replay_keeps_late_trip_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = soak.plan_cycle(4, {"h": 1})
+            rec = soak.CycleRecord("c782a-test-01", 1, 1, 4, "h", spec.submode,
+                                   spec.offset_s, spec.emu_offset_s, "ok")
+            report = soak.fatcheck.FatCheckReport("synthetic.img")
+            bundle = soak.preserve_failure(root / "state", rec.board, rec, report, [], None,
+                                           failure_root=root / "failures", weights={"h": 1})
+            payload = json.loads((bundle / "report.json").read_text())
+            replay = shlex.split(payload["replay_single_cycle"])
+            kind = replay[replay.index("--only-type") + 1]
+            seed = int(replay[replay.index("--cycle-seed") + 1])
+            self.assertEqual(soak.plan_cycle(seed, {kind: 1}), spec)
+            history = shlex.split(payload["replay_full_history"])
+            self.assertEqual(soak.parse_weights(history[history.index("--weights") + 1])["h"], 1)
+            self.assertTrue(replay[replay.index("--board") + 1].startswith("c782a-"))
+
+    def test_late_trip_samples_full_range_and_flush_phases(self):
+        specs = [soak.plan_cycle(seed, {"h": 1}) for seed in range(1000)]
+        self.assertEqual({s.submode for s in specs}, {"late_random", "flush_before", "flush_after"})
+        self.assertTrue(all(60 <= s.emu_offset_s <= 1800 for s in specs))
+        self.assertGreater(max(s.emu_offset_s for s in specs), 1790)
+        self.assertLess(min(s.emu_offset_s for s in specs), 61)
+        self.assertLess(sum(s.emu_offset_s for s in specs) / len(specs), 600)
+
     def test_slowly_advancing_clock_finishes_delay_but_stalled_clock_is_bounded(self):
         worker = soak.SoakWorker("unit", 1, 1, {"s": 1}, SimpleNamespace(),
                                  threading.Event(), threading.Lock())
@@ -39,12 +105,14 @@ class SoakHelperTests(unittest.TestCase):
             rec = soak.CycleRecord("unit", 3, 2, 42, "s", "ack_write", 0.1, None, "ok", arm="C")
             report = soak.fatcheck.FatCheckReport("fixture")
             bundle = soak.preserve_failure(root / "board", "unit", rec, report, [], None,
-                                           root / "failures", Path("/synthetic/fw v107"))
+                                           failure_root=root / "failures", weights={"s": 1},
+                                           tracker_dir=Path("/synthetic/fw v107"))
             payload = json.loads((bundle / "report.json").read_text())
             for key in ("replay_full_history", "replay_single_cycle"):
                 self.assertIn("--board c782c-replay", payload[key])
-                self.assertIn("--only-type s", payload[key])
                 self.assertIn("fw v107", payload[key])
+            self.assertIn("--only-type s", payload["replay_single_cycle"])
+            self.assertIn("s=1", payload["replay_full_history"])
 
     def test_boot_observation_separates_delayed_old_events(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,6 +236,43 @@ class SoakHelperTests(unittest.TestCase):
             soak.parse_weights("z=1")
         with self.assertRaises(ValueError):
             soak.parse_weights("a=0,b=0")
+
+    def test_watchdog_panic_does_not_hide_a_later_crash(self):
+        lines = ["Task watchdog got triggered", "Backtrace: expected", "Rebooting...",
+                 "Backtrace: unrelated", "ERROR: could not create trip file"]
+        hits = reset_findings(lines, True)
+        self.assertEqual([f["kind"] for f in hits], ["crash", "E4006"])
+        self.assertEqual(hits[0]["line"], "Backtrace: unrelated")
+        self.assertEqual(len(reset_findings(lines, False)), 3)
+
+    def test_shutdown_can_win_after_runner_acknowledged_reset(self):
+        worker = Mock(spec=ResetWorker)
+        worker.evidence = {}
+        worker.wait_for.return_value = "Preparing PMU power-off (battery critical / idle)."
+        worker.command.side_effect = lambda cmd, *args: "ok soft reset" if cmd == "reset" else "ok"
+        worker.hold.return_value = False
+        worker.observe_reboot.return_value = "setup"
+        spec = soak.CycleSpec(17, "f", "shutdown", 0)
+        self.assertEqual(ResetWorker.phase_reset(worker, spec), "reset_ack_then_pmu_off")
+        worker.hold.assert_called_once_with(allow_off=True)
+        worker.check_at_event.assert_called_once()
+        worker.release.assert_not_called()
+        self.assertEqual(worker.evidence["control"], "ok soft reset")
+
+    def test_queued_post_records_real_offset_and_skips_elapsed_delay(self):
+        worker = Mock(spec=ResetWorker)
+        worker.evidence = {}
+        stamp = "2026-01-01 03:45:12,500"
+        posted = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S,%f").timestamp()
+        worker.wait_for.return_value = stamp + ' [INFO] "POST /v1/device-events HTTP/1.1" 200'
+        worker.command.return_value = "ok soft reset"
+        worker.hold.return_value = True
+        worker.observe_reboot.return_value = "setup"
+        spec = soak.CycleSpec(22, "c", "post_events_200", 0.1)
+        with patch("reset_campaign.time.time", return_value=posted + 0.5):
+            self.assertEqual(ResetWorker.phase_reset(worker, spec), "soft_reset")
+        worker.delay.assert_called_once_with(0.0)
+        self.assertEqual(worker.evidence["post_to_reset_request_wall_s"], 0.5)
 
     def test_snapshot_image_matches_source_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
