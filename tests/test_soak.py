@@ -325,6 +325,55 @@ class SoakHelperTests(unittest.TestCase):
         self.assertEqual(summary["benign_kinds"], {"lost_clusters": 1})
         self.assertIn("Soak summary: 2 cycles", soak.format_summary(summary))
 
+    def test_card_guard_findings_become_an_emulator_artifact_not_firmware_damage(self):
+        worker = soak.SoakWorker("unit", 1, 1, {"s": 1}, SimpleNamespace(), threading.Event(), threading.Lock())
+        events = [dict(kind="boot_sector_zeroed", after_insert_wall_ms=3.0, repaired=True)]
+        asked = []
+        worker._cmd = lambda driver, text, expect="ok", timeout=25.0: asked.append(text) or (
+            "ok sd guard " + json.dumps(dict(events=events)))
+        worker._log = lambda message: asked.append(message)
+        worker._collect_card_artifacts(None)
+        self.assertEqual(worker.injection["emulator_artifact"], events)
+        self.assertEqual(asked[0], "sd guard")
+        self.assertIn("not counted as firmware damage", asked[1])
+        worker.injection.clear()
+        events.clear()
+        worker._collect_card_artifacts(None)
+        self.assertNotIn("emulator_artifact", worker.injection)
+        worker._cmd = lambda driver, text, expect="ok", timeout=25.0: "error unknown command"
+        worker._collect_card_artifacts(None)
+        self.assertEqual(worker.injection["card_guard_error"], "error unknown command")
+
+    def test_only_the_explained_boot_sector_write_is_forgiven(self):
+        zero0 = dict(dt=0.005, lba=0, sectors=1, zero=True)
+        other = dict(dt=0.1, lba=2, sectors=1, zero=False)
+        trace = dict(reserved_write_count=2, reserved_writes=[zero0, other])
+        self.assertEqual(soak.reserved_writes_unexplained(dict(card_trace=trace)), 2)  # no guard report
+        self.assertEqual(soak.reserved_writes_unexplained(
+            dict(card_trace=trace, emulator_artifact=[dict(repaired=True)])), 1)  # sector 2 still counts
+        self.assertEqual(soak.reserved_writes_unexplained(
+            dict(card_trace=dict(reserved_write_count=1, reserved_writes=[zero0]),
+                 emulator_artifact=[dict(repaired=True)])), 0)
+        self.assertEqual(soak.reserved_writes_unexplained({}), 0)
+
+    def test_summary_counts_emulator_artifacts_separately(self):
+        clean = soak.CycleRecord("soak-01", 1, 1, 10, "s", "boot_mount", 0.0, None, "ok")
+        hit = soak.CycleRecord("soak-01", 1, 2, 11, "s", "boot_mount", 0.0, None, "ok",
+                               injection=dict(emulator_artifact=[dict(repaired=True)]))
+        summary = soak.summarize_records([clean, hit], 60.0)
+        self.assertEqual((summary["emulator_artifacts"], summary["damaged"]), (1, 0))
+        self.assertIn("Emulator artifacts (card model; not firmware damage): 1", soak.format_summary(summary))
+
+    def test_reseat_hold_option_reaches_the_runner_only_when_set(self):
+        def command(**extra):
+            args = SimpleNamespace(resume=True, start_utc="x", tracker_dir=None, server_python=None,
+                                   esp_emu=None, arduino_cli=None, **extra)
+            return soak.SoakWorker("unit", 1, 1, {"s": 1}, args, threading.Event(), threading.Lock())._build_cmd()
+        self.assertNotIn("--reseat-hold-ms", command())
+        self.assertNotIn("--reseat-hold-ms", command(reseat_hold_ms=None))
+        cmd = command(reseat_hold_ms=0)
+        self.assertEqual(cmd[cmd.index("--reseat-hold-ms") + 1], "0")
+
 
 if __name__ == "__main__":
     unittest.main()

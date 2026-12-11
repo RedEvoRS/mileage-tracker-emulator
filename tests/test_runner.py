@@ -209,6 +209,29 @@ class ShutdownSignalTests(unittest.TestCase):
             self.assertNotIn("\x1b", text)
 
 
+class FakeGuard:
+    """Stands in for card_swap.BootSectorGuard and logs into the same call list as the fake ESP-EMU."""
+
+    def __init__(self, calls):
+        self.calls = calls
+        self.events = []
+        self.image = Path("sd.img")
+
+    def arm(self):
+        self.calls.append(("guard", "arm"))
+        return True
+
+    def stop(self):
+        self.calls.append(("guard", "stop"))
+
+    def wait(self):
+        self.calls.append(("guard", "wait"))
+
+    def drain(self):
+        events, self.events = self.events, []
+        return events
+
+
 class FaultControlTests(unittest.TestCase):
     def make_controller(self, *, has_board=True, running=True, wifi_control=None, wifi_fallback_reason=None, **extra):
         self.running = running
@@ -216,6 +239,8 @@ class FaultControlTests(unittest.TestCase):
         self.emu_replies = {}
         self.gps_replies = {}
         self.board_replies = {}
+        self.notes = []
+        self.guard = FakeGuard(self.calls)
 
         def emu_control(cmd):
             self.calls.append(("emu", cmd))
@@ -259,7 +284,9 @@ class FaultControlTests(unittest.TestCase):
             power_cut_hold=power_cut_hold,
             power_resume=power_resume,
             wifi_control=wifi_control,
-            wifi_fallback_reason=wifi_fallback_reason, **extra,
+            wifi_fallback_reason=wifi_fallback_reason,
+            card_guard=self.guard, notify=self.notes.append,
+            sleep=lambda seconds: None, clock=lambda: 0.0, **extra,
         )
 
     def test_sd_out_and_in_track_state_and_honor_emu_errors(self):
@@ -378,18 +405,96 @@ class FaultControlTests(unittest.TestCase):
         self.running = False
         self.assertEqual(ctl.execute("gps status"), "error chip is powered off")
 
-    def test_reseat_pairs_card_commands_inside_a_conservative_clock_bracket(self):
+    def clock_script(self, ctl, *elapsed_ms):
+        """Answer `gps status` from a list of emulated elapsed_ms values (the last one repeats)."""
+        values = list(elapsed_ms)
+
+        def gps(cmd):
+            self.calls.append(("gps", cmd))
+            return "ok " + json.dumps(dict(elapsed_ms=values.pop(0) if len(values) > 1 else values[0]))
+        ctl._gps_control = gps
+
+    def test_reseat_keeps_the_card_out_for_the_hold_then_reports_it(self):
         ctl = self.make_controller()
-        times = iter((1000, 1125))
-        ctl._gps_control = lambda cmd: self.calls.append(("gps", cmd)) or (
-            "ok " + json.dumps(dict(elapsed_ms=next(times))))
+        # before eject, first reading after eject, two polls during the hold, after insert
+        self.clock_script(ctl, 1000, 1002, 1010, 1023, 1031)
         reply = ctl.execute("sd reseat")
-        self.assertEqual(json.loads(reply.split(" ", 3)[3])["upper_bound_emu_s"], 0.125)
-        self.assertEqual(self.calls, [("gps", "status"), ("emu", "sd eject"),
-                                     ("emu", "sd insert sd.img,cs=47"), ("gps", "status")])
+        info = json.loads(reply.split(" ", 3)[3])
+        self.assertEqual(info, dict(upper_bound_emu_s=0.031, hold_ms=20, held_emu_ms=21, hold_met=True))
+        self.assertEqual(self.calls, [
+            ("gps", "status"), ("emu", "sd eject"), ("gps", "status"), ("gps", "status"), ("gps", "status"),
+            ("guard", "arm"), ("emu", "sd insert sd.img,cs=47"), ("gps", "status")])
         self.assertTrue(ctl.sd_inserted)
         self.running = False
         self.assertEqual(ctl.execute("sd reseat"), "error chip is powered off")
+
+    def test_reseat_hold_can_be_changed_or_switched_off(self):
+        ctl = self.make_controller()
+        self.clock_script(ctl, 1000, 1000, 1004, 1006, 1007)
+        info = json.loads(ctl.execute("sd reseat 5").split(" ", 3)[3])
+        self.assertEqual((info["hold_ms"], info["held_emu_ms"], info["hold_met"]), (5, 6, True))
+        # Zero is the old back-to-back behaviour: no clock reads during the swap.
+        self.calls.clear()
+        self.clock_script(ctl, 2000, 2001)
+        ctl.sd_inserted = True
+        info = json.loads(ctl.execute("sd reseat 0").split(" ", 3)[3])
+        self.assertEqual((info["hold_ms"], info["held_emu_ms"], info["hold_met"]), (0, 0, True))
+        self.assertEqual(self.calls, [("gps", "status"), ("emu", "sd eject"), ("guard", "arm"),
+                                      ("emu", "sd insert sd.img,cs=47"), ("gps", "status")])
+        for bad in ("sd reseat -1", "sd reseat soon", "sd reseat 5001", "sd reseat 1 2"):
+            self.assertTrue(ctl.execute(bad).startswith("error usage"), bad)
+
+    def test_reseat_gives_up_waiting_when_the_emulated_clock_stalls(self):
+        ctl = self.make_controller()
+        self.clock_script(ctl, 1000)  # never advances
+        ticks = iter(range(10_000))
+        ctl._clock = lambda: next(ticks)  # wall time passes, so the 2 s deadline is reached
+        info = json.loads(ctl.execute("sd reseat").split(" ", 3)[3])
+        self.assertEqual((info["held_emu_ms"], info["hold_met"]), (0, False))
+        self.assertTrue(ctl.sd_inserted)  # the card still goes back in
+
+    def test_reseat_hold_default_comes_from_the_constructor(self):
+        ctl = self.make_controller()
+        self.assertEqual(ctl.reseat_hold_ms, runner.card_swap.RESEAT_HOLD_MS)
+        ctl.reseat_hold_ms = 0
+        self.clock_script(ctl, 1000, 1001)
+        self.assertEqual(json.loads(ctl.execute("sd reseat").split(" ", 3)[3])["hold_ms"], 0)
+
+    def test_sd_in_arms_the_guard_before_the_card_exists_and_drops_it_on_error(self):
+        ctl = self.make_controller()
+        ctl.execute("sd out")
+        self.calls.clear()
+        ctl.execute("sd in")
+        self.assertEqual(self.calls, [("guard", "arm"), ("emu", "sd insert sd.img,cs=47")])
+        ctl.execute("sd out")
+        self.calls.clear()
+        self.emu_replies["sd insert sd.img,cs=47"] = "err: no card"
+        self.assertEqual(ctl.execute("sd in"), "error err: no card")
+        self.assertEqual(self.calls[-1], ("guard", "stop"))
+        self.assertFalse(ctl.sd_inserted)
+        # While the chip is off nothing talks to ESP-EMU, so there is nothing to guard.
+        self.running = False
+        self.calls.clear()
+        self.assertIn("next boot", ctl.execute("sd in"))
+        self.assertEqual(self.calls, [])
+
+    def test_sd_guard_reports_and_forgets_what_the_guard_found(self):
+        ctl = self.make_controller()
+        self.assertEqual(ctl.execute("sd guard"), 'ok sd guard {"events": []}')
+        self.guard.events = [dict(kind="boot_sector_zeroed", after_insert_wall_ms=3.0, repaired=True)]
+        reply = ctl.execute("sd guard")
+        self.assertEqual(json.loads(reply.split(" ", 3)[3])["events"][0]["kind"], "boot_sector_zeroed")
+        self.assertEqual(ctl.execute("sd guard"), 'ok sd guard {"events": []}')
+        self.assertIn(("guard", "wait"), self.calls)
+
+    def test_default_guard_watches_the_controllers_own_image(self):
+        ctl = runner.Controller(
+            sd_path="/tmp/with space/sd.img", has_board=False, emu_running=lambda: True,
+            emu_control=lambda cmd: "ok", gps_control=lambda cmd: "ok", board_control=lambda cmd: "ok",
+            stop_server=lambda: None, start_server=lambda ok, status: None, power_cut=lambda: None,
+            notify=print)
+        self.assertEqual(ctl.card_guard.image, Path("/tmp/with space/sd.img"))
+        self.assertFalse(ctl.card_guard.arm())  # missing image: nothing to guard, and no crash
 
     def test_reset_power_cut_board_passthrough_and_errors(self):
         ctl = self.make_controller(has_board=True)
