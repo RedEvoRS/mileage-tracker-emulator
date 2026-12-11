@@ -4,6 +4,7 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 import struct
+import json
 import sys
 import tempfile
 import threading
@@ -19,6 +20,38 @@ import power_cut_soak as soak  # noqa: E402
 
 
 class SoakHelperTests(unittest.TestCase):
+    def test_boot_observation_separates_delayed_old_events(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "events.db"
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute("CREATE TABLE devices (device_id TEXT, snapshot_json TEXT)")
+                db.execute("INSERT INTO devices VALUES (?, ?)", ("emu-01", json.dumps(
+                    dict(boot_counter=20, active=[dict(code=4008)]))))
+            findings = [dict(source="events.db", kind=f"E{code}", detail=json.dumps(dict(boot_counter=boot)))
+                        for code, boot in ((4008, 19), (4006, 20))]
+            observed = soak.boot_observation(db_path, findings)
+            self.assertEqual(observed["active_codes"], ["E4008"])
+            self.assertEqual(observed["historical_codes"], ["E4008"])
+            self.assertEqual(observed["current_boot_codes"], ["E4006"])
+
+    def test_shutdown_that_finished_before_pull_is_a_phase_miss(self):
+        worker = soak.SoakWorker("unit", 1, 1, {"s": 1}, SimpleNamespace(),
+                                 threading.Event(), threading.Lock())
+        commands = []
+        worker._cmd = lambda driver, text, **kw: commands.append(text) or (
+            "ok sd out (card will stay out at next boot)" if text == "sd out" else "ok")
+        worker._boot_from_stopped = lambda *a: None
+        worker._sleep_emu = lambda *a: 1.208
+        worker._emu_time = lambda *a: self.fail("must not query GPS after PMU stopped")
+        worker._drain_findings = lambda driver: []
+        spec = soak.CycleSpec(4147441205, "s", "shutdown_seal", 1.208, variant="ii", absent_s=9.178)
+        with patch.object(soak, "wait_any"):
+            stopped, findings = worker._run_hotswap(SimpleNamespace(events=[]), spec, "cut_hold")
+        self.assertEqual((stopped, findings), ("pmu_off", []))
+        self.assertFalse(worker.injection["injected_while_running"])
+        self.assertIn("phase_missed", worker.injection)
+        self.assertEqual(commands[-1], "sd in")
+
     def test_fat_diff_distinguishes_entry_updates_from_invalid_writes(self):
         with tempfile.TemporaryDirectory() as tmp:
             previous, current = Path(tmp) / "old.img", Path(tmp) / "new.img"
@@ -73,7 +106,6 @@ class SoakHelperTests(unittest.TestCase):
                 self.assertEqual(15 in delays, variant in ("i", "v"))
 
     def test_jsonl_is_appended_per_completed_cycle(self):
-        import json
         with tempfile.TemporaryDirectory() as tmp:
             args = SimpleNamespace(arm="C", firmware="v1.07", run_id="unit",
                                    records_jsonl=Path(tmp) / "records.jsonl")

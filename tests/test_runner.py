@@ -20,6 +20,12 @@ SPEC.loader.exec_module(runner)
 
 
 class RunnerTests(unittest.TestCase):
+    def test_build_root_override_keeps_default_and_expands_home(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(runner.build_root(), runner.ROOT / "build")
+        with patch.dict(os.environ, EMU_BUILD_ROOT="~/emu-build/unit"):
+            self.assertEqual(runner.build_root(), Path.home() / "emu-build/unit")
+
     def test_secret_is_excluded_before_open_and_build_folder_is_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

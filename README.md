@@ -496,6 +496,8 @@ On a host where concurrent firmware builds are slow, add `--serial-builds`.
 `--objects-from build/<finished-board>/objects` copies only Arduino intermediate
 objects; each board still performs its own normal build and cache validation
 with its own throwaway settings. Firmware binaries and cache keys are not copied.
+Set `EMU_BUILD_ROOT` to place build output elsewhere (for example, a native
+Linux filesystem in WSL); the default is this repository's `build/` directory.
 
 ## Checks
 

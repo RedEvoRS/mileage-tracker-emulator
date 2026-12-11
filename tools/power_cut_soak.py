@@ -17,6 +17,7 @@ from contextlib import closing, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import random
 import re
@@ -69,6 +70,7 @@ SERIAL_WATCHERS = (
 WATCHED_EVENT_CODES = (4001, 4006, 4007, 4008, 4011)
 BUNDLE_LOCK = threading.Lock()
 BUILD_LOCK = threading.Lock()
+ACTIVE_BOARDS: set[str] = set()
 
 
 @dataclass
@@ -141,7 +143,7 @@ def plan_cycle(cycle_seed: int, weights: dict[str, float], *, fast_scale: float 
     if ctype == "s":
         phase = rng.choice(("gpx_append", "upload_delete", "ack_write", "boot_mount", "shutdown_seal"))
         variant = rng.choice(("i", "ii", "iii", "iv", "v"))
-        return CycleSpec(cycle_seed, ctype, phase, round(rng.uniform(0, 2), 3),
+        return CycleSpec(cycle_seed, ctype, phase, round(rng.uniform(0, 0.15 if phase == "shutdown_seal" else 2), 3),
                          variant=variant, absent_s=round(rng.uniform(0.01, 0.2) if variant == "v"
                                                        else rng.uniform(0, 30), 3))
     if ctype == "a":
@@ -241,6 +243,24 @@ def poll_events_db(db_path: Path, last_rowid: int) -> tuple[int, list[dict[str, 
             findings.append({"source": "events.db", "kind": f"E{int(code)}", "stop": int(code) == 4011,
                              "rowid": int(rowid), "detail": str(raw_json)})
     return max_id, findings
+
+
+def boot_observation(db_path: Path, findings: list[dict[str, object]]) -> dict[str, object]:
+    """Separate current-boot diagnostics from queued events about older boots."""
+    with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+        row = db.execute("SELECT snapshot_json FROM devices WHERE device_id='emu-01'").fetchone()
+    status = json.loads(row[0]) if row else {}
+    active = status.get("active", [])
+    active_codes = sorted({f"E{v['code']}" if isinstance(v, dict) else f"E{v}" for v in active})
+    current, historical = set(), set()
+    for finding in findings:
+        code = finding["kind"]
+        if not code.startswith("E"):
+            continue
+        detail = json.loads(finding["detail"]) if finding["source"] == "events.db" else {}
+        (current if not detail or detail.get("boot_counter") == status.get("boot_counter") else historical).add(code)
+    return dict(boot_counter=status.get("boot_counter"), active_codes=active_codes,
+                current_boot_codes=sorted(current), historical_codes=sorted(historical))
 
 
 def wait_any(driver: RunnerDriver, targets: list[tuple[str, str, re.Pattern[str]]],
@@ -365,11 +385,24 @@ class SoakWorker:
                 self._cmd(driver, "usb off")
                 self._cmd(driver, "power long")
                 wait_any(driver, [("seal", "serial", RE_PREP_POWEROFF)], 45, "s_shutdown")
-        actual_offset = self._sleep_emu(driver, spec.offset_s)
-        self._cmd(driver, "sd out")
-        absent_start = self._emu_time(driver)
+        try:
+            actual_offset = self._sleep_emu(driver, spec.offset_s)
+        except StepFailure:
+            driver.pump()
+            if spec.submode != "shutdown_seal" or not any(
+                    stream == "runner" and RE_PMU_STOPPED.search(line) for stream, line in driver.events[event_start:]):
+                raise
+            self.injection = dict(phase_missed="PMU stopped before card removal", injected_while_running=False)
+            return "pmu_off", self._drain_findings(driver)
         self.injection = dict(variant=spec.variant, requested_absent_s=spec.absent_s,
                               requested_offset_emu_s=spec.offset_s, actual_offset_emu_s=actual_offset)
+        reply = self._cmd(driver, "sd out")
+        if "next boot" in reply:
+            self._cmd(driver, "sd in")
+            self.injection["phase_missed"] = "PMU stopped before card removal"
+            self.injection["injected_while_running"] = False
+            return "pmu_off", self._drain_findings(driver)
+        self.injection["injected_while_running"] = True
         if spec.variant == "iv":
             reply = self._cmd(driver, "power cut hold", expect="any")
             stopped_by = "cut_hold" if reply.startswith("ok") else "pmu_off"
@@ -377,6 +410,7 @@ class SoakWorker:
             self.injection["absent_clock"] = "off after pull; no emulated time while stopped"
         else:
             try:
+                absent_start = self._emu_time(driver)
                 self._sleep_emu(driver, spec.absent_s)
                 self._cmd(driver, "sd in")
                 self.injection["actual_absent_emu_s"] = self._emu_time(driver) - absent_start
@@ -400,6 +434,35 @@ class SoakWorker:
         if stopped_by == "cut_hold":
             self._cmd(driver, "usb on")
         return stopped_by, self._drain_findings(driver)
+
+    def _e4008_followups(self, driver: RunnerDriver, stopped_by: str):
+        followups, findings = [], []
+        report = fatcheck.check_image(self.sd_path)
+        self.injection["e4008_followup_boots"] = followups
+        try:
+            for _ in range(2):
+                self._boot_from_stopped(driver, stopped_by)
+                wait_any(driver, [("setup", "serial", RE_SETUP)], 90, "s_e4008_setup")
+                wait_any(driver, [("ack", "server", RE_EVENTS_200)], 90, "s_e4008_ack")
+                self._sleep_emu(driver, 3)
+                self._cmd(driver, "power cut hold")
+                stopped_by = "cut_hold"
+                extra = self._drain_findings(driver)
+                report = fatcheck.check_image(self.sd_path)
+                observation = boot_observation(self.db_path, extra)
+                observation["fat_status"] = report.status
+                followups.append(observation)
+                findings += extra
+                if report.status == "damaged" or any(f["stop"] for f in extra):
+                    break
+        except Exception as exc:
+            driver.stop()
+            findings += self._drain_findings(driver)
+            findings.append(dict(source="driver", kind="cycle_error", stop=True, line=str(exc)))
+            report = fatcheck.check_image(self.sd_path)
+        self.injection["e4008_persisted"] = any(
+            "E4008" in o["active_codes"] or "E4008" in o["current_boot_codes"] for o in followups)
+        return stopped_by, findings, report
 
     def _log(self, msg: str) -> None:
         ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
@@ -554,15 +617,21 @@ class SoakWorker:
         try:
             self._log(f"starting (worker_seed={self.worker_seed}, cycles={self.cycle_count})")
             with BUILD_LOCK if self.args.serial_builds else nullcontext():
+                if self.args.start_load_limit and ACTIVE_BOARDS and hasattr(os, "getloadavg"):
+                    self._log(f"waiting to start below load {self.args.start_load_limit}")
+                    while ACTIVE_BOARDS and os.getloadavg()[0] >= self.args.start_load_limit:
+                        if self.stop_event.wait(5):
+                            return self.records
                 if self.stop_event.is_set():
                     return self.records
                 if self.args.objects_from:
-                    destination = ROOT / "build" / self.board / "objects"
+                    destination = Path(os.environ.get("EMU_BUILD_ROOT", ROOT / "build")) / self.board / "objects"
                     source = self.args.objects_from.resolve()
                     if source != destination.resolve():
                         shutil.copytree(source, destination, dirs_exist_ok=True)
                     self._log("reused Arduino objects; normal per-board build validation remains enabled")
                 driver.start()
+                ACTIVE_BOARDS.add(self.board)
                 driver.wait_ready(1800.0)
             wait_any(driver, [("setup", "serial", RE_SETUP)], 90.0, "initial_setup")
             wait_any(driver, [("ev", "server", RE_EVENTS_200)], 90.0, "initial_enroll")
@@ -610,6 +679,14 @@ class SoakWorker:
                         fat_rep = after
                     sig = fatcheck.signature_782(self.sd_path)
                     findings += next_findings
+                    if not any(f["stop"] for f in findings):
+                        self.injection["recovery_boot"] = boot_observation(self.db_path, next_findings)
+                        if any(f["kind"] == "E4008" for f in findings):
+                            stopped_by, extra, rep = self._e4008_followups(driver, stopped_by)
+                            findings += extra
+                            if rep.status == "damaged" or fat_rep.status == "ok":
+                                fat_rep = rep
+                            sig = fatcheck.signature_782(self.sd_path)
                 elapsed = time.monotonic() - t0
                 stop_board = fat_rep.status == "damaged" or any(bool(f["stop"]) for f in findings)
                 rec = CycleRecord(
@@ -668,6 +745,7 @@ class SoakWorker:
             raise
         finally:
             driver.stop()
+            ACTIVE_BOARDS.discard(self.board)
             self.route_path.unlink(missing_ok=True)
         return self.records
 
@@ -751,9 +829,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--firmware", default="")
     ap.add_argument("--run-id", default="")
     ap.add_argument("--serial-builds", action="store_true", help="Build/start boards one at a time")
+    ap.add_argument("--start-load-limit", type=float, default=0,
+                    help="With serial builds, start additional boards only below this Linux 1-minute load")
     ap.add_argument("--objects-from", type=Path, default=None,
                     help="Reuse a finished Arduino objects directory; each board still builds its own settings")
     args = ap.parse_args(argv)
+
+    if args.start_load_limit and not args.serial_builds:
+        ap.error("--start-load-limit requires --serial-builds")
 
     if args.only_type and args.weights:
         ap.error("specify either --only-type or --weights, not both")
