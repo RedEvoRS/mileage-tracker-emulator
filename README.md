@@ -484,7 +484,16 @@ records what the firmware does and which sectors it changes.
   (both FAT copies read back as zero).
 - **Starting states** aimed at one code path: `fat_first_sector_ack`,
   `ack_corrupt`, `diag_dir_zero`, `diag_missing`, `fat_wipe_diag_zero`,
-  `ack_alias_fat0`, `ack_alias_used_card`.
+  `ack_alias_fat0`, `ack_alias_used_card`, and `ack_alias_high` / `_all` / `_zero` /
+  `_far`, which first MOVE the queued trips (and, for the variants, the ack and
+  segment files) to other clusters so a later FAT update touches other words of the
+  aliased sector (a test edit, recorded under `relocated`).
+- `--script delete,ack_delete,alloc_delete` makes boot 1 of each sequence upload
+  and delete the queued trips (after a new trip, or an ack write, first) and switch
+  off cleanly; records then carry `sector0` (record CRC and tail in both FAT
+  copies) and `fat0_history` (every write to either copy's first sector, with the
+  changed words and the writes just before it). `--layout 4k` uses 4 KiB clusters
+  in a 512 MiB image so a short trip fits one cluster.
 
 The card uses the layout of the tracker's own 32 GB card (1,170 reserved
 sectors, two 7,607-sector FATs, data at 8 MiB), in a 256 MiB image.

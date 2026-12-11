@@ -481,7 +481,8 @@ def sector0_state(image: Path) -> dict:
             f.seek(lba * SECTOR)
             d = f.read(SECTOR)
             restored = b"ELG2" + bytes(4) + d[8:76]
-            out[name] = dict(header=d[:8].hex(), record_crc_ok=zlib.crc32(restored) == struct.unpack_from("<I", d, 76)[0],
+            out[name] = dict(header=d[:8].hex(), words0_19=[f"{w:x}" for w in struct.unpack_from("<20I", d)],
+                             record_crc_ok=zlib.crc32(restored) == struct.unpack_from("<I", d, 76)[0],
                              elg2_header=d[:4] == b"ELG2", tail_zero=not any(d[80:]), nonzero_words=[
                                  i for i, w in enumerate(struct.unpack("<128I", d)) if w and i >= 20][:16])
         f.seek(g["fat"] * SECTOR)
