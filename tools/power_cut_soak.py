@@ -473,7 +473,8 @@ class SoakWorker:
                 while True:
                     if self.stop_event.is_set() or (self.args.deadline and time.monotonic() >= self.args.deadline):
                         return self.records
-                    if not self.args.stagger_start or os.getloadavg()[0] < 23:
+                    if (not self.args.stagger_start or self.args.start_load_limit <= 0
+                            or os.getloadavg()[0] < self.args.start_load_limit):
                         break
                     time.sleep(5)
                 driver.start()
@@ -660,7 +661,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-wall-seconds", type=float, default=None,
                     help="Stop between cycles after this run's wall-time budget")
     ap.add_argument("--stagger-start", action="store_true",
-                    help="Start one board at a time, waiting for host load below 23 (Linux)")
+                    help="Start one board at a time (Linux)")
+    ap.add_argument("--start-load-limit", type=float, default=23.0,
+                    help="Maximum Linux load for staggered startup; 0 disables the load wait")
     args = ap.parse_args(argv)
     args.startup_lock = threading.Lock()
     args.deadline = time.monotonic() + args.max_wall_seconds if args.max_wall_seconds is not None else None
