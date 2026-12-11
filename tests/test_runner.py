@@ -20,6 +20,12 @@ SPEC.loader.exec_module(runner)
 
 
 class RunnerTests(unittest.TestCase):
+    def test_build_root_override_keeps_default_and_expands_home(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(runner.build_root(), runner.ROOT / "build")
+        with patch.dict(os.environ, EMU_BUILD_ROOT="~/emu-build/unit"):
+            self.assertEqual(runner.build_root(), Path.home() / "emu-build/unit")
+
     def test_secret_is_excluded_before_open_and_build_folder_is_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -113,12 +119,12 @@ class RunnerTests(unittest.TestCase):
             config = dict(port=12345, token="fixture-token", enrolled=False)
 
             def compile_fixture(*args, **kwargs):
-                output = root / "build/emu-01/binaries"
+                output = root / "alternate-build/emu-01/binaries"
                 output.mkdir(parents=True, exist_ok=True)
                 for suffix in ("merged.bin", "elf"):
                     (output / f"04_trip_logger.ino.{suffix}").write_bytes(b"fixture")
 
-            with patch.object(runner, "ROOT", root), \
+            with patch.object(runner, "ROOT", root), patch.object(runner, "build_root", return_value=root / "alternate-build"), \
                     patch.object(runner.subprocess, "check_output", return_value=b"{}"), \
                     patch.object(runner.subprocess, "run", side_effect=compile_fixture) as compile_call:
                 runner.build(args, config)
@@ -204,7 +210,7 @@ class ShutdownSignalTests(unittest.TestCase):
 
 
 class FaultControlTests(unittest.TestCase):
-    def make_controller(self, *, has_board=True, running=True, wifi_control=None, wifi_fallback_reason=None):
+    def make_controller(self, *, has_board=True, running=True, wifi_control=None, wifi_fallback_reason=None, **extra):
         self.running = running
         self.calls = []
         self.emu_replies = {}
@@ -253,7 +259,7 @@ class FaultControlTests(unittest.TestCase):
             power_cut_hold=power_cut_hold,
             power_resume=power_resume,
             wifi_control=wifi_control,
-            wifi_fallback_reason=wifi_fallback_reason,
+            wifi_fallback_reason=wifi_fallback_reason, **extra,
         )
 
     def test_sd_out_and_in_track_state_and_honor_emu_errors(self):
@@ -352,6 +358,38 @@ class FaultControlTests(unittest.TestCase):
         self.assertIn("next boot", ctl.execute("gps sky on"))
         self.assertEqual(ctl.gps_state["sky"], "on")
         self.assertEqual(len(self.calls), 3)
+
+    def test_inspection_and_firmware_selection(self):
+        actions = []
+        ctl = self.make_controller(inspect_chip=lambda value: actions.append(value) or "ok",
+                                   select_firmware=lambda bank: actions.append(bank) or "ok")
+        self.assertEqual(ctl.execute("inspect hold"), "ok")
+        self.assertEqual(ctl.execute("inspect release"), "ok")
+        self.assertTrue(ctl.execute("firmware startup").startswith("error"))
+        self.assertEqual(actions, [True, False])
+        ctl.execute("power cut hold")
+        self.assertEqual(ctl.execute("firmware startup"), "ok")
+        self.assertEqual(actions[-1], "startup")
+
+    def test_gps_status_queries_only_while_running(self):
+        ctl = self.make_controller()
+        self.assertEqual(ctl.execute("gps status"), "ok")
+        self.assertEqual(self.calls[-1], ("gps", "status"))
+        self.running = False
+        self.assertEqual(ctl.execute("gps status"), "error chip is powered off")
+
+    def test_reseat_pairs_card_commands_inside_a_conservative_clock_bracket(self):
+        ctl = self.make_controller()
+        times = iter((1000, 1125))
+        ctl._gps_control = lambda cmd: self.calls.append(("gps", cmd)) or (
+            "ok " + json.dumps(dict(elapsed_ms=next(times))))
+        reply = ctl.execute("sd reseat")
+        self.assertEqual(json.loads(reply.split(" ", 3)[3])["upper_bound_emu_s"], 0.125)
+        self.assertEqual(self.calls, [("gps", "status"), ("emu", "sd eject"),
+                                     ("emu", "sd insert sd.img,cs=47"), ("gps", "status")])
+        self.assertTrue(ctl.sd_inserted)
+        self.running = False
+        self.assertEqual(ctl.execute("sd reseat"), "error chip is powered off")
 
     def test_reset_power_cut_board_passthrough_and_errors(self):
         ctl = self.make_controller(has_board=True)

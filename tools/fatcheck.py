@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import struct
 import sys
+import zlib
 
 SECTOR, FAT_MASK, EOC, BAD_CLUSTER, FIRST_RESERVED = 512, 0x0FFFFFFF, 0x0FFFFFF8, 0x0FFFFFF7, 0x0FFFFFF0
 FSINFO_SIGS = (0x41615252, 0x61417272, 0xAA550000)
@@ -35,6 +36,7 @@ class FatCheckReport:
     files_checked: int = 0
     dirs_checked: int = 0
     bpb: dict[str, int] = field(default_factory=dict)
+    diag_entries: list[tuple[str, int, int, bool]] = field(default_factory=list)
     fat0_sector0: bytes = b""
     fat1_sector0: bytes = b""
 
@@ -290,6 +292,8 @@ def check_image(path: str | Path) -> FatCheckReport:
                 first_clus = (struct.unpack_from("<H", e, 20)[0] << 16) | struct.unpack_from("<H", e, 26)[0]
                 size = struct.unpack_from("<I", e, 28)[0]
 
+                if dir_path.lower() == "/diag":
+                    report.diag_entries.append((short, first_clus, size, is_dir))
                 if short in (".", ".."):
                     idx = 0 if short == "." else 1
                     dots[idx] += 1
@@ -327,6 +331,92 @@ def check_image(path: str | Path) -> FatCheckReport:
 
     report.status = "damaged" if report.damaged else ("benign" if report.benign else "ok")
     return report
+
+
+def signature_782(path: str | Path) -> dict[str, object]:
+    """Measure the tracker #782 incident signature, independent of the generic status.
+
+    The incident left four things: the FAT region zeroed, both copies of FAT
+    sector 0 overwritten with the same bytes, an ack record (an 80-byte ELG
+    record with a valid CRC) where FAT[0] and FAT[1] should be, and a /DIAG
+    folder holding only an empty ack file at cluster 0. The ack's first eight
+    bytes may have been replaced by FAT[0] and FAT[1], so the CRC is also tried
+    with the ELG2 header restored (`ack_crc_restored_header`). Directory reads
+    include the first cluster even when its FAT link is erased, because that
+    is the surviving evidence. Read-only: this never repairs the image.
+    """
+    result = dict(fat_region_zeroed=0.0, fat0_overwritten_both=False, ack_record_in_fat=False,
+                  ack_crc_as_is=False, ack_crc_restored_header=False,
+                  diag_single_ack_cluster0=False, full_match=False, diag_entries=[])
+    size = Path(path).stat().st_size
+    with Path(path).open("rb") as f:
+        found = _find_boot_lba(f, size)
+        if found is None:
+            return {**result, "error": "missing FAT32 BPB"}
+        start, b = found
+        spc, reserved, copies = b[13], struct.unpack_from("<H", b, 14)[0], b[16]
+        fat_sz, root = struct.unpack_from("<I", b, 36)[0], struct.unpack_from("<I", b, 44)[0]
+        data = start + reserved + copies * fat_sz
+        if copies != 2 or not fat_sz or data * SECTOR >= size:
+            return {**result, "error": "unsupported FAT geometry"}
+        starts = [start + reserved + i * fat_sz for i in range(2)]
+        sectors = []
+        for lba in starts:
+            f.seek(lba * SECTOR)
+            sectors.append(f.read(SECTOR))
+        f.seek((start + 9) * SECTOR)
+        region = f.read(max(0, data - start - 9) * SECTOR)
+        checked = [region[i:i + SECTOR] for i in range(0, len(region), SECTOR)
+                   if start + 9 + i // SECTOR not in starts]
+        result["fat_region_zeroed"] = sum(s == bytes(SECTOR) for s in checked) / len(checked) if checked else 0.0
+        result["fat_reserved_values"] = [struct.unpack_from("<II", s) for s in sectors]
+        expected = 0x0FFFFF00 | b[21]
+        result["fat0_overwritten_both"] = sectors[0] == sectors[1] and all(
+            (struct.unpack_from("<I", s)[0] & FAT_MASK) != expected for s in sectors)
+
+        def ack_ok(record: bytes) -> bool:
+            return (record[:4] in (b"ELG1", b"ELG2") and struct.unpack_from("<Q", record, 8)[0] > 0
+                    and zlib.crc32(record[:76]) == struct.unpack_from("<I", record, 76)[0])
+
+        record = sectors[0][:80]
+        result["ack_crc_as_is"] = ack_ok(record)
+        result["ack_crc_restored_header"] = ack_ok(b"ELG2" + bytes(4) + record[8:])
+        result["ack_record_in_fat"] = result["ack_crc_as_is"] or result["ack_crc_restored_header"]
+
+        def entries(cluster):
+            out, seen = [], set()
+            while 2 <= cluster < EOC and cluster not in seen:
+                seen.add(cluster)
+                offset = (data + (cluster - 2) * spc) * SECTOR
+                if offset + spc * SECTOR > size:
+                    break
+                f.seek(offset)
+                raw = f.read(spc * SECTOR)
+                for i in range(0, len(raw), 32):
+                    e = raw[i:i + 32]
+                    if e[0] == 0:
+                        return out
+                    if e[0] == 0xE5 or e[11] == 0x0F or e[11] & 8:
+                        continue
+                    out.append(dict(name=_short_name(e), directory=bool(e[11] & 16),
+                                    cluster=(struct.unpack_from("<H", e, 20)[0] << 16)
+                                    | struct.unpack_from("<H", e, 26)[0], size=struct.unpack_from("<I", e, 28)[0]))
+                f.seek(starts[0] * SECTOR + cluster * 4)
+                raw_link = f.read(4)
+                if len(raw_link) != 4:
+                    break
+                cluster = struct.unpack("<I", raw_link)[0] & FAT_MASK
+            return out
+
+        diag = next((e for e in entries(root) if e["name"].lower() == "diag" and e["directory"]), None)
+        listing = entries(diag["cluster"]) if diag else []
+        result["diag_entries"] = listing
+        result["diag_single_ack_cluster0"] = len(listing) == 1 and (
+            listing[0]["name"].upper() in ("ACK-0", "ACK-1") and not listing[0]["directory"]
+            and listing[0]["cluster"] == 0 and listing[0]["size"] == 0)
+        result["full_match"] = bool(result["fat_region_zeroed"] == 1.0 and result["fat0_overwritten_both"]
+                                    and result["ack_record_in_fat"] and result["diag_single_ack_cluster0"])
+    return result
 
 
 def format_report(report: FatCheckReport, *, dump_fat0: bool = False) -> str:
