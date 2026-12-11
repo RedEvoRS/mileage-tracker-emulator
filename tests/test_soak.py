@@ -42,6 +42,7 @@ class SoakHelperTests(unittest.TestCase):
             "ok sd out (card will stay out at next boot)" if text == "sd out" else "ok")
         worker._boot_from_stopped = lambda *a: None
         worker._sleep_emu = lambda driver, seconds: commands.append(f"delay {seconds}") or seconds
+        worker._sleep = lambda *a: None
         worker._emu_time = lambda *a: self.fail("must not query GPS after PMU stopped")
         worker._drain_findings = lambda driver: []
         spec = soak.CycleSpec(4147441205, "s", "shutdown_seal", 1.208, variant="ii", absent_s=9.178)
@@ -88,7 +89,8 @@ class SoakHelperTests(unittest.TestCase):
                 worker = soak.SoakWorker("unit", 1, 1, {"s": 1}, SimpleNamespace(),
                                          threading.Event(), threading.Lock())
                 commands, delays = [], []
-                worker._cmd = lambda driver, text, commands=commands, **kw: commands.append(text) or "ok"
+                worker._cmd = lambda driver, text, commands=commands, **kw: commands.append(text) or (
+                    'ok sd reseat {"upper_bound_emu_s":0.1}' if text == "sd reseat" else "ok")
                 worker._boot_from_stopped = lambda *a: None
                 worker._sleep_emu = lambda driver, seconds, delays=delays: delays.append(seconds) or seconds
                 worker._emu_time = lambda driver: 1.0
@@ -97,12 +99,17 @@ class SoakHelperTests(unittest.TestCase):
                 with patch.object(soak, "wait_any"):
                     stopped, _ = worker._run_hotswap(SimpleNamespace(events=[]), spec, "cut_hold")
                 self.assertEqual(stopped, "cut_hold")
-                self.assertIn("sd out", commands)
-                self.assertIn("sd in", commands)
-                self.assertLess(commands.index("sd out"), commands.index("sd in"))
+                if variant == "v":
+                    self.assertIn("sd reseat", commands)
+                    self.assertNotIn("sd out", commands)
+                    self.assertEqual(worker.injection["reseat_upper_bound_emu_s"], 0.1)
+                else:
+                    self.assertIn("sd out", commands)
+                    self.assertIn("sd in", commands)
+                    self.assertLess(commands.index("sd out"), commands.index("sd in"))
                 if variant == "iv":
                     self.assertLess(commands.index("power cut hold"), commands.index("sd in"))
-                else:
+                elif variant != "v":
                     self.assertGreater(commands.index("power cut hold"), commands.index("sd in"))
                 self.assertEqual("reset" in commands, variant == "ii")
                 self.assertEqual(15 in delays, variant in ("i", "v"))

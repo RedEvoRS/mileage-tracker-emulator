@@ -144,7 +144,7 @@ def plan_cycle(cycle_seed: int, weights: dict[str, float], *, fast_scale: float 
         phase = rng.choice(("gpx_append", "upload_delete", "ack_write", "boot_mount", "shutdown_seal"))
         variant = rng.choice(("i", "ii", "iii", "iv", "v"))
         return CycleSpec(cycle_seed, ctype, phase, round(rng.uniform(0, 0.15 if phase == "shutdown_seal" else 2), 3),
-                         variant=variant, absent_s=round(rng.uniform(0.01, 0.2) if variant == "v"
+                         variant=variant, absent_s=round(0 if variant == "v"
                                                        else rng.uniform(0, 30), 3))
     if ctype == "a":
         return CycleSpec(cycle_seed, ctype, "driving", round(rng.uniform(0.05, 2.5), 3))
@@ -389,7 +389,12 @@ class SoakWorker:
                 self._cmd(driver, "power long")
                 wait_any(driver, [("seal", "serial", RE_PREP_POWEROFF)], 45, "s_shutdown")
         try:
-            actual_offset = self._sleep_emu(driver, spec.offset_s)
+            if spec.submode == "shutdown_seal":
+                # Clock-query round trips can outlive this narrow window.
+                self._sleep(driver, spec.offset_s / getattr(self.args, "fast_scale", 7.0))
+                actual_offset = None
+            else:
+                actual_offset = self._sleep_emu(driver, spec.offset_s)
         except StepFailure:
             driver.pump()
             if spec.submode != "shutdown_seal" or not any(
@@ -399,13 +404,19 @@ class SoakWorker:
             return "pmu_off", self._drain_findings(driver)
         self.injection = dict(variant=spec.variant, requested_absent_s=spec.absent_s,
                               requested_offset_emu_s=spec.offset_s, actual_offset_emu_s=actual_offset)
-        reply = self._cmd(driver, "sd out")
-        if "next boot" in reply:
+        reply = self._cmd(driver, "sd reseat" if spec.variant == "v" else "sd out", expect="any")
+        if "next boot" in reply or reply == "error chip is powered off":
             self._cmd(driver, "sd in")
             self.injection["phase_missed"] = "PMU stopped before card removal"
             self.injection["injected_while_running"] = False
             return "pmu_off", self._drain_findings(driver)
+        if not reply.startswith("ok"):
+            raise StepFailure("card removal", reply)
         self.injection["injected_while_running"] = True
+        if spec.variant == "v":
+            self.injection["reseat_upper_bound_emu_s"] = json.loads(reply.split(" ", 3)[3])["upper_bound_emu_s"]
+        if spec.submode == "shutdown_seal":
+            self.injection["offset_clock"] = "wall sleep / fast_scale; no clock query before removal"
         if spec.variant == "iv":
             reply = self._cmd(driver, "power cut hold", expect="any")
             stopped_by = "cut_hold" if reply.startswith("ok") else "pmu_off"
@@ -413,10 +424,11 @@ class SoakWorker:
             self.injection["absent_clock"] = "off after pull; no emulated time while stopped"
         else:
             try:
-                absent_start = self._emu_time(driver)
-                self._sleep_emu(driver, spec.absent_s)
-                self._cmd(driver, "sd in")
-                self.injection["actual_absent_emu_s"] = self._emu_time(driver) - absent_start
+                if spec.variant != "v":
+                    absent_start = self._emu_time(driver)
+                    self._sleep_emu(driver, spec.absent_s)
+                    self._cmd(driver, "sd in")
+                    self.injection["actual_absent_emu_s"] = self._emu_time(driver) - absent_start
                 # Allow the stale mounted filesystem to attempt writes on the card.
                 if spec.variant == "ii":
                     self._cmd(driver, "reset")

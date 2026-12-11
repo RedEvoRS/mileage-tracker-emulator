@@ -632,7 +632,7 @@ class Controller:
             if len(words) != 1:
                 return "error usage: help"
             board_help = "; board: usb, power short|long, boot, battery, battery-mv, die, air, rtc" if self.has_board else ""
-            return ("ok commands: sd out|in, wifi off|on, server down|up|token wrong|right|error on|off, "
+            return ("ok commands: sd out|in|reseat, wifi off|on, server down|up|token wrong|right|error on|off, "
                     f"gps sky|antenna|ack off|on, reset, power cut [hold], power resume, quit{board_help}")
         if head == "reset":
             if len(words) != 1:
@@ -683,6 +683,20 @@ class Controller:
             return ("error usage: power cut [hold] | power resume"
                     + (" | power short | power long" if self.has_board else ""))
         if head == "sd":
+            if words == ["sd", "reseat"]:
+                if not self._emu_running():
+                    return "error chip is powered off"
+                if not self.sd_inserted:
+                    return "error card is already out"
+                before = json.loads(self._gps_control("status")[3:])["elapsed_ms"]
+                removed = self._dispatch(["sd", "out"])
+                if not removed.startswith("ok"):
+                    return removed
+                inserted = self._dispatch(["sd", "in"])
+                if not inserted.startswith("ok"):
+                    return inserted
+                after = json.loads(self._gps_control("status")[3:])["elapsed_ms"]
+                return "ok sd reseat " + json.dumps(dict(upper_bound_emu_s=(after - before) / 1000))
             if words == ["sd", "out"]:
                 if not self.sd_inserted:
                     return "ok sd already out"
@@ -707,7 +721,7 @@ class Controller:
                     return f"error {reply or 'no reply from ESP-EMU'}"
                 self.sd_inserted = True
                 return "ok sd in (firmware remounts on reboot)"
-            return "error usage: sd out | sd in"
+            return "error usage: sd out | sd in | sd reseat"
         if words == ["gps", "status"]:
             if not self._emu_running():
                 return "error chip is powered off"

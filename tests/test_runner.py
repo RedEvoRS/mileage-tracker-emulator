@@ -366,6 +366,19 @@ class FaultControlTests(unittest.TestCase):
         self.running = False
         self.assertEqual(ctl.execute("gps status"), "error chip is powered off")
 
+    def test_reseat_pairs_card_commands_inside_a_conservative_clock_bracket(self):
+        ctl = self.make_controller()
+        times = iter((1000, 1125))
+        ctl._gps_control = lambda cmd: self.calls.append(("gps", cmd)) or (
+            "ok " + json.dumps(dict(elapsed_ms=next(times))))
+        reply = ctl.execute("sd reseat")
+        self.assertEqual(json.loads(reply.split(" ", 3)[3])["upper_bound_emu_s"], 0.125)
+        self.assertEqual(self.calls, [("gps", "status"), ("emu", "sd eject"),
+                                     ("emu", "sd insert sd.img,cs=47"), ("gps", "status")])
+        self.assertTrue(ctl.sd_inserted)
+        self.running = False
+        self.assertEqual(ctl.execute("sd reseat"), "error chip is powered off")
+
     def test_reset_power_cut_board_passthrough_and_errors(self):
         ctl = self.make_controller(has_board=True)
         self.assertEqual(ctl.execute("reset"), "ok soft reset")

@@ -475,8 +475,9 @@ Use `--only-type s` for mounted-card removal and reinsertion. It chooses a
 GPX append, upload/delete, diagnostics acknowledgment, boot mount window, or
 shutdown seal, then one of five seeded variants: keep running, soft reset,
 power cut after reinsertion, power cut while absent and insert while off, or
-a quick reseat. The requested absence is 0–30 emulated seconds (0.01–0.2 for
-the reseat); `gps status` measures the GPS model's actual elapsed time.
+a quick reseat. The requested absence is 0–30 emulated seconds for variants
+i–iv; reseats use back-to-back eject/insert commands and a conservative
+GPS-clock bracket around both commands. `gps status` measures model elapsed time.
 Control latency can extend the interval, so inspect `injection` in the record
 before treating a reseat as achieved within one second. A PMU shutdown during
 absence is recorded separately. A recovery boot and acknowledgment are checked
