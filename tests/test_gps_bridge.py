@@ -2,6 +2,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import signal
 import socket
 import struct
 import sys
@@ -241,6 +242,28 @@ class BridgeTests(unittest.TestCase):
         recovered = self.drain(5050, 9000)
         self.assertIn(ubx(5, 1, b"\x06\x8a"), recovered)
         self.assertIn(b",A,", recovered)
+
+
+class ShutdownTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "delivers SIGINT to this process; POSIX only")
+    def test_late_sigint_does_not_cut_short_shutdown(self):
+        # The runner stops ESP-EMU, then sends the GPS helper SIGINT. If that
+        # lands while the helper is already shutting down, the world clock
+        # must still be saved and the final line (used to time power cuts)
+        # must still print.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+        world = Mock(utc_ns=BASE * 1_000_000)
+        world.save.side_effect = lambda: os.kill(os.getpid(), signal.SIGINT)
+        model, sock = Mock(), Mock()
+        try:
+            with patch("builtins.print") as fake_print:
+                gps.shutdown(world, model, (sock, None), 123)
+        except KeyboardInterrupt:
+            self.fail("a late SIGINT interrupted the GPS helper's shutdown")
+        world.save.assert_called_once_with()
+        model.close.assert_called_once_with()
+        sock.close.assert_called_once_with()
+        self.assertTrue(fake_print.call_args.args[0].startswith("GPS stopped: sent=123 B; world UTC="))
 
 
 if __name__ == "__main__":
