@@ -18,7 +18,7 @@ import fatcheck
 FAILURE_MODELS = ("torn", "dropped", "au_revert", "au_erase", "remapped", "fat_wipe_782")
 # Hand-built starting states aimed at particular firmware paths.
 START_STATES = ("fat_first_sector_ack", "ack_corrupt", "diag_dir_zero", "diag_missing",
-                "fat_wipe_diag_zero")
+                "fat_wipe_diag_zero", "ack_alias_fat0", "ack_alias_used_card")
 MODELS = FAILURE_MODELS + START_STATES
 SECTOR = 512
 REAL_HEADER = struct.pack("<II", 0, 0x7FFFFFFF)  # bytes 0-7 as found on the real card
@@ -122,11 +122,11 @@ def ack_slots(image: Path) -> list[tuple[str, int, bytes]]:
     return out
 
 
-def _set_next_free_unknown(f, g: dict) -> None:
+def _set_next_free(f, g: dict, cluster: int = 0xFFFFFFFF) -> None:
     for sec in (g["fsinfo"], 6 + g["fsinfo"]):
         if sec < g["reserved"]:
             f.seek((g["start"] + sec) * SECTOR + 492)
-            f.write(struct.pack("<I", 0xFFFFFFFF))
+            f.write(struct.pack("<I", cluster))
 
 
 def _wipe_fats(f, g: dict) -> dict:
@@ -136,14 +136,16 @@ def _wipe_fats(f, g: dict) -> dict:
     effective = f.read(count * SECTOR) != bytes(count * SECTOR)
     f.seek(first * SECTOR)
     f.write(bytes(count * SECTOR))
-    _set_next_free_unknown(f, g)
+    _set_next_free(f, g)
     return dict(first_sector=first, sector_count=count, effective=effective)
 
 
 def _start_state(image: Path, model: str, g: dict) -> dict:
     detail: dict = dict(effective=True)
-    slots = ack_slots(image) if model in ("fat_first_sector_ack", "ack_corrupt") else []
-    if model in ("fat_first_sector_ack", "ack_corrupt") and not slots:
+    alias = model in ("ack_alias_fat0", "ack_alias_used_card")
+    needs_slots = alias or model in ("fat_first_sector_ack", "ack_corrupt")
+    slots = ack_slots(image) if needs_slots else []
+    if needs_slots and not slots:
         return dict(reason="no valid ELG2 ack slot")
     diag = None
     if model in ("diag_dir_zero", "diag_missing", "fat_wipe_diag_zero"):
@@ -167,9 +169,20 @@ def _start_state(image: Path, model: str, g: dict) -> dict:
             for copy in range(2):
                 f.seek((g["fat"] + copy * g["fat_sz"]) * SECTOR)
                 f.write(payload)
-            _set_next_free_unknown(f, g)
+            _set_next_free(f, g)
             detail.update(generation=1, revision=revision,
                           injected_fat_sectors=[g["fat"], g["fat"] + g["fat_sz"]])
+        elif alias:
+            # The newest ack's data sector also turns up as FAT 1 sector 0 only.
+            latest = max(slots, key=lambda row: struct.unpack_from("<Q", row[2], 8)[0])[2]
+            f.seek(g["fat"] * SECTOR)
+            f.write(latest.ljust(SECTOR, b"\0"))
+            detail["injected_fat_sectors"] = [g["fat"]]
+            if model == "ack_alias_used_card":
+                # A card in use allocates well past the 20 clusters whose FAT
+                # entries the 80-byte record covers.
+                _set_next_free(f, g, 40)
+                detail["next_free_hint"] = 40
         elif model == "diag_missing":
             offset = diag[0]
             f.seek(offset)

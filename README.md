@@ -483,7 +483,8 @@ records what the firmware does and which sectors it changes.
   `au_revert`, `au_erase` (allocation unit), `remapped`, and `fat_wipe_782`
   (both FAT copies read back as zero).
 - **Starting states** aimed at one code path: `fat_first_sector_ack`,
-  `ack_corrupt`, `diag_dir_zero`, `diag_missing`, `fat_wipe_diag_zero`.
+  `ack_corrupt`, `diag_dir_zero`, `diag_missing`, `fat_wipe_diag_zero`,
+  `ack_alias_fat0`, `ack_alias_used_card`.
 
 The card uses the layout of the tracker's own 32 GB card (1,170 reserved
 sectors, two 7,607-sector FATs, data at 8 MiB), in a 256 MiB image.

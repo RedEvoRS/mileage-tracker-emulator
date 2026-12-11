@@ -110,6 +110,12 @@ class CardFaultTests(unittest.TestCase):
             sig = fatcheck.signature_782(image)
             self.assertTrue(sig["ack_record_in_fat"] and sig["fat0_overwritten_both"])
             soak.snapshot_image(before, image)
+            card_faults.apply_fault(image, before, "ack_alias_fat0", 3, held=True)
+            self.assertEqual(card_faults.changed_sectors(before, image), copies[:1])
+            soak.snapshot_image(before, image)
+            card_faults.apply_fault(image, before, "ack_alias_used_card", 3, held=True)
+            self.assertEqual(card_faults.changed_sectors(before, image), [1, 7, copies[0]])
+            soak.snapshot_image(before, image)
             card_faults.apply_fault(image, before, "ack_corrupt", 3, held=True)
             self.assertEqual(card_faults.ack_slots(image), [])
 
