@@ -492,6 +492,10 @@ the fraction of zero sectors before the data area, invalid matching FAT heads,
 ack CRC checks with original and restored headers, and the `/diag` listing.
 These observations describe the emulator's completed sector writes. They do
 not model connector bounce, torn writes or card controller power-loss behavior.
+On a host where concurrent firmware builds are slow, add `--serial-builds`.
+`--objects-from build/<finished-board>/objects` copies only Arduino intermediate
+objects; each board still performs its own normal build and cache validation
+with its own throwaway settings. Firmware binaries and cache keys are not copied.
 
 ## Checks
 

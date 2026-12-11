@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
@@ -68,6 +68,7 @@ SERIAL_WATCHERS = (
 )
 WATCHED_EVENT_CODES = (4001, 4006, 4007, 4008, 4011)
 BUNDLE_LOCK = threading.Lock()
+BUILD_LOCK = threading.Lock()
 
 
 @dataclass
@@ -552,8 +553,17 @@ class SoakWorker:
         driver, worker_rng = RunnerDriver(self._build_cmd(), ROOT), random.Random(self.worker_seed)
         try:
             self._log(f"starting (worker_seed={self.worker_seed}, cycles={self.cycle_count})")
-            driver.start()
-            driver.wait_ready(1800.0)
+            with BUILD_LOCK if self.args.serial_builds else nullcontext():
+                if self.stop_event.is_set():
+                    return self.records
+                if self.args.objects_from:
+                    destination = ROOT / "build" / self.board / "objects"
+                    source = self.args.objects_from.resolve()
+                    if source != destination.resolve():
+                        shutil.copytree(source, destination, dirs_exist_ok=True)
+                    self._log("reused Arduino objects; normal per-board build validation remains enabled")
+                driver.start()
+                driver.wait_ready(1800.0)
             wait_any(driver, [("setup", "serial", RE_SETUP)], 90.0, "initial_setup")
             wait_any(driver, [("ev", "server", RE_EVENTS_200)], 90.0, "initial_enroll")
             self._drain_findings(driver)
@@ -740,6 +750,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--arm", default="")
     ap.add_argument("--firmware", default="")
     ap.add_argument("--run-id", default="")
+    ap.add_argument("--serial-builds", action="store_true", help="Build/start boards one at a time")
+    ap.add_argument("--objects-from", type=Path, default=None,
+                    help="Reuse a finished Arduino objects directory; each board still builds its own settings")
     args = ap.parse_args(argv)
 
     if args.only_type and args.weights:
