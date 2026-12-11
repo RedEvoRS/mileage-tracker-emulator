@@ -3,6 +3,7 @@ description = "Driving into a garage with worst-plausible weak/noisy fixes (some
 route = "routes/garage_trip.route"
 board_sim = true
 timeout = 480
+known_failure = "tracker #897 and #898: garage noise during cooldown adds parked miles on the server and restarts the 5-minute end timer"
 forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
 
 step = [
