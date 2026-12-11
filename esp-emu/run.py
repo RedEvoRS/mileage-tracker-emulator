@@ -27,6 +27,7 @@ import urllib.request
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import card_swap
 import gdb_wifi
 import viewer_sim
 import web_ui
@@ -539,7 +540,9 @@ class Controller:
     def __init__(self, *, sd_path, has_board, emu_running, emu_control, gps_control,
                  board_control, stop_server, start_server, power_cut,
                  power_cut_hold=None, power_resume=None,
-                 wifi_control=None, wifi_fallback_reason=None, usb_on=True):
+                 wifi_control=None, wifi_fallback_reason=None, usb_on=True,
+                 reseat_hold_ms=card_swap.RESEAT_HOLD_MS, card_guard=None, notify=print,
+                 sleep=time.sleep, clock=time.monotonic):
         self.sd_path = Path(sd_path)
         self.has_board = bool(has_board)
         self._emu_running = emu_running
@@ -569,6 +572,13 @@ class Controller:
         self.server_error = False
         self.gps_state = {"sky": "on", "antenna": "on", "ack": "on"}
         self.quit_requested = False
+        # Card swaps: `sd reseat` keeps the card out this many emulated ms (issue #39), and the
+        # guard puts sector 0 back if the card model zeroes it after an insertion.
+        self.reseat_hold_ms = int(reseat_hold_ms)
+        self.card_guard = card_guard or card_swap.BootSectorGuard(
+            self.sd_path, notify=lambda message: notify(message))
+        self._sleep = sleep
+        self._clock = clock
 
     def snapshot(self, *, board="", powered=True):
         return {
@@ -621,6 +631,24 @@ class Controller:
         # board_sim.py answers most commands with a bare "ok"; name the command (#25).
         return f"ok {command}" if reply == "ok" else reply
 
+    def _hold_card_out(self, hold_ms):
+        """Keep the ejected card out for `hold_ms` emulated ms, measured on the GPS model's clock.
+
+        Returns (emulated ms held, whether the hold was met). Gives up after a wall deadline
+        so a stalled clock cannot hang the console; the reply then says `hold_met: false`.
+        """
+        if hold_ms <= 0:
+            return 0, True
+        start = json.loads(self._gps_control("status")[3:])["elapsed_ms"]
+        deadline = self._clock() + max(2.0, hold_ms / 20.0)
+        held = 0
+        while held < hold_ms:
+            if self._clock() >= deadline:
+                return held, False
+            self._sleep(0.001)
+            held = json.loads(self._gps_control("status")[3:])["elapsed_ms"] - start
+        return held, True
+
     def _dispatch(self, words):
         head = words[0]
         if head == "quit":
@@ -632,7 +660,7 @@ class Controller:
             if len(words) != 1:
                 return "error usage: help"
             board_help = "; board: usb, power short|long, boot, battery, battery-mv, die, air, rtc" if self.has_board else ""
-            return ("ok commands: sd out|in|reseat, wifi off|on, server down|up|token wrong|right|error on|off, "
+            return ("ok commands: sd out|in|reseat [ms]|guard, wifi off|on, server down|up|token wrong|right|error on|off, "
                     f"gps sky|antenna|ack off|on, reset, power cut [hold], power resume, quit{board_help}")
         if head == "reset":
             if len(words) != 1:
@@ -683,7 +711,12 @@ class Controller:
             return ("error usage: power cut [hold] | power resume"
                     + (" | power short | power long" if self.has_board else ""))
         if head == "sd":
-            if words == ["sd", "reseat"]:
+            if words[:2] == ["sd", "reseat"] and len(words) <= 3:
+                hold_ms = self.reseat_hold_ms
+                if len(words) == 3:
+                    if not words[2].isdigit() or int(words[2]) > 5000:
+                        return "error usage: sd reseat [hold emulated ms, 0-5000]"
+                    hold_ms = int(words[2])
                 if not self._emu_running():
                     return "error chip is powered off"
                 if not self.sd_inserted:
@@ -692,11 +725,18 @@ class Controller:
                 removed = self._dispatch(["sd", "out"])
                 if not removed.startswith("ok"):
                     return removed
+                held_ms, hold_met = self._hold_card_out(hold_ms)
                 inserted = self._dispatch(["sd", "in"])
                 if not inserted.startswith("ok"):
                     return inserted
                 after = json.loads(self._gps_control("status")[3:])["elapsed_ms"]
-                return "ok sd reseat " + json.dumps(dict(upper_bound_emu_s=(after - before) / 1000))
+                return "ok sd reseat " + json.dumps(dict(
+                    upper_bound_emu_s=(after - before) / 1000, hold_ms=hold_ms,
+                    held_emu_ms=held_ms, hold_met=hold_met))
+            if words == ["sd", "guard"]:
+                # Wait out the watch window, then report (and forget) what it found.
+                self.card_guard.wait()
+                return "ok sd guard " + json.dumps(dict(events=self.card_guard.drain()))
             if words == ["sd", "out"]:
                 if not self.sd_inserted:
                     return "ok sd already out"
@@ -716,12 +756,14 @@ class Controller:
                     return "ok sd in (card will be present at next boot)"
                 # ESP-EMU runs with cwd=state and its control channel splits on
                 # whitespace with no quoting, so send the bare file name (#22).
+                self.card_guard.arm()  # reference copy of sector 0, taken before the new card exists
                 reply = self._emu_control(f"sd insert {self.sd_path.name},cs=47")
                 if not reply.startswith("ok"):
+                    self.card_guard.stop()
                     return f"error {reply or 'no reply from ESP-EMU'}"
                 self.sd_inserted = True
                 return "ok sd in (firmware remounts on reboot)"
-            return "error usage: sd out | sd in | sd reseat"
+            return "error usage: sd out | sd in | sd reseat [ms] | sd guard"
         if words == ["gps", "status"]:
             if not self._emu_running():
                 return "error chip is powered off"
@@ -981,6 +1023,8 @@ def run(args, state, config, merged, elf, lock_fd=None):
         wifi_control=set_wifi_live if wifi_symbols is not None else None,
         wifi_fallback_reason=wifi_fallback_reason,
         usb_on=saved_usb_state(state / "board.json") if args.board_sim else True,
+        reseat_hold_ms=args.reseat_hold_ms,
+        notify=lambda message: print(message, flush=True),
     )
     web_server = None
     route_schedule = None
@@ -1186,6 +1230,8 @@ def main():
     parser.add_argument("--gdb-wifi", action="store_true",
                         help="Enable immediate same-boot wifi off/on via ESP-EMU --gdb "
                              "(its debugger port listens on all interfaces; see README)")
+    parser.add_argument("--reseat-hold-ms", type=int, default=card_swap.RESEAT_HOLD_MS, metavar="MS",
+                        help="Emulated ms `sd reseat` keeps the card out (0 = back-to-back; default %(default)s)")
     parser.add_argument("--define", action="append", default=[], metavar="NAME[=NUMBER]",
                         help="Add a compile-time define, such as a firmware bench flag "
                              "(WATCHDOG_BENCH_STARTUP_HANG); repeatable")

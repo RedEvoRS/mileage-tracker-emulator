@@ -65,3 +65,8 @@ file names no issue numbers on purpose. File every finding as its own issue.
   real time. `sim_time_ns` restarts at 0 after an in-process reboot, so clients
   must re-anchor their timers.
 - ESP-EMU's network gateway `10.0.2.1` reaches the host's 127.0.0.1.
+- A card swapped while the firmware is between a write command and its data block
+  makes the new, uninitialised card write 512 zero bytes to sector 0 of the image.
+  The firmware never asked for it. `sd reseat` holds the card out for a short
+  emulated time and a guard repairs sector 0 and reports it; see the README,
+  "Card swaps and the boot sector". `tools/sdwire/` shows who issued a write.

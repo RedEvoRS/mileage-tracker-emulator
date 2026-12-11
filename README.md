@@ -261,6 +261,8 @@ print an error and never stop the run.
 | Command | What it does | What the firmware should show |
 |---|---|---|
 | `sd out` / `sd in` | Ejects or re-inserts the board's microSD image (`cs=47`) | Mid-trip `sd out` fails the write (`E4006`), marks SD unavailable (`E4001`), and switches new trips to LittleFS so they still record and upload. After `sd in`, the next reboot remounts SD, clears `E4001`, and repairs any interrupted SD trip |
+| `sd reseat [ms]` | Takes the card out and puts it back while the firmware keeps running. The card stays out for `ms` emulated milliseconds (default 20, set at start with `--reseat-hold-ms`; `0` is back-to-back, see below). The reply gives the measured gap, e.g. `{"upper_bound_emu_s": 0.031, "hold_ms": 20, "held_emu_ms": 21, "hold_met": true}` | A write in flight fails (`E4006`) and the card is marked unavailable (`E4001`); trips go to LittleFS. The firmware only uses the card again after a reboot |
+| `sd guard` | Reports what the boot-sector guard did since it was last asked, then forgets it: `{"events": []}` when sector 0 was never touched | Nothing: this is an emulator check, not a firmware behaviour |
 | `wifi off` / `wifi on` | With `--gdb-wifi`, hides or restores the emulated home AP (`emu-wifi`) immediately in the same boot; by default, switches `--wifi-ssid` on the next ESP-EMU restart | While off, finished trips stay queued (`home WiFi not found "emu-wifi"`) and each miss increments `E5001`. With `--gdb-wifi`, `wifi on` lets the next scan in the same boot upload queued trips and report the `5001` miss count |
 | `server down` / `server up` | Stops or restarts the throwaway local ingest server on `127.0.0.1` | Uploads fail (`HTTP -1`, `E5003`) and stay queued; after `server up`, retries succeed with `HTTP 200` and clear `E5003` |
 | `server token wrong` / `server token right` | Restarts the local server with a mismatched throwaway token or restores the board's token (the firmware keeps its own) | Uploads fail with `HTTP 401` (`E5004`); after `server token right`, retries upload with `HTTP 200` and clear `E5004`. Diagnostics `/v1/device-events` keeps a 60-minute backoff after a 401 until that time elapses or a `reset` clears it |
@@ -476,9 +478,11 @@ GPX append, upload/delete, diagnostics acknowledgment, boot mount window, or
 shutdown seal, then one of five seeded variants: keep running, soft reset,
 power cut after reinsertion, power cut while absent and insert while off, or
 a quick reseat. The requested absence is 0–30 emulated seconds for variants
-i–iv; reseats use back-to-back eject/insert commands and a conservative
-GPS-clock bracket around both commands. `gps status` measures model elapsed time.
+i–iv; a reseat ejects, holds the card out for `--reseat-hold-ms` emulated
+milliseconds (default 20) and inserts it again, with a conservative GPS-clock
+bracket around the whole swap. `gps status` measures model elapsed time.
 Control latency can extend the interval, so inspect `injection` in the record
+(`reseat_upper_bound_emu_s`, `reseat_held_emu_ms`, `reseat_hold_met`)
 before treating a reseat as achieved within one second. A PMU shutdown during
 absence is recorded separately. A recovery boot and acknowledgment are checked
 before the cycle record is appended.
@@ -508,7 +512,42 @@ card image, pass `--esp-emu` a wrapper that runs ESP-EMU under
 `strace -D -f --seccomp-bpf -ttt -e trace=lseek,write -P <sd.img> -A -o <board>/sd-writes.tr`.
 `tools/sdtrace.py` then adds `injection.card_trace` to each record (writes just
 before and after the reseat) and any write below the first FAT sector other than
-FSInfo (sector 1 or 7) stops the board and saves a failure bundle.
+FSInfo (sector 1 or 7) saves a failure bundle, unless the card-swap guard below
+explains it.
+
+### Card swaps and the boot sector
+
+ESP-EMU's card model has a bug that only a swap exposes. If the card is swapped
+between the firmware's write command and its data block, the data block reaches
+the newly inserted card, which is uninitialised and has no write pending. That
+card writes 512 zero bytes to sector 0, the boot sector, and the next mount sees
+an invalid boot sector (`E4011`, or `damaged` in the FAT check). A real card
+ignores a data block it never asked for, and the firmware never writes sector 0,
+so this is not firmware damage. The window is a fraction of a millisecond
+inside a write of a few milliseconds, so a random reseat rarely hits it and a
+reseat timed to follow a card write (`--reseat-on-write`) hits it often.
+
+Two layers keep it out of results:
+
+- `sd reseat` holds the card out for 20 emulated milliseconds, long enough for
+  the in-flight data block to go to an empty bus.
+- A guard copies sector 0 just before every card insertion and watches it for
+  three seconds. If it turns into 512 zero bytes, the guard writes the copy back
+  and prints an `EMULATOR ARTIFACT` line. Any other change to sector 0 is
+  reported as a `WARNING` and left alone. The soak driver asks with `sd guard` at
+  the end of each swap, records `injection.emulator_artifact`, counts it under
+  "Emulator artifacts" in the summary, and does not stop the board for it.
+
+Pass `--reseat-hold-ms 0` to the runner or the soak driver to get the old
+back-to-back swap, for example to reproduce the bug or to check the guard.
+The guard cannot undo a read of the zeroed sector that happens in the first few
+milliseconds after the insertion; none was seen.
+
+To tell an emulator write from a firmware write, `tools/sdwire/` holds a
+diagnostic build kit: a patched SD library that prints every write the
+firmware's driver issues, and a script that compares those lines with the image
+writes in the strace log. See `tools/sdwire/README.md`. Builds made with it are for the
+emulator only and must never be flashed to a board.
 
 ## Checks
 

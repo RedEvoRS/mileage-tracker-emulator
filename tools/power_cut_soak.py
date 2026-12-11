@@ -467,7 +467,11 @@ class SoakWorker:
             raise StepFailure("card removal", reply)
         self.injection["injected_while_running"] = True
         if spec.variant == "v":
-            self.injection["reseat_upper_bound_emu_s"] = json.loads(reply.split(" ", 3)[3])["upper_bound_emu_s"]
+            reseat = json.loads(reply.split(" ", 3)[3])
+            self.injection["reseat_upper_bound_emu_s"] = reseat["upper_bound_emu_s"]
+            self.injection["reseat_hold_ms"] = reseat.get("hold_ms")
+            self.injection["reseat_held_emu_ms"] = reseat.get("held_emu_ms")
+            self.injection["reseat_hold_met"] = reseat.get("hold_met")
         if spec.submode == "shutdown_seal":
             self.injection["offset_clock"] = "wall sleep / fast_scale; no clock query before removal"
         if spec.variant == "iv":
@@ -499,9 +503,22 @@ class SoakWorker:
                 self._cmd(driver, "sd in")
                 stopped_by = "pmu_off"
                 self.injection["pmu_off_during_absence"] = True
+        self._collect_card_artifacts(driver)
         if stopped_by == "cut_hold":
             self._cmd(driver, "usb on")
         return stopped_by, self._drain_findings(driver)
+
+    def _collect_card_artifacts(self, driver: RunnerDriver) -> None:
+        """Record what the runner's sector-0 guard saw after the card went back in (issue #39)."""
+        reply = self._cmd(driver, "sd guard", expect="any", timeout=30.0)
+        if not reply.startswith("ok sd guard "):
+            self.injection["card_guard_error"] = reply
+            return
+        events = json.loads(reply.split(" ", 3)[3])["events"]
+        if events:
+            self.injection["emulator_artifact"] = events
+            self._log("emulator artifact: ESP-EMU's card model changed sector 0 after the card went back in "
+                      f"(repaired={all(e.get('repaired') for e in events)}); not counted as firmware damage")
 
     def _e4008_followups(self, driver: RunnerDriver, stopped_by: str):
         followups, findings = [], []
@@ -543,6 +560,9 @@ class SoakWorker:
                "--route", str(self.route_path), "--board-sim", "--fast", "--checkpoint-seconds", "0"]
         if not self.args.resume:
             cmd += ["--fresh", "--yes", "--start-utc", self.args.start_utc]
+        hold = getattr(self.args, "reseat_hold_ms", None)
+        if hold is not None:
+            cmd += ["--reseat-hold-ms", str(hold)]
         for flag, val in (("--tracker-dir", self.args.tracker_dir), ("--server-python", self.args.server_python),
                           ("--esp-emu", self.args.esp_emu), ("--arduino-cli", self.args.arduino_cli)):
             if val:
@@ -781,7 +801,7 @@ class SoakWorker:
                         float(self.injection["wall_reseat_end"]), sdtrace.reserved_sectors(self.prev_path))
                 rec.next_boot_codes = sorted({f["kind"] for f in next_findings if f["kind"].startswith("E")})
                 rec.fat_detail = fat_rep.damaged + fat_rep.benign
-                reserved_hit = rec.injection.get("card_trace", {}).get("reserved_write_count", 0)
+                reserved_hit = reserved_writes_unexplained(rec.injection)
                 if stop_board or sig["full_match"] or reserved_hit or any(f["kind"] == "E4008" for f in findings):
                     fdir = preserve_failure(self.state_dir, self.board, rec, fat_rep, driver.by_stream["serial"],
                                             self.prev_path if self.args.keep_prev_image else None,
@@ -829,6 +849,19 @@ class SoakWorker:
         return self.records
 
 
+def reserved_writes_unexplained(injection: dict[str, object]) -> int:
+    """Writes below the first FAT sector that no known card-model artifact accounts for.
+
+    The runner's guard reports the card model zeroing sector 0 after a swap. Those zero writes
+    to LBA 0 are emulator artifacts; any other reserved-area write still counts.
+    """
+    trace = injection.get("card_trace", {})
+    count = int(trace.get("reserved_write_count", 0))
+    if injection.get("emulator_artifact"):
+        count -= sum(1 for w in trace.get("reserved_writes", []) if w.get("lba") == 0 and w.get("zero"))
+    return max(count, 0)
+
+
 def summarize_records(records: list[CycleRecord], wall_s: float) -> dict[str, object]:
     per_type = {t: {"label": CYCLE_LABELS[t], "cycles": 0, "ok": 0, "benign": 0, "damaged": 0, "benign_kinds": {}}
                 for t in CYCLE_TYPES}
@@ -853,6 +886,7 @@ def summarize_records(records: list[CycleRecord], wall_s: float) -> dict[str, ob
         "benign": sum(1 for r in records if r.fat_status == "benign"),
         "damaged": sum(1 for r in records if r.fat_status == "damaged"),
         "benign_kinds": dict(sorted(benign_totals.items())),
+        "emulator_artifacts": sum(1 for r in records if r.injection.get("emulator_artifact")),
         "per_type": per_type, "firmware_findings": fw_events,
         "stopped_boards": [
             {"board": r.board, "cycle": r.cycle, "cycle_seed": r.cycle_seed, "failure_dir": r.failure_dir}
@@ -867,6 +901,7 @@ def format_summary(summary: dict[str, object]) -> str:
         f"({summary['cycles_per_hour']:.1f} cycles/hr)",
         f"  FAT totals: ok={summary['ok']} benign={summary['benign']} damaged={summary['damaged']} "
         f"benign_kinds={summary['benign_kinds']}",
+        f"  Emulator artifacts (card model; not firmware damage): {summary['emulator_artifacts']}",
         "  Per cycle type:",
     ]
     for t in CYCLE_TYPES:
@@ -917,6 +952,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="replay: comma-separated counts, used cycle by cycle; a variant v reseat comes right "
                          "after that many card writes follow the phase trigger (needs the strace wrapper "
                          "that writes sd-writes.tr)")
+    ap.add_argument("--reseat-hold-ms", type=int, default=None, metavar="MS",
+                    help="Emulated ms an `sd reseat` keeps the card out (runner default 20; 0 = back-to-back, "
+                         "which can make the card model zero sector 0)")
     ap.add_argument("--quick", action="store_true",
                     help="type s: skip the recovery boot and E4008 follow-ups (about twice as many cycles per hour; "
                          "next_boot_codes stays empty). The next cycle's own boot still scans the card")
