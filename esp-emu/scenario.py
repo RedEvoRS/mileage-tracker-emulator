@@ -32,12 +32,15 @@ STREAMS = ("serial", "board", "server", "viewer", "control", "runner", "gps")
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,27}")
 DEFINE_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}(=[0-9]{1,10})?")
 CODE_RE = re.compile(r"^[Ee]?([1-9][0-9]{3})$")
+REF_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+ISO_UTC_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})")
+TRANSITIONS = frozenset({"raise", "clear", "repeat", "notice"})
 TAGGED_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}) \[([a-z]+)\] (.*)$")
 MONTH_RE = re.compile(r"\d{4}-\d{2}")
 YEAR_RE = re.compile(r"\d{4}")
 OLED_LIT = frozenset("▀▄█")
 TOP_KEYS = frozenset({
-    "name", "description", "route", "board_sim", "fast", "defines",
+    "name", "description", "route", "board_sim", "fast", "sd", "defines",
     "start_utc", "display_tz",
     "timeout", "build_timeout", "slow", "known_failure", "forbid_serial", "step",
 })
@@ -68,6 +71,7 @@ class Scenario:
     known_failure: str
     forbid_serial: list[re.Pattern[str]]
     steps: list[dict[str, object]]
+    sd: bool = True
     defines: list[str] = field(default_factory=list)
     start_utc: str | None = None
     display_tz: str | None = None
@@ -133,17 +137,59 @@ def _stream(v: object, where: str) -> str:
     return v
 
 
+def _code(v: object, where: str) -> int:
+    if not isinstance(v, bool) and isinstance(v, int) and 1000 <= v <= 9999:
+        return v
+    if isinstance(v, str) and (m := CODE_RE.match(v.strip())):
+        return int(m.group(1))
+    raise ValidationError(f"{where}: invalid diagnostic code {v!r}")
+
+
 def _codes(v: object, where: str) -> list[int]:
     if not isinstance(v, list):
         raise ValidationError(f"{where}: must be a list of diagnostic codes")
-    out = []
-    for item in v:
-        if not isinstance(item, bool) and isinstance(item, int) and 1000 <= item <= 9999:
-            out.append(item)
-        elif isinstance(item, str) and (m := CODE_RE.match(item.strip())):
-            out.append(int(m.group(1)))
-        else:
-            raise ValidationError(f"{where}: invalid diagnostic code {item!r}")
+    return [_code(item, f"{where}[{i}]") for i, item in enumerate(v)]
+
+
+def _ref_name(v: object, where: str) -> str:
+    text = _str(v, where).strip()
+    if not REF_NAME_RE.fullmatch(text):
+        raise ValidationError(f"{where}: ref name {text!r} must match [a-z0-9][a-z0-9_-]{{0,31}}")
+    return text
+
+
+def _event_matches(v: object, where: str) -> list[dict[str, object]]:
+    if not isinstance(v, list) or not v:
+        raise ValidationError(f"{where}: must be a non-empty list of event match tables")
+    out: list[dict[str, object]] = []
+    for i, item in enumerate(v):
+        loc = f"{where}[{i}]"
+        if not isinstance(item, dict):
+            raise ValidationError(f"{loc}: must be a table")
+        _check_keys(item, {"code", "transition", "context"}, loc)
+        if "code" not in item:
+            raise ValidationError(f"{loc}: missing required key 'code'")
+        if "transition" not in item and "context" not in item:
+            raise ValidationError(f"{loc}: must specify 'transition' and/or 'context'")
+        rule: dict[str, object] = {"code": _code(item["code"], f"{loc}.code")}
+        if "transition" in item:
+            trans = _str(item["transition"], f"{loc}.transition").strip()
+            if trans not in TRANSITIONS:
+                raise ValidationError(f"{loc}.transition: must be one of {', '.join(sorted(TRANSITIONS))}")
+            rule["transition"] = trans
+        if "context" in item:
+            ctx = item["context"]
+            if not isinstance(ctx, dict) or not ctx:
+                raise ValidationError(f"{loc}.context: must be a non-empty table")
+            parsed_ctx: dict[str, object] = {}
+            for k, val in ctx.items():
+                if not isinstance(k, str) or not k.strip():
+                    raise ValidationError(f"{loc}.context: keys must be non-empty strings")
+                if not isinstance(val, (str, int, bool)):
+                    raise ValidationError(f"{loc}.context.{k}: must be a string, integer or boolean")
+                parsed_ctx[k] = val
+            rule["context"] = parsed_ctx
+        out.append(rule)
     return out
 
 
@@ -225,6 +271,7 @@ CHECK_FIELDS = {
     "events": {
         "snapshot_accepted": _bool, "no_active": _bool,
         "raised": _codes, "cleared": _codes, "active": _codes, "absent": _codes,
+        "match": _event_matches,
     },
     "trips": {
         "count": lambda v, w: _int(v, 0, w), "min_count": lambda v, w: _int(v, 0, w),
@@ -233,6 +280,10 @@ CHECK_FIELDS = {
         "max_distance_miles": lambda v, w: _num(v, w, True),
         "min_total_distance_miles": lambda v, w: _num(v, w, True),
         "crosses_utc": _start_utc,
+        "end_ref": _ref_name,
+        "end_max_lag_seconds": lambda v, w: _num(v, w, True),
+        "end_max_lead_seconds": lambda v, w: _num(v, w, True),
+        "trip_index": lambda v, w: _int(v, 0, w),
     },
     "sd": {
         "present": _norm_paths, "absent": _norm_paths,
@@ -267,13 +318,14 @@ def _validate_step(raw: object, index: int, quit_seen: bool) -> tuple[dict[str, 
                 "match": _regex(raw["match"], f"{where}.match") if "match" in raw else None,
                 "timeout": _num(raw.get("timeout", 30.0), f"{where}.timeout"), "is_quit": is_quit}, is_quit
     if action == "wait":
-        _check_keys(raw, {"wait", "stream", "timeout", "count"}, where)
+        _check_keys(raw, {"wait", "stream", "timeout", "count", "capture_utc"}, where)
         if quit_seen:
             raise ValidationError(f"{where}: cannot run 'wait' after 'do = \"quit\"'")
         return {"action": "wait", "pattern": _regex(raw["wait"], f"{where}.wait"),
                 "stream": _stream(raw.get("stream", "serial"), f"{where}.stream"),
                 "timeout": _num(raw.get("timeout", 60.0), f"{where}.timeout"),
-                "count": _int(raw.get("count", 1), 1, f"{where}.count")}, quit_seen
+                "count": _int(raw.get("count", 1), 1, f"{where}.count"),
+                "capture_utc": _ref_name(raw["capture_utc"], f"{where}.capture_utc") if "capture_utc" in raw else None}, quit_seen
     if action == "sleep":
         _check_keys(raw, {"sleep"}, where)
         return {"action": "sleep", "sleep": _num(raw["sleep"], f"{where}.sleep")}, quit_seen
@@ -296,6 +348,8 @@ def _validate_step(raw: object, index: int, quit_seen: bool) -> tuple[dict[str, 
     for k, parse in spec.items():
         if k in raw:
             out[k] = parse(raw[k], f"{where}.{k}")
+    if kind == "trips" and any(k in out for k in ("end_max_lag_seconds", "end_max_lead_seconds", "trip_index")) and "end_ref" not in out:
+        raise ValidationError(f"{where} (trips): 'end_max_lag_seconds'/'end_max_lead_seconds'/'trip_index' require 'end_ref'")
     if kind == "sd" and ("file" in out) != ("contains" in out or "regex" in out):
         raise ValidationError(f"{where} (sd): 'file' must be paired with 'contains' and/or 'regex'")
     if kind == "forbid":
@@ -336,17 +390,23 @@ def load_scenario(path: Path, root: Path = ROOT) -> Scenario:
     raw_steps = raw["step"]
     if not isinstance(raw_steps, list) or not raw_steps:
         raise ValidationError(f"{path}: 'step' must be a non-empty array of tables")
-    steps, quit_seen = [], False
+    steps, quit_seen, captured = [], False, set()
     for idx, item in enumerate(raw_steps, 1):
         try:
             parsed, quit_seen = _validate_step(item, idx, quit_seen)
+            if parsed["action"] == "wait" and parsed.get("capture_utc"):
+                captured.add(str(parsed["capture_utc"]))
+            if parsed["action"] == "check" and parsed["check"] == "trips" and "end_ref" in parsed:
+                if parsed["end_ref"] not in captured:
+                    raise ValidationError(f"step {idx} (trips): end_ref {parsed['end_ref']!r} not captured by an earlier wait step")
         except ValidationError as exc:
             raise ValidationError(f"{path}: {exc}") from None
         steps.append(parsed)
     return Scenario(
         path=path, name=name, description=_str(raw["description"], f"{path}: description").strip(),
         route=route.resolve(), board_sim=_bool(raw.get("board_sim", False), f"{path}: board_sim"),
-        fast=_bool(raw.get("fast", True), f"{path}: fast"), timeout=_num(raw.get("timeout", 300.0), f"{path}: timeout"),
+        fast=_bool(raw.get("fast", True), f"{path}: fast"), sd=_bool(raw.get("sd", True), f"{path}: sd"),
+        timeout=_num(raw.get("timeout", 300.0), f"{path}: timeout"),
         build_timeout=_num(raw.get("build_timeout", 600.0), f"{path}: build_timeout"),
         slow=_bool(raw.get("slow", False), f"{path}: slow"), known_failure=known_failure.strip(),
         forbid_serial=_regex_list(raw.get("forbid_serial", []), f"{path}: forbid_serial"), steps=steps,
@@ -373,10 +433,15 @@ def latest_run_log(state_dir: Path) -> Path | None:
     return max(logs, key=lambda p: p.name) if logs else None
 
 
+def _parse_iso_utc(raw: str) -> datetime:
+    dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 def check_events(state_dir: Path, step: dict[str, object], label: str) -> None:
     db_path = state_dir / "data/diagnostics/events.db"
     if not db_path.is_file():
-        if step.get("snapshot_accepted") is True or any(step.get(k) for k in ("raised", "cleared", "active")):
+        if step.get("snapshot_accepted") is True or any(step.get(k) for k in ("raised", "cleared", "active", "match")):
             raise StepFailure(label, f"diagnostics database missing at {db_path}")
         return
     try:
@@ -388,12 +453,16 @@ def check_events(state_dir: Path, step: dict[str, object], label: str) -> None:
     except sqlite3.Error as exc:
         raise StepFailure(label, f"cannot read diagnostics db: {exc}") from None
     transitions: dict[int, set[str]] = {}
+    parsed_events: dict[int, list[dict[str, object]]] = {}
     for code, raw_json in ev_rows:
         try:
-            trans = str(json.loads(raw_json).get("transition", ""))
+            payload = json.loads(raw_json)
+            if not isinstance(payload, dict):
+                payload = {}
         except ValueError:
-            trans = ""
-        transitions.setdefault(int(code), set()).add(trans)
+            payload = {}
+        transitions.setdefault(int(code), set()).add(str(payload.get("transition", "")))
+        parsed_events.setdefault(int(code), []).append(payload)
     conditions = {int(c): str(st) for c, st in cond_rows}
     active = sorted(c for c, st in conditions.items() if st == "active")
     if "snapshot_accepted" in step and (status_seq > 0) != step["snapshot_accepted"]:
@@ -410,6 +479,21 @@ def check_events(state_dir: Path, step: dict[str, object], label: str) -> None:
     for code in step.get("absent", ()):
         if (transitions.get(code, set()) & {"raise", "repeat", "notice"}) or conditions.get(code) == "active":
             raise StepFailure(label, f"E{code} absent (transitions={sorted(transitions.get(code, ()))}, state={conditions.get(code)!r})")
+    for rule in step.get("match", ()):
+        code = int(rule["code"])
+        want_trans = rule.get("transition")
+        want_ctx = rule.get("context") or {}
+        candidates = parsed_events.get(code, ())
+        matched = any(
+            (want_trans is None or ev.get("transition") == want_trans)
+            and isinstance(ev.get("context"), dict)
+            and all(k in ev["context"] and type(ev["context"][k]) is type(v) and ev["context"][k] == v
+                    for k, v in want_ctx.items())
+            for ev in candidates
+        )
+        if not matched:
+            seen = [(ev.get("transition"), ev.get("context")) for ev in candidates]
+            raise StepFailure(label, f"E{code} matching transition={want_trans!r} context={want_ctx!r} (seen: {seen})")
     if step.get("no_active") is True and active:
         raise StepFailure(label, f"no active fault conditions (found active: {active})")
 
@@ -429,7 +513,8 @@ def _gpx_trackpoint_times(gpx_path: Path) -> list[datetime]:
     return times
 
 
-def check_trips(state_dir: Path, step: dict[str, object], label: str) -> None:
+def check_trips(state_dir: Path, step: dict[str, object], label: str, *,
+                captured_utc: dict[str, datetime] | None = None) -> None:
     data_dir, pairs = state_dir / "data", []
     if data_dir.is_dir():
         for month in sorted(p for p in data_dir.iterdir() if p.is_dir() and MONTH_RE.fullmatch(p.name)):
@@ -438,20 +523,22 @@ def check_trips(state_dir: Path, step: dict[str, object], label: str) -> None:
                 if not summary_path.is_file():
                     raise StepFailure(label, f"GPX file missing JSON summary: {gpx.name}")
                 try:
-                    dist = json.loads(summary_path.read_text(encoding="utf-8")).get("distance_miles")
+                    summary = json.loads(summary_path.read_text(encoding="utf-8"))
                 except (OSError, ValueError) as exc:
                     raise StepFailure(label, f"invalid JSON summary {summary_path.name}: {exc}") from None
+                dist = summary.get("distance_miles") if isinstance(summary, dict) else None
                 if isinstance(dist, bool) or not isinstance(dist, (int, float)) or not math.isfinite(dist):
                     raise StepFailure(label, f"{gpx.name}: invalid distance_miles={dist!r}")
-                pairs.append((gpx, gpx.stat().st_size, float(dist)))
+                pairs.append((gpx, gpx.stat().st_size, float(dist), summary))
+    pairs.sort(key=lambda item: (str(item[3].get("start_time") or ""), item[0].name))
     if "count" in step and len(pairs) != step["count"]:
         raise StepFailure(label, f"expected {step['count']} stored trip pair(s), found {len(pairs)}")
     if "min_count" in step and len(pairs) < step["min_count"]:
         raise StepFailure(label, f"expected at least {step['min_count']} stored trip pair(s), found {len(pairs)}")
-    for gpx, size, _ in pairs:
+    for gpx, size, _, _ in pairs:
         if "max_gpx_bytes" in step and size > step["max_gpx_bytes"]:
             raise StepFailure(label, f"{gpx.name} size {size} B exceeds max {step['max_gpx_bytes']} B")
-    dists = [d for _, _, d in pairs]
+    dists = [d for _, _, d, _ in pairs]
     if "min_distance_miles" in step and (not dists or any(d < step["min_distance_miles"] for d in dists)):
         raise StepFailure(label, f"each trip distance_miles >= {step['min_distance_miles']} (found {dists})")
     if "max_distance_miles" in step and (not dists or any(d > step["max_distance_miles"] for d in dists)):
@@ -463,7 +550,7 @@ def check_trips(state_dir: Path, step: dict[str, object], label: str) -> None:
             raise StepFailure(label, f"expected stored trip crossing {step['crosses_utc']}, found none")
         cut_str = str(step["crosses_utc"])
         cut = datetime.fromisoformat(cut_str[:-1] + "+00:00")
-        for gpx, _, _ in pairs:
+        for gpx, _, _, _ in pairs:
             try:
                 times = _gpx_trackpoint_times(gpx)
             except (OSError, ET.ParseError, ValueError) as exc:
@@ -471,6 +558,28 @@ def check_trips(state_dir: Path, step: dict[str, object], label: str) -> None:
             if not times or not (min(times) < cut < max(times)):
                 span = f"{min(times).isoformat()}..{max(times).isoformat()}" if times else "no timed trackpoints"
                 raise StepFailure(label, f"{gpx.name} GPX times do not cross {cut_str} ({span})")
+    if "end_ref" in step:
+        ref_name = str(step["end_ref"])
+        ref_dt = (captured_utc or {}).get(ref_name)
+        if ref_dt is None:
+            raise StepFailure(label, f"captured UTC reference {ref_name!r} is missing")
+        trip_idx = int(step.get("trip_index", 0))
+        if trip_idx >= len(pairs):
+            raise StepFailure(label, f"trip_index {trip_idx} out of range (found {len(pairs)} trip(s))")
+        gpx, _, _, summary = pairs[trip_idx]
+        end_raw = summary.get("end_time")
+        if not isinstance(end_raw, str) or not end_raw.strip():
+            raise StepFailure(label, f"{gpx.name} summary missing end_time (got {end_raw!r})")
+        try:
+            end_dt = _parse_iso_utc(end_raw)
+        except ValueError as exc:
+            raise StepFailure(label, f"{gpx.name} invalid summary end_time {end_raw!r}: {exc}") from None
+        lag = (ref_dt - end_dt).total_seconds()
+        max_lag = float(step.get("end_max_lag_seconds", 5.0))
+        max_lead = float(step.get("end_max_lead_seconds", 1.0))
+        if not (-max_lead <= lag <= max_lag):
+            raise StepFailure(label, f"{gpx.name} end_time={end_raw} differs from {ref_name}={ref_dt.isoformat()} "
+                                     f"by {lag:+.2f}s (allowed -{max_lead:.1f}s..+{max_lag:.1f}s)")
 
 
 def check_viewer(state_dir: Path, step: dict[str, object], label: str, *,
@@ -764,6 +873,8 @@ def build_runner_command(sc: Scenario, *, root: Path = ROOT, runner_script: Path
         cmd.append("--board-sim")
     if sc.fast:
         cmd.append("--fast")
+    if not sc.sd:
+        cmd.append("--no-sd")
     if fresh and sc.start_utc:
         cmd += ["--start-utc", sc.start_utc]
     if fresh and sc.display_tz:
@@ -785,9 +896,10 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
                                server_python=server_python, fresh=True, defines=sc.defines)
     driver, started, failure = driver_factory(cmd, root), time.monotonic(), None
     prior_streams: dict[str, list[str]] = {s: [] for s in STREAMS}
+    captured_utc: dict[str, datetime] = {}
     checkers = {
         "events": check_events,
-        "trips": check_trips,
+        "trips": lambda st, sp, lbl: check_trips(st, sp, lbl, captured_utc=captured_utc),
         "sd": check_sd,
         "oled": check_oled,
         "viewer": lambda st, sp, lbl: check_viewer(st, sp, lbl, tracker_dir=tracker_dir, server_python=server_python),
@@ -807,8 +919,14 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
                 driver.send_command(str(step["do"]), str(step["expect"]), step["match"],
                                     float(step["timeout"]), deadline, label, is_quit=bool(step["is_quit"]))
             elif action == "wait":
-                driver.wait_pattern(str(step["stream"]), step["pattern"], int(step["count"]),
-                                    float(step["timeout"]), deadline, label)
+                matches = driver.wait_pattern(str(step["stream"]), step["pattern"], int(step["count"]),
+                                              float(step["timeout"]), deadline, label)
+                if step.get("capture_utc"):
+                    found_ts = ISO_UTC_RE.search(matches[-1])
+                    if not found_ts:
+                        raise StepFailure(label, f"no ISO-8601 UTC timestamp in matched line: {matches[-1]!r}",
+                                          stream=str(step["stream"]))
+                    captured_utc[str(step["capture_utc"])] = _parse_iso_utc(found_ts.group(0))
             elif action == "sleep":
                 driver.sleep(float(step["sleep"]), deadline, label)
             elif action == "restart":

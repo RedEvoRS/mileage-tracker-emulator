@@ -304,7 +304,7 @@ void GpsReceiver::initPowerOn(const WorldClock& now) {
     powerOnMonoMs_ = lastMonoMs_ = now.monoMs; lastUtcMs_ = now.utcMs; powerAgeMs_ = 0;
     nextEpochUtcMs_ = (floorDiv(now.utcMs, 1000) + 1) * 1000;
     epochIndex_ = 0; txWireFreeUnits_ = now.monoMs * kUnitsPerMs;
-    driftNorthM_ = driftEastM_ = 0.0;
+    driftNorthM_ = driftEastM_ = skyNoise_ = weakSpeedMps_ = 0.0;
     enqueueTx(makeNmea("GNTXT,01,01,02,u-blox AG - www.u-blox.com") +
               makeNmea("GNTXT,01,01,02,ROM SPG 5.10 (7b202e)") +
               makeNmea("GNTXT,01,01,02,PROTVER 34.10") +
@@ -315,13 +315,14 @@ void GpsReceiver::resetOnPowerOff() {
     config_ = Config{}; clockSynced_ = everHadFix_ = false;
     epochIndex_ = txWireFreeUnits_ = 0;
     txQueue_.clear(); txQueuedBytes_ = 0; rx_ = UbxRx{};
-    driftNorthM_ = driftEastM_ = 0.0;
+    driftNorthM_ = driftEastM_ = skyNoise_ = weakSpeedMps_ = 0.0;
 }
 
 void GpsReceiver::apply(const GpsSettings& settings, const WorldClock& now) {
     const bool wasPowered = settings_.powered;
     if (wasPowered && clockSynced_) advanceEpochs(now);
     settings_ = settings;
+    if (settings_.skyQuality == GpsSkyQuality::Clear) { skyNoise_ = weakSpeedMps_ = 0.0; }
     if (!settings_.powered) resetOnPowerOff();
     else if (!wasPowered || !clockSynced_) initPowerOn(now);
 }
@@ -403,8 +404,13 @@ void GpsReceiver::sendMonRf(uint64_t monoMs) {
     p[1] = 1; // version=0, nBlocks=1
     uint8_t* b = p + 4;
     b[1] = 1; b[2] = settings_.antennaConnected ? 2 : 4; b[3] = 1; // jam=ok, ant=OK/OPEN, pwr=ON
-    const int mode = !settings_.antennaConnected ? 0 : (!settings_.skyVisible ? 1 : 2);
-    static constexpr double kAgc[3] = {6480.0, 1180.0, 2400.0}, kNoise[3] = {52.0, 72.0, 88.0}, kCw[3] = {6.0, 8.0, 10.0};
+    const int mode = !settings_.antennaConnected ? 0
+                   : !settings_.skyVisible ? 1
+                   : settings_.skyQuality == GpsSkyQuality::Weak ? 2
+                   : settings_.skyQuality == GpsSkyQuality::Worst ? 3 : 4;
+    static constexpr double kAgc[5] = {6480.0, 1180.0, 1500.0, 1850.0, 2400.0};
+    static constexpr double kNoise[5] = {52.0, 72.0, 76.0, 82.0, 88.0};
+    static constexpr double kCw[5] = {6.0, 8.0, 8.0, 9.0, 10.0};
     putLe16(b + 12, uint16_t(clampRound(kNoise[mode] + 4.0 * randSigned(), 0, 65535)));
     putLe16(b + 14, uint16_t(clampRound(kAgc[mode] + 60.0 * randSigned(), 0, 8191)));
     b[16] = uint8_t(clampRound(kCw[mode] + 2.0 * randSigned(), 0, 255));
@@ -463,7 +469,7 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
     double hdop = 99.99, pdop = 99.99, vdop = 99.99;
     uint32_t hAccMm = 10000000U, sAccMmps = 20000U;
     uint8_t numSv = 0;
-    if (hasFix) {
+    if (hasFix && settings_.skyQuality == GpsSkyQuality::Clear) {
         const bool parked = s.speedMps < 0.2;
         const double sigma = parked ? (config_.dynModel == 4 ? 0.005 : 0.015) : 0.08;
         driftNorthM_ = std::clamp(0.96 * driftNorthM_ + sigma * randNorm(), -3.0, 3.0);
@@ -479,6 +485,40 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
         sAccMmps = uint32_t(std::llround((config_.dynModel == 4 ? 260.0 : 300.0) + 50.0 * randSigned()));
         hdop = 0.92 + 0.12 * randSigned(); pdop = hdop * 1.55; vdop = hdop * 1.25;
         numSv = 12;
+    } else if (hasFix) {
+        // Degraded sky under concrete: valid fix, correlated multipath wander, elevated hAcc/sAcc and speed jitter.
+        const bool worst = settings_.skyQuality == GpsSkyQuality::Worst;
+        const bool parked = s.speedMps < 0.2;
+        const double prevN = driftNorthM_, prevE = driftEastM_;
+        const double phi = worst ? 0.85 : 0.88, posSigma = worst ? 2.0 : 1.6, maxDrift = worst ? 22.0 : 18.0;
+        driftNorthM_ = std::clamp(phi * driftNorthM_ + posSigma * randNorm(), -maxDrift, maxDrift);
+        driftEastM_ = std::clamp(phi * driftEastM_ + posSigma * randNorm(), -maxDrift, maxDrift);
+        const double cosLat = std::max(std::cos(s.latDeg * kDegToRad), 1e-6);
+        lat = s.latDeg + (driftNorthM_ / kEarthRadiusM) * kRadToDeg;
+        lon = wrap180(s.lonDeg + (driftEastM_ / (kEarthRadiusM * cosLat)) * kRadToDeg);
+        alt = s.altM + 2.5 * randSigned();
+        skyNoise_ = std::clamp(0.82 * skyNoise_ + 0.57 * randNorm(), -2.5, 2.5);
+        const double hAccM = worst
+            ? std::clamp(11.5 + 3.8 * skyNoise_ + 1.2 * randNorm(), 4.5, 32.0)
+            : std::clamp(18.0 + 5.5 * skyNoise_ + 2.0 * randNorm(), 7.0, 45.0);
+        const double sAccMps = worst
+            ? std::clamp(1.15 + 0.35 * skyNoise_ + 0.12 * randNorm(), 0.42, 3.0)
+            : std::clamp(1.65 + 0.45 * skyNoise_ + 0.18 * randNorm(), 0.55, 4.0);
+        if (parked) {
+            weakSpeedMps_ = worst
+                ? std::clamp(0.70 * weakSpeedMps_ + 0.55 * randNorm(), -0.85, 3.0)
+                : std::clamp(0.65 * weakSpeedMps_ + 0.35 * randNorm(), -0.45, 2.2);
+            spd = std::clamp((worst ? 0.85 : 0.45) + weakSpeedMps_, 0.0, worst ? 3.8 : 2.8);
+            const double dN = driftNorthM_ - prevN, dE = driftEastM_ - prevE;
+            course = (dN * dN + dE * dE > 0.04) ? normDeg(std::atan2(dE, dN) * kRadToDeg) : s.courseDeg;
+        } else {
+            spd = std::max(0.0, s.speedMps + (worst ? 0.65 : 0.50) * randNorm());
+            course = normDeg(s.courseDeg + 4.0 * randSigned());
+        }
+        hAccMm = uint32_t(std::llround(hAccM * 1000.0));
+        sAccMmps = uint32_t(std::llround(sAccMps * 1000.0));
+        hdop = std::clamp(hAccM / 4.5, 1.4, 12.0); pdop = hdop * 1.55; vdop = hdop * 1.25;
+        numSv = worst ? 7 : 5;
     }
 
     const UtcCalendar cal = utcFromMs(epochUtcMs);
@@ -542,9 +582,18 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
                 for (unsigned k = m * 4U; k < std::min<unsigned>(c.count, (m + 1U) * 4U); ++k) {
                     const SvEntry& sv = c.svs[k];
                     int cno = -1;
-                    if (settings_.antennaConnected && settings_.skyVisible) cno = int(clampRound(sv.baseCno + 2.0 * randSigned(), 15, 52));
-                    else if (!settings_.antennaConnected && sv.baseCno >= 33) cno = int(clampRound(14.0 + (int(sv.baseCno) - 33) / 2.0 + randSigned(), 13, 20));
-                    else if (settings_.antennaConnected && sv.baseCno >= 35) cno = int(clampRound(14.0 + (int(sv.baseCno) - 35) + randSigned(), 13, 25));
+                    if (settings_.antennaConnected && settings_.skyVisible) {
+                        if (settings_.skyQuality == GpsSkyQuality::Clear)
+                            cno = int(clampRound(sv.baseCno + 2.0 * randSigned(), 15, 52));
+                        else if (settings_.skyQuality == GpsSkyQuality::Worst && sv.baseCno >= 33)
+                            cno = int(clampRound(sv.baseCno - 12.0 + 2.0 * randSigned(), 16, 34));
+                        else if (settings_.skyQuality == GpsSkyQuality::Weak && sv.baseCno >= 35)
+                            cno = int(clampRound(sv.baseCno - 18.0 + 2.0 * randSigned(), 14, 29));
+                    } else if (!settings_.antennaConnected && sv.baseCno >= 33) {
+                        cno = int(clampRound(14.0 + (int(sv.baseCno) - 33) / 2.0 + randSigned(), 13, 20));
+                    } else if (settings_.antennaConnected && sv.baseCno >= 35) {
+                        cno = int(clampRound(14.0 + (int(sv.baseCno) - 35) + randSigned(), 13, 25));
+                    }
                     if (cno > 0) std::snprintf(buf, sizeof(buf), ",%02u,%02u,%03u,%02u", unsigned(sv.svid) % 1000U, unsigned(sv.elev) % 100U, unsigned(sv.azim) % 1000U, unsigned(cno) % 100U);
                     else std::snprintf(buf, sizeof(buf), ",%02u,%02u,%03u,", unsigned(sv.svid) % 1000U, unsigned(sv.elev) % 100U, unsigned(sv.azim) % 1000U);
                     body += buf;

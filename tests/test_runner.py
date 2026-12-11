@@ -333,15 +333,28 @@ class FaultControlTests(unittest.TestCase):
     def test_gps_controls_forward_live_and_persist_when_off(self):
         ctl = self.make_controller()
         self.assertEqual(ctl.execute("gps sky off"), "ok gps sky off")
+        self.assertEqual(ctl.execute("gps sky weak"), "ok gps sky weak")
+        self.assertEqual(ctl.execute("gps sky worst"), "ok gps sky worst")
         self.assertEqual(ctl.execute("gps antenna off"), "ok gps antenna off")
         self.assertIn("next GPS configuration", ctl.execute("gps ack off"))
-        self.assertEqual(ctl.gps_state, {"sky": "off", "antenna": "off", "ack": "off"})
-        self.assertEqual(self.calls, [("gps", "sky off"), ("gps", "antenna off"), ("gps", "ack off")])
+        self.assertEqual(ctl.gps_state, {"sky": "worst", "antenna": "off", "ack": "off"})
+        self.assertEqual(self.calls, [("gps", "sky off"), ("gps", "sky weak"), ("gps", "sky worst"),
+                                      ("gps", "antenna off"), ("gps", "ack off")])
+        self.assertTrue(ctl.execute("gps antenna weak").startswith("error "))
 
         self.running = False
         self.assertIn("next boot", ctl.execute("gps sky on"))
         self.assertEqual(ctl.gps_state["sky"], "on")
-        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(len(self.calls), 5)
+
+        no_sd = runner.Controller(
+            sd_path=Path("/tmp/sd.img"), has_board=False, emu_running=lambda: True,
+            emu_control=lambda c: "ok", gps_control=lambda c: "ok", board_control=lambda c: "ok",
+            stop_server=lambda: None, start_server=lambda *_: None, power_cut=lambda: None,
+            sd_inserted=False,
+        )
+        self.assertFalse(no_sd.sd_inserted)
+        self.assertEqual(no_sd.execute("sd out"), "ok sd already out")
 
     def test_reset_power_cut_board_passthrough_and_errors(self):
         ctl = self.make_controller(has_board=True)

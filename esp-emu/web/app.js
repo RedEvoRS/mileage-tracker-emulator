@@ -73,7 +73,8 @@
     setSw("sw-server", state.server_up !== false, "UP", "DOWN", false);
     setSw("sw-token", state.server_token_ok === false, "WRONG", "RIGHT", true);
     setSw("sw-error", Boolean(state.server_error), "503 ON", "OFF", true);
-    setSw("sw-sky", state.gps_sky !== "off", "ON", "OFF", false);
+    setSw("sw-sky", state.gps_sky !== "off",
+          state.gps_sky === "weak" ? "WEAK" : state.gps_sky === "worst" ? "WORST" : "ON", "OFF", false);
     setSw("sw-antenna", state.gps_antenna !== "off", "ON", "OFF", false);
     setSw("sw-ack", state.gps_ack !== "off", "ON", "OFF", false);
   }
