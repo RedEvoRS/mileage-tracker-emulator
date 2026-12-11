@@ -500,6 +500,16 @@ with its own throwaway settings. Firmware binaries and cache keys are not copied
 Set `EMU_BUILD_ROOT` to place build output elsewhere (for example, a native
 Linux filesystem in WSL); the default is this repository's `build/` directory.
 
+Replay aids for type `s`: `--force-phase`, `--force-variant` and `--force-offsets a,b,...`
+pin the plan (offsets cycle by cycle number); `--reseat-on-write n,m,...` makes a
+variant `v` reseat come right after that many card writes follow the phase trigger;
+`--quick` skips the recovery boot and E4008 follow-ups. For a per-write log of the
+card image, pass `--esp-emu` a wrapper that runs ESP-EMU under
+`strace -D -f --seccomp-bpf -ttt -e trace=lseek,write -P <sd.img> -A -o <board>/sd-writes.tr`.
+`tools/sdtrace.py` then adds `injection.card_trace` to each record (writes just
+before and after the reseat) and any write below the first FAT sector other than
+FSInfo (sector 1 or 7) stops the board and saves a failure bundle.
+
 ## Checks
 
 These need no emulator and no board. Run them from this repository before
