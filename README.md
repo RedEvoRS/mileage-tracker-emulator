@@ -69,8 +69,9 @@ Bench and road checks on a real board are still the evidence for those.
   the firmware.
 - **A checkout of the tracker repo** next to this one. The emulator builds the
   firmware from it and runs its ingest server.
-- **Python 3**, plus the tracker's `server/mileage-ingest/requirements.txt` in
-  a virtual environment for the local server.
+- **Python 3**, plus the tracker's `server/mileage-ingest/requirements.txt` (and
+  `server/mileage-viewer/requirements.txt` when using `--viewer` or viewer scenario
+  checks) in a virtual environment for the local servers.
 - **A C++20 compiler** for the GPS shared library: `CXX`, `g++`, `clang++`, or
   Zig's C++ driver in a tools virtual environment (no system installation needed).
 - **U8g2 2.36.18** (the tracker's pinned version) only if you run the OLED
@@ -171,8 +172,9 @@ The default state folder is `state/emu-01/`:
 | `flash.bin` | Saved flash, including NVS, boot/trip counters and LittleFS |
 | `flash.ckpt` | Periodic flash checkpoint; restored after an unclean exit (old image saved as `flash.bin.bak`) |
 | `sd.img` | Persistent 256 MiB FAT32 SD card |
-| `run.json` | Random local token, server port and diagnostics enrollment status |
+| `run.json` | Random local token, server port, display timezone and diagnostics enrollment status |
 | `data/` | Local server output: trip GPX/JSON and diagnostics database |
+| `viewer/` | Throwaway viewer SQLite database, settings mirror and saved login (when `--viewer` or a viewer check is used) |
 | `logs/` | Timestamped console/helper output and ESP-EMU logs |
 | `board.json` | Retained board-model state when `--board-sim` is used |
 | `world.json` | GPS world UTC and the selected route's original start time |
@@ -195,6 +197,25 @@ keeps holding the clock until shutdown. Restarting a completed route on the
 same board therefore starts parked; use `--fresh` or another board name to
 drive it again. Selecting different route contents starts that route at the
 current world time. Abruptly killing GPS can lose its last second of saved time.
+
+To simulate a drive at a chosen date and timezone — for example, crossing local
+New Year's midnight — pass `--start-utc <ISO-8601 with Z>` and `--display-tz
+<IANA zone>`:
+
+```bash
+python3 esp-emu/run.py --board ny-01 --fresh --yes --fast \
+  --route routes/new_year_drive.route \
+  --start-utc 2026-01-01T04:57:27Z --display-tz America/New_York --viewer
+```
+
+`--start-utc` sets the initial GPS world clock, route start, and (with
+`--board-sim`) the fresh PCF8563 clock; it is only allowed on a board without a
+saved `world.json` (fresh board or `--fresh`). `--display-tz` defaults to `UTC`,
+is validated with Python's `zoneinfo`, is passed to the local ingest and viewer
+as `DISPLAY_TZ`, and is remembered in `run.json` for later runs on that board
+until changed. The ingest server rejects GPX timestamps more than one day ahead
+of its own clock, so New Year simulations use the past New Year
+(`2025-12-31` → `2026-01-01` local), which exercises the same code path.
 
 To start over, add `--fresh`. It asks before deleting this board's flash, SD,
 token, logs and server data. `--fresh --yes` skips the question. To keep several
@@ -364,14 +385,34 @@ After **Quit & save** (or Ctrl+C in the terminal) the page shows "Stopped" and
 disables its controls; the log and its filters stay readable until you close
 the tab.
 
+## Viewer
+
+Add `--viewer` (or `--viewer <port>`) to run a throwaway copy of the tracker's
+`server/mileage-viewer` alongside the local ingest, bound only to `127.0.0.1`:
+
+```bash
+python3 esp-emu/run.py --board-sim --fast --display-tz America/New_York --viewer
+```
+
+The runner reads the tracker's viewer code without modifying it, points
+`INGEST_DATA_ROOT` at `state/<board>/data/`, keeps the viewer's SQLite database
+and settings mirror inside `state/<board>/viewer/`, sets `MAP_TILE_URL=none`
+(no third-party map tiles) with no geocoder, and uses the board's remembered
+`display_tz`. On startup it prints the `127.0.0.1` URL and generated throwaway
+admin login once, saves them in gitignored `state/<board>/viewer/login.json`,
+and stops the viewer cleanly when the run ends (including on Ctrl+C or
+`SIGTERM`).
+
 ## Scenarios
 
 `esp-emu/scenario.py` runs scripted situations from TOML files in
 `scenarios/`: a normal drive, a card pulled mid-trip, the server down, a wrong
 token, a receiver without NAV-PVT, USB pulled with a trip open, the two
-watchdog bench hangs, and an all-day drive that splits at 8 MiB. Each starts a fresh board, types the same
+watchdog bench hangs, four New Year's midnight drives across timezones, and an
+all-day drive that splits at 8 MiB. Each starts a fresh board, types the same
 console commands you would, waits for log lines, then checks the stored trips,
-diagnostics, SD image and OLED. It prints `PASS` or `FAIL` with the failing step:
+viewer exports/year review, diagnostics, SD image and OLED. It prints `PASS` or
+`FAIL` with the failing step:
 
 ```bash
 python3 esp-emu/scenario.py --all          # the fast ones, about 2 minutes each
@@ -434,7 +475,8 @@ driver, for example `CXX="<venv python> -m ziglang c++"`.
 
 ```
 emu.ps1                 Windows launcher: runs esp-emu/run.py inside WSL
-esp-emu/run.py          The runner: build, SD image, local server, ESP-EMU, GPS, board
+esp-emu/run.py          The runner: build, SD image, local server, viewer, ESP-EMU, GPS, board
+esp-emu/viewer_sim.py   Throwaway viewer launcher, time/TZ validators and scenario viewer check
 esp-emu/scenario.py     Runs the TOML scenarios in scenarios/ and checks the results
 scenarios/              Scripted situations, each with its own route and checks
 esp-emu/web_ui.py       Local-only HTTP/SSE server for run.py --web

@@ -41,9 +41,15 @@ routes). Top-level keys: `name` (`[a-z0-9][a-z0-9_-]{0,27}`), `description`, `ro
 (default `routes/quick_trip.route`), `board_sim` (`false`), `fast` (`true`), `timeout`
 (wall seconds after boot, default `300`), `build_timeout` (`600`), `slow` (`false`),
 `known_failure` (marks an expected firmware/emulator bug as `KNOWN-FAIL`),
-`forbid_serial` (regex list forbidden on `[serial]`), and `defines` (bench switches
+`forbid_serial` (regex list forbidden on `[serial]`), `defines` (bench switches
 compiled into the first run's build, passed to `run.py` as `--define`; each is
-`NAME` or `NAME=NUMBER` in capitals, digits and underscores).
+`NAME` or `NAME=NUMBER` in capitals, digits and underscores), `start_utc`
+(optional ISO-8601 UTC timestamp with trailing `Z` passed to `run.py --start-utc`
+on the initial fresh boot), and `display_tz` (optional IANA timezone name passed
+to `run.py --display-tz`). Because the ingest server rejects GPX timestamps more
+than one day ahead of its own clock, New Year scenarios use the past New Year
+(`2025-12-31` → `2026-01-01` local), which exercises the same viewer split code
+path.
 
 Each entry in `step` (written as `[[step]]` blocks or a `step = [ { ... } ]` array)
 sets exactly one action:
@@ -60,7 +66,15 @@ sets exactly one action:
   - `events`: read-only `events.db` check (`snapshot_accepted`, `raised`, `cleared`,
     `active`, `absent`, `no_active`; codes accept `5003` or `"E5003"`).
   - `trips`: stored GPX+JSON pairs (`count`, `min_count`, `min_distance_miles`,
-    `max_distance_miles`, `min_total_distance_miles`, `max_gpx_bytes`).
+    `max_distance_miles`, `min_total_distance_miles`, `max_gpx_bytes`,
+    `crosses_utc` verifying trackpoint timestamps span a UTC instant).
+  - `viewer`: drives the tracker's real `server/mileage-viewer` app through its
+    Flask test client (login + CSRF, `/export.csv?year=...`, and
+    `/admin/year/<year>`) in a subprocess under `--server-python`, using the
+    board's remembered `display_tz`, `MAP_TILE_URL=none`, no geocoder, and
+    state under `state/<board>/viewer/`. Keys: `year_miles` (`{ "YYYY" = [min, max] }`),
+    `shared_trips`, `shares_match_total`, `new_year_splits`. Works after
+    `do = "quit"` without a live server.
   - `sd`: FAT32 check via `Fat32Reader` (`present`, `absent`, or `file` + `contains`/`regex`);
     use only when the firmware is idle or after `do = "quit"`.
   - `oled`: `oled.txt` check (`exists`, `blank`, `contains`, `not_contains`, `regex`).
@@ -104,4 +118,8 @@ step = [
 | `usb_unplugged_trip_open` | `routes/usb_unplug.route` | With `--board-sim`, `usb off` mid-trip confirms 10 s loss, finalizes trip, uploads while awake, powers off after 10 min idle (`E2009`, OLED blank), then wakes on `usb on` (`power-off source 0x02`). |
 | `startup_hang` | `routes/quick_trip.route` | Bench build with `WATCHDOG_BENCH_STARTUP_HANG`: two 120 s startup watchdog resets in the card mount, then a boot that skips the card and records to internal flash. A `reset` keeps the skip. A restart on normal firmware (cold power-on) brings the card back, and the server has `E1003` and `E4001`. |
 | `loop_hang` | `routes/quick_trip.route` | Bench build with `WATCHDOG_BENCH_HANG`: the main loop stops feeding the 60 s watchdog, the chip resets, and that boot reports `E1003` and carries on. Then a restart on normal firmware. |
+| `new_year_utc` | `routes/new_year_drive.route` | Single 2 mi drive across 2025-12-31 → 2026-01-01 in `UTC` with `--board-sim`; GPX crosses midnight and viewer splits ~1 mi into each year (1 New Year split). |
+| `new_year_west` | `routes/new_year_drive.route` | Same 2 mi drive across local midnight in `America/New_York` (UTC date is already 1 Jan throughout); viewer splits ~1 mi into 2025 and 2026. |
+| `new_year_east` | `routes/new_year_drive.route` | Same 2 mi drive across local midnight in `Europe/Berlin` (UTC date is still 31 Dec throughout); viewer splits ~1 mi into 2025 and 2026. |
+| `new_year_parked` | `routes/new_year_parked.route` | Drive 0.75 mi, park 3 min across midnight (under 5 min cooldown so it stays one trip), then drive 1.25 mi; viewer splits ~0.75 mi to 2025 and ~1.25 mi to 2026. |
 | `long_trip_split` (`slow = true`) | `routes/long_trip.route` | ~20.2 h continuous drive splits past 8 MiB into two pieces strictly below 8 MiB, each uploaded separately. |

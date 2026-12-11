@@ -1,0 +1,10 @@
+# Synthetic straight 2-mile drive at 30 mph for New Year's midnight split scenarios.
+# Whole-degree origin only; no real coordinates.
+origin 45 -93 260
+
+# Leave time for fresh-flash boot, GPS configuration, and UTC clock sync.
+park 30
+
+# 2.0 mi north at 30 mph (~246 s total; 1.0 mi midpoint at ~153 s from route start).
+drive 0 2mi 30
+park 1

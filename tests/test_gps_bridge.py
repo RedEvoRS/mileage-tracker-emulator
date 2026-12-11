@@ -71,6 +71,19 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(changed.route_start_ns, changed.utc_ns)
         self.assertEqual(changed.utc_ns, clock.utc_ns)
 
+    def test_start_utc_initializes_fresh_clock_and_refuses_existing_state(self):
+        target = 1_767_225_447_000_000_000  # 2025-12-31T23:57:27Z
+        clock = gps.WorldClock(self.path, self.route, lambda: self.wall, start_utc_ns=target)
+        self.assertEqual((clock.utc_ns, clock.route_start_ns), (target, target))
+        clock.tick(4_000_000_000)
+        clock.save()
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            gps.WorldClock(self.path, self.route, lambda: self.wall, start_utc_ns=target)
+        self.wall += 2_000_000_000
+        resumed = self.clock()
+        self.assertEqual(resumed.utc_ns, target + 6_000_000_000)
+        self.assertEqual(resumed.route_start_ns, target)
+
     def test_clock_claim_is_optional_for_normal_speed(self):
         sock = Mock()
         gps.CosimClock(sock, False)

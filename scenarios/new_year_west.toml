@@ -1,0 +1,23 @@
+name = "new_year_west"
+description = "Single 2-mile drive across local midnight in America/New_York (UTC date is already 1 Jan throughout)."
+route = "routes/new_year_drive.route"
+start_utc = "2026-01-01T04:57:27Z"
+display_tz = "America/New_York"
+timeout = 300
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:", "Trip split at"]
+
+# EST is UTC-5, so 2026-01-01 00:00:00 local is 2026-01-01T05:00:00Z.
+# 2.0 mi at 30 mph centered on local midnight (~1.0 mi per year, +-0.15 mi tolerance).
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'GPS configured on attempt' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 240 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)' },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server" },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 1.8, max_distance_miles = 2.2, crosses_utc = "2026-01-01T05:00:00Z" },
+  { check = "viewer", year_miles = { "2025" = [0.85, 1.15], "2026" = [0.85, 1.15] }, shared_trips = 1, shares_match_total = true, new_year_splits = 1 },
+  { check = "events", snapshot_accepted = true, no_active = true },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]

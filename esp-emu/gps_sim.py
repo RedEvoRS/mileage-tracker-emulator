@@ -17,6 +17,10 @@ import subprocess
 import sys
 import time
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import viewer_sim
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -111,17 +115,21 @@ class GpsModel:
 
 class WorldClock:
     """Emulated time while attached; nonnegative host elapsed time between runs."""
-    def __init__(self, path, route, wall_ns=time.time_ns):
+    def __init__(self, path, route, wall_ns=time.time_ns, start_utc_ns=None):
         self.path, self.wall_ns = Path(path), wall_ns
         wall = wall_ns()
         key = hashlib.sha256(Path(route).read_bytes()).hexdigest()
-        self.utc_ns, self.route_start_ns = wall, wall
         if self.path.exists():
+            if start_utc_ns is not None:
+                raise ValueError("world clock already exists; --start-utc requires a fresh board")
             state = json.loads(self.path.read_text())
             if state["version"] != 1:
                 raise ValueError("Unsupported GPS world state version")
             self.utc_ns = state["utc_ns"] + max(0, wall - state["saved_wall_ns"])
             self.route_start_ns = state["route_start_ns"] if key == state["route_key"] else self.utc_ns
+        else:
+            origin = wall if start_utc_ns is None else int(start_utc_ns)
+            self.utc_ns, self.route_start_ns = origin, origin
         self.route_key = key
         self.last_sim_ns = None
         self.save()
@@ -330,7 +338,9 @@ def connect_with_retry(host, port, timeout_s, on_wait=None):
 
 
 def serve(args):
-    world = WorldClock(args.world_state, args.route)
+    start_utc = getattr(args, "start_utc", None)
+    start_utc_ns = viewer_sim.parse_start_utc(start_utc) if isinstance(start_utc, str) and start_utc else None
+    world = WorldClock(args.world_state, args.route, start_utc_ns=start_utc_ns)
     model = GpsModel(args.library, args.route, world.route_start_ns // 1_000_000)
     if getattr(args, "sky", None) == "off":
         model.settings["sky"] = False
@@ -423,7 +433,13 @@ def main():
     parser.add_argument("--sky", choices=("on", "off"), default="on")
     parser.add_argument("--antenna", choices=("on", "off"), default="on")
     parser.add_argument("--ack", choices=("on", "off"), default="on")
+    parser.add_argument("--start-utc", help="Initial world UTC (ISO-8601 with Z; fresh board only)")
     args = parser.parse_args()
+    if args.start_utc:
+        try:
+            viewer_sim.parse_start_utc(args.start_utc)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.control and parse_control_address(args.control)[0] != "127.0.0.1":
         parser.error("--control must bind 127.0.0.1")
     if not 0 < args.quantum_ms <= 1000:

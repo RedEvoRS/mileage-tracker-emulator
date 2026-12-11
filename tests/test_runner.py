@@ -395,17 +395,25 @@ class FaultControlTests(unittest.TestCase):
         self.assertEqual(emu_on[emu_on.index("--wifi-ssid") + 1], runner.SSID)
 
         gps_cmd = runner.gps_command(args, Path("/tmp/st"), 1, 3, 5,
-                                     {"sky": "off", "antenna": "off", "ack": "off"})
+                                     {"sky": "off", "antenna": "off", "ack": "off"},
+                                     start_utc="2025-12-31T23:57:27Z")
         self.assertIn("--control", gps_cmd)
         self.assertEqual(gps_cmd[gps_cmd.index("--control") + 1], "127.0.0.1:5")
         self.assertEqual(gps_cmd[gps_cmd.index("--sky") + 1], "off")
         self.assertEqual(gps_cmd[gps_cmd.index("--antenna") + 1], "off")
         self.assertEqual(gps_cmd[gps_cmd.index("--ack") + 1], "off")
+        self.assertEqual(gps_cmd[gps_cmd.index("--start-utc") + 1], "2025-12-31T23:57:27Z")
+
+        board_cmd = runner.board_command(Path("/tmp/st"), 3, 4, start_utc="2025-12-31T23:57:27Z")
+        self.assertEqual(board_cmd[board_cmd.index("--start-utc") + 1], "2025-12-31T23:57:27Z")
+        self.assertNotIn("--start-utc", runner.board_command(Path("/tmp/st"), 3, 4))
 
         cfg = dict(port=8123, token="secret-fixture")
         self.assertEqual(runner.server_payload(cfg, Path("/tmp/d"), Path("/tmp/a"), token_ok=False, error_status=503),
                          dict(token=runner.WRONG_TOKEN, data=str(Path("/tmp/d")), port=8123,
-                              app=str(Path("/tmp/a")), error_status=503))
+                              app=str(Path("/tmp/a")), display_tz="UTC", error_status=503))
+        cfg_tz = dict(port=8123, token="secret-fixture", display_tz="America/New_York")
+        self.assertEqual(runner.server_payload(cfg_tz, Path("/tmp/d"), Path("/tmp/a"))["display_tz"], "America/New_York")
         self.assertIn("host='127.0.0.1'", runner.SERVER)
         self.assertIn("threaded=False", runner.SERVER)
 
@@ -575,6 +583,83 @@ class CheckpointAndRecoveryTests(unittest.TestCase):
         self.assertEqual(runner.format_age(3.24), "3.2s")
         self.assertEqual(runner.format_age(125), "2m 5s")
         self.assertEqual(runner.format_age(3720), "1h 2m")
+
+
+class TimeTzAndViewerTests(unittest.TestCase):
+    def test_parse_start_utc_and_validate_display_tz(self):
+        vsim = runner.viewer_sim
+        self.assertEqual(vsim.parse_start_utc("2026-01-01T00:00:00Z"), 1_767_225_600_000_000_000)
+        self.assertEqual(vsim.parse_start_utc("2025-12-31T23:57:27.500Z"), 1_767_225_447_500_000_000)
+        for bad in ("", "2026-01-01", "2026-01-01T00:00:00+00:00", "2026-01-01 00:00:00Z",
+                    "2025-02-30T00:00:00Z", "1999-12-31T23:59:59Z", "2100-01-01T00:00:00Z"):
+            with self.assertRaises(ValueError, msg=bad):
+                vsim.parse_start_utc(bad)
+        for good_tz in ("UTC", "America/New_York", "Europe/Berlin"):
+            self.assertEqual(vsim.validate_display_tz(good_tz), good_tz)
+        for bad_tz in ("", " UTC", "Mars/Olympus", "../UTC", "America\\New_York"):
+            with self.assertRaises(ValueError, msg=bad_tz):
+                vsim.validate_display_tz(bad_tz)
+
+    def test_viewer_credentials_and_payload_keep_state_local_and_offline(self):
+        vsim = runner.viewer_sim
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracker = root / "tracker"
+            (tracker / "server/mileage-viewer").mkdir(parents=True)
+            (tracker / "server/mileage-viewer/app.py").write_text("# stub\n", encoding="utf-8")
+            state = root / "state/emu-01"
+            creds1, path = vsim.load_or_create_credentials(state, url="http://127.0.0.1:9001", display_tz="America/New_York")
+            self.assertEqual(path, state / "viewer/login.json")
+            self.assertGreaterEqual(len(creds1["password"]), 8)
+            self.assertGreaterEqual(len(creds1["secret_key"]), 32)
+            # Reuses generated username/password/secret_key on next run while updating URL/TZ.
+            creds2, _ = vsim.load_or_create_credentials(state, url="http://127.0.0.1:9002", display_tz="Europe/Berlin")
+            self.assertEqual((creds2["username"], creds2["password"], creds2["secret_key"]),
+                             (creds1["username"], creds1["password"], creds1["secret_key"]))
+            self.assertEqual(creds2["url"], "http://127.0.0.1:9002")
+            payload = vsim.viewer_payload(tracker, state / "data", state, "Europe/Berlin", creds2, port=9002)
+            self.assertEqual(payload["db"], str(state / "viewer/annotations.db"))
+            self.assertEqual(payload["settings"], str(state / "viewer/settings/diagnostics.json"))
+            self.assertEqual(payload["display_tz"], "Europe/Berlin")
+            self.assertIn("MAP_TILE_URL='none'", vsim.VIEWER_SERVER)
+            self.assertIn("VIEWER_GEOCODER_URL=''", vsim.VIEWER_SERVER)
+            self.assertIn("host='127.0.0.1'", vsim.VIEWER_SERVER)
+
+    @unittest.skipIf(os.name == "nt", "run.py runs in WSL or Linux; its board lock uses fcntl")
+    def test_start_utc_refused_when_world_exists_and_display_tz_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state/tz-01"
+            state.mkdir(parents=True)
+            (state / "world.json").write_text('{"version":1}\n', encoding="utf-8")
+            route = root / "r.route"
+            route.write_text("origin 45 -93\npark 1\n", encoding="utf-8")
+            argv = ["run.py", "--board", "tz-01", "--route", str(route), "--start-utc", "2025-12-31T23:57:27Z"]
+            with patch.object(runner, "ROOT", root), patch("sys.argv", argv), \
+                    patch.object(runner.shutil, "which", return_value="compiler"), \
+                    patch("sys.stderr", new_callable=lambda: __import__("io").StringIO()) as err:
+                with self.assertRaises(SystemExit) as cm:
+                    runner.main()
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("world.json already exists", err.getvalue())
+
+            # Fresh board saves display_tz in run.json, and a later run keeps it until overridden.
+            (state / "world.json").unlink()
+            seen_configs = []
+
+            def fake_run(_args, _state, cfg, _m, _e, lock_fd=None):
+                seen_configs.append(dict(cfg))
+
+            for extra in (["--display-tz", "America/New_York"], [], ["--display-tz", "Europe/Berlin"]):
+                argv = ["run.py", "--board", "tz-01", "--route", str(route), *extra]
+                with patch.object(runner, "ROOT", root), patch("sys.argv", argv), \
+                        patch.object(runner.shutil, "which", return_value="compiler"), \
+                        patch.object(runner.runpy, "run_path", return_value={"build_library": lambda _: Path("/tmp/lib")}), \
+                        patch.object(runner, "build", return_value=(Path("/tmp/m"), Path("/tmp/e"))), \
+                        patch.object(runner, "run", side_effect=fake_run):
+                    self.assertEqual(runner.main(), 0)
+            self.assertEqual([c["display_tz"] for c in seen_configs],
+                             ["America/New_York", "America/New_York", "Europe/Berlin"])
 
 
 if __name__ == "__main__":

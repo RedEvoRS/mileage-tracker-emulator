@@ -28,6 +28,7 @@ import urllib.request
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gdb_wifi
+import viewer_sim
 import web_ui
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,7 +50,7 @@ ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 SERVER = """
 import json, os, sys
 c = json.load(sys.stdin)
-os.environ.update(INGEST_AUTH_TOKEN=c['token'], DISPLAY_TZ='UTC', INGEST_DATA_ROOT=c['data'])
+os.environ.update(INGEST_AUTH_TOKEN=c['token'], DISPLAY_TZ=c.get('display_tz', 'UTC'), INGEST_DATA_ROOT=c['data'])
 sys.path.insert(0, c['app'])
 import app
 if c.get('error_status'):
@@ -365,11 +366,12 @@ def send_command(port, command, timeout=2):
 
 
 class Session:
-    def __init__(self, state, token, lock_fd=None, on_write=None):
+    def __init__(self, state, token, lock_fd=None, on_write=None, redactions=()):
         self.events = queue.Queue()
         self.processes = []
         self.readers = []
         self.token = token
+        self.redactions = [item for item in redactions if item]
         self.lock_fd = lock_fd
         self.on_write = on_write
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
@@ -395,6 +397,8 @@ class Session:
 
     def write(self, name, line):
         line = ANSI_ESCAPE.sub("", line).replace(self.token, "[token]")
+        for secret in self.redactions:
+            line = line.replace(secret, "[secret]")
         ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         text = f"{ts} [{name}] {line}"
         try:
@@ -434,18 +438,18 @@ class Session:
             raise RuntimeError("; ".join(errors))
 
 
-def wait_health(server, port):
+def wait_health(server, port, label="Local ingest"):
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         if server.poll() is not None:
-            raise RuntimeError("Local ingest server exited; see the run log")
+            raise RuntimeError(f"{label} exited; see the run log")
         try:
             with urllib.request.urlopen(f"http://{address(port)}/health", timeout=1) as response:
                 if response.status == 200:
                     return
         except (OSError, urllib.error.URLError):
             time.sleep(0.1)
-    raise RuntimeError("Local ingest /health did not become ready")
+    raise RuntimeError(f"{label} /health did not become ready")
 
 
 def enrolled(data):
@@ -478,10 +482,11 @@ def record_enrollment(config, state, data):
 def server_payload(config, data, app_dir, token_ok=True, error_status=0):
     return dict(token=config["token"] if token_ok else WRONG_TOKEN,
                 data=str(data), port=config["port"], app=str(app_dir),
+                display_tz=config.get("display_tz", "UTC"),
                 error_status=int(error_status))
 
 
-def gps_command(args, state, uart, cosim, gps_control, gps_state):
+def gps_command(args, state, uart, cosim, gps_control, gps_state, *, start_utc=None):
     command = [sys.executable, "-u", str(ROOT / "esp-emu/gps_sim.py"),
                "--port", str(uart), "--connect-timeout", "60", "--cosim", address(cosim),
                "--control", address(gps_control),
@@ -490,6 +495,17 @@ def gps_command(args, state, uart, cosim, gps_control, gps_state):
                "--world-state", str(state / "world.json")]
     if args.fast:
         command += ["--fast"]
+    if start_utc:
+        command += ["--start-utc", start_utc]
+    return command
+
+
+def board_command(state, cosim, board_control, *, start_utc=None):
+    command = [sys.executable, "-u", str(ROOT / "esp-emu/board_sim.py"),
+               "--cosim", address(cosim), "--control", address(board_control),
+               "--state", str(state / "board.json")]
+    if start_utc:
+        command += ["--start-utc", start_utc]
     return command
 
 
@@ -767,9 +783,21 @@ def run(args, state, config, merged, elf, lock_fd=None):
             wifi_fallback_reason = str(error)
     need_ports = 6 if wifi_symbols is not None else 5
     web_port = getattr(args, "web", None)
+    viewer_req = getattr(args, "viewer", None)
     reserved_ports = {config["port"]}
     if web_port:
         reserved_ports.add(web_port)
+    viewer_port = None
+    if viewer_req is not None:
+        if viewer_req > 0:
+            viewer_port = viewer_req
+        else:
+            while True:
+                candidate = free_port()
+                if candidate not in reserved_ports:
+                    viewer_port = candidate
+                    break
+        reserved_ports.add(viewer_port)
     ports = set()
     while len(ports) < need_ports:
         candidate = free_port()
@@ -778,8 +806,17 @@ def run(args, state, config, merged, elf, lock_fd=None):
     ordered = sorted(ports)
     uart, control, cosim, board_control, gps_control = ordered[:5]
     gdb_port = ordered[5] if wifi_symbols is not None else None
-    session = Session(state, config["token"], lock_fd=lock_fd)
-    server = board = emu = gps = wifi_hook = None
+    display_tz = config.get("display_tz", "UTC")
+    viewer_creds = viewer_creds_path = viewer_url = None
+    redactions = ()
+    if viewer_port is not None:
+        viewer_url = f"http://{address(viewer_port)}"
+        viewer_creds, viewer_creds_path = viewer_sim.load_or_create_credentials(
+            state, url=viewer_url, display_tz=display_tz,
+        )
+        redactions = (viewer_creds["password"], viewer_creds["secret_key"])
+    session = Session(state, config["token"], lock_fd=lock_fd, redactions=redactions)
+    server = viewer = board = emu = gps = wifi_hook = None
     next_checkpoint = 0.0
     next_enrollment_check = 0.0
     uploaded_at = None
@@ -835,8 +872,9 @@ def run(args, state, config, merged, elf, lock_fd=None):
 
     def boot():
         nonlocal next_checkpoint, wifi_hook
+        gps_start_utc = getattr(args, "start_utc", None) if not (state / "world.json").exists() else None
         gps_process = session.start("gps", gps_command(args, state, uart, cosim, gps_control,
-                                                       controller.gps_state))
+                                                       controller.gps_state, start_utc=gps_start_utc))
         mark_running()
         try:
             emu_process = session.start("serial", emu_command(args, state, flash, elf, sd, uart, control,
@@ -955,12 +993,20 @@ def run(args, state, config, merged, elf, lock_fd=None):
         previous = set(data.rglob("*.gpx"))
         start = time.monotonic()
         start_server()
-        print(f"Local ingest ready: http://{address(config['port'])}; trips: {data}", flush=True)
+        print(f"Local ingest ready: http://{address(config['port'])}; tz: {display_tz}; trips: {data}", flush=True)
+        if viewer_port is not None:
+            payload = viewer_sim.viewer_payload(args.tracker_dir, data, state, display_tz,
+                                                viewer_creds, port=viewer_port)
+            viewer = session.start("viewer", [str(args.server_python), "-B", "-u", "-c", viewer_sim.VIEWER_SERVER],
+                                   stdin=subprocess.PIPE, cwd=str(ROOT))
+            json.dump(payload, viewer.stdin)
+            viewer.stdin.close()
+            wait_health(viewer, viewer_port, label="Throwaway viewer")
+            print(f"Throwaway viewer ready: {viewer_url} (user: {viewer_creds['username']}, "
+                  f"password: {viewer_creds['password']}; saved: {viewer_creds_path})", flush=True)
         if args.board_sim:
-            command = [sys.executable, "-u", str(ROOT / "esp-emu/board_sim.py"),
-                       "--cosim", address(cosim), "--control", address(board_control),
-                       "--state", str(state / "board.json")]
-            board = session.start("board", command)
+            board_start_utc = getattr(args, "start_utc", None) if not (state / "board.json").exists() else None
+            board = session.start("board", board_command(state, cosim, board_control, start_utc=board_start_utc))
         emu, gps = boot()
         push_web_state()
         poll_web_route()
@@ -1012,7 +1058,8 @@ def run(args, state, config, merged, elf, lock_fd=None):
                         emu, gps = boot()
                         push_web_state()
                         poll_web_route()
-            if (server and server.poll() is not None) or (board and board.poll() is not None):
+            if ((server and server.poll() is not None) or (board and board.poll() is not None)
+                    or (viewer and viewer.poll() is not None)):
                 raise RuntimeError("A required helper exited; see the run log")
             if emu and emu.poll() is not None:
                 raise RuntimeError(f"ESP-EMU exited ({emu.returncode}); see the run log")
@@ -1080,6 +1127,12 @@ def main():
                              "(WATCHDOG_BENCH_STARTUP_HANG); repeatable")
     parser.add_argument("--web", nargs="?", const=0, default=None, type=int, metavar="PORT",
                         help="Serve local web control page on 127.0.0.1 (PORT 0 or omitted picks a free port)")
+    parser.add_argument("--viewer", nargs="?", const=0, default=None, type=int, metavar="PORT",
+                        help="Serve throwaway mileage viewer on 127.0.0.1 (PORT 0 or omitted picks a free port)")
+    parser.add_argument("--start-utc", default=None, metavar="ISO8601_Z",
+                        help="Start fresh GPS world clock and PCF8563 at this UTC instant (e.g. 2025-12-31T23:45:00Z)")
+    parser.add_argument("--display-tz", default=None, metavar="IANA_ZONE",
+                        help="IANA display timezone for local ingest and viewer (default: UTC; remembered per board)")
     parser.add_argument("--until-upload", action="store_true", help="Exit after a new GPX+JSON and diagnostics snapshot")
     parser.add_argument("--timeout", type=float, default=0, help="Wall seconds; 0 keeps running until quit")
     parser.add_argument("--checkpoint-seconds", type=float,
@@ -1098,6 +1151,18 @@ def main():
             parser.error(f"--define {define!r}: use NAME or NAME=NUMBER (capital letters, digits, underscores)")
     if args.web is not None and not (0 <= args.web <= 65535):
         parser.error("--web port must be between 0 and 65535")
+    if args.viewer is not None and not (0 <= args.viewer <= 65535):
+        parser.error("--viewer port must be between 0 and 65535")
+    if args.start_utc is not None:
+        try:
+            viewer_sim.parse_start_utc(args.start_utc)
+        except ValueError as exc:
+            parser.error(f"--start-utc: {exc}")
+    if args.display_tz is not None:
+        try:
+            viewer_sim.validate_display_tz(args.display_tz)
+        except ValueError as exc:
+            parser.error(f"--display-tz: {exc}")
     if args.board_sim and not (ROOT / "esp-emu/board_sim.py").is_file():
         parser.error("board_sim.py is not installed yet")
     args.tracker_dir = args.tracker_dir.expanduser().resolve()
@@ -1127,19 +1192,34 @@ def main():
             if not args.yes and input(f"Delete saved flash, SD, token, trips and logs for {args.board}? [y/N] ").lower() != "y":
                 return 0
             shutil.rmtree(state)
+        if args.start_utc is not None and (state / "world.json").exists():
+            parser.error("--start-utc can only be used on a fresh board (world.json already exists); use --fresh or another --board")
         (state / "logs").mkdir(parents=True, exist_ok=True)
         os.chmod(state, 0o700)
         path = state / "run.json"
         if path.exists():
             config = json.loads(path.read_text())
+            if args.display_tz is not None:
+                config["display_tz"] = args.display_tz
+                atomic_json(path, config)
+            else:
+                try:
+                    config["display_tz"] = viewer_sim.validate_display_tz(config.get("display_tz", "UTC"))
+                except ValueError as exc:
+                    parser.error(f"Saved display_tz in run.json is invalid: {exc}")
         else:
             if any((state / name).exists() for name in ("flash.bin", "sd.img", "data")):
                 parser.error("Run settings are missing from existing state; restore them or choose --fresh")
-            config = dict(port=free_port(), token=secrets.token_hex(32), enrolled=False)
+            config = dict(port=free_port(), token=secrets.token_hex(32), enrolled=False,
+                          display_tz=args.display_tz or "UTC")
             atomic_json(path, config)
         # Reusing the saved port permits build caching; refuse contention before compiling.
         if args.web and args.web == config["port"]:
             parser.error("--web port conflicts with this board's ingest server port")
+        if args.viewer and args.viewer == config["port"]:
+            parser.error("--viewer port conflicts with this board's ingest server port")
+        if args.viewer and args.web and args.viewer == args.web:
+            parser.error("--viewer port conflicts with --web port")
         with socket.socket() as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(("127.0.0.1", config["port"]))

@@ -143,6 +143,20 @@ class RtcTests(unittest.TestCase):
             restored.command("rtc lose-backup")
             self.assertTrue(sim.Board(path, wall_time=lambda: wall[0]).rtc.vl)
 
+    def test_fresh_board_start_utc_sets_rtc_while_keeping_vl_flag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "board.json"
+            target = 1_767_225_447 * sim.NS  # 2025-12-31T23:57:27Z
+            board = sim.Board(path, wall_time=lambda: 1000.0, start_utc_ns=target)
+            self.assertEqual(board.rtc.utc_ns, target)
+            self.assertTrue(board.rtc.vl)
+            self.assertEqual(read(board.rtc, 2)[0] & 0x80, 0x80)  # VL bit still set
+            self.assertEqual(read(board.rtc, 8)[0], 0x25)  # year 2025 in BCD
+            board.save()
+            # Existing state ignores start_utc_ns and keeps saved RTC time.
+            restored = sim.Board(path, wall_time=lambda: 1005.0, start_utc_ns=target + 86400 * sim.NS)
+            self.assertEqual(restored.rtc.utc_ns, target + 5 * sim.NS)
+
 
 class SensorTests(unittest.TestCase):
     def test_real_bosch_compensation(self):
