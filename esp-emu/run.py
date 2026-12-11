@@ -532,6 +532,7 @@ class Controller:
 
     def __init__(self, *, sd_path, has_board, emu_running, emu_control, gps_control,
                  board_control, stop_server, start_server, power_cut,
+                 power_cut_hold=None, power_resume=None,
                  wifi_control=None, wifi_fallback_reason=None, usb_on=True):
         self.sd_path = Path(sd_path)
         self.has_board = bool(has_board)
@@ -542,10 +543,13 @@ class Controller:
         self._stop_server = stop_server
         self._start_server = start_server
         self._power_cut = power_cut
+        self._power_cut_hold = power_cut_hold
+        self._power_resume = power_resume
         self._wifi_control = wifi_control
         self._wifi_fallback_reason = wifi_fallback_reason
         self.usb_on = bool(usb_on)
         self.boot_held = False
+        self.cut_held = False
         self.sd_inserted = True
         self.wifi_on = True
         if wifi_control is not None:
@@ -623,7 +627,7 @@ class Controller:
                 return "error usage: help"
             board_help = "; board: usb, power short|long, boot, battery, battery-mv, die, air, rtc" if self.has_board else ""
             return ("ok commands: sd out|in, wifi off|on, server down|up|token wrong|right|error on|off, "
-                    f"gps sky|antenna|ack off|on, reset, power cut, quit{board_help}")
+                    f"gps sky|antenna|ack off|on, reset, power cut [hold], power resume, quit{board_help}")
         if head == "reset":
             if len(words) != 1:
                 return "error usage: reset"
@@ -640,14 +644,38 @@ class Controller:
                     return "error chip is powered off"
                 self._power_cut()
                 self.boot_held = False
+                self.cut_held = False
                 notes = (["sd=out"] if not self.sd_inserted else []) + (["wifi=off"] if not self.wifi_on else [])
                 suffix = f" ({', '.join(notes)})" if notes else ""
                 return f"ok power cut; rebooted{suffix}"
+            if words == ["power", "cut", "hold"]:
+                if self._power_cut_hold is None:
+                    return "error power cut hold is unavailable"
+                if not self._emu_running():
+                    return "error chip is powered off"
+                self._power_cut_hold()
+                self.boot_held = False
+                self.cut_held = True
+                return "ok power cut; held off"
+            if words == ["power", "resume"]:
+                if self._power_resume is None:
+                    return "error power resume is unavailable"
+                if self._emu_running():
+                    return "error chip is already running"
+                if not self.cut_held:
+                    return "error chip is not held off from power cut"
+                self._power_resume()
+                self.cut_held = False
+                self.boot_held = False
+                notes = (["sd=out"] if not self.sd_inserted else []) + (["wifi=off"] if not self.wifi_on else [])
+                suffix = f" ({', '.join(notes)})" if notes else ""
+                return f"ok power resumed{suffix}"
             if len(words) == 2 and words[1] in ("short", "long"):
                 if not self.has_board:
                     return "error power short/long require --board-sim"
                 return self._board_reply(words)
-            return "error usage: power cut" + (" | power short | power long" if self.has_board else "")
+            return ("error usage: power cut [hold] | power resume"
+                    + (" | power short | power long" if self.has_board else ""))
         if head == "sd":
             if words == ["sd", "out"]:
                 if not self.sd_inserted:
@@ -901,14 +929,20 @@ def run(args, state, config, merged, elf, lock_fd=None):
             raise RuntimeError("GDB WiFi hook is not running")
         return wifi_hook.set_wifi_on(want_on)
 
-    def do_power_cut():
-        nonlocal emu, gps
+    def do_power_cut_hold():
         stop_chip()
         if board:
             reply = send_command(board_control, "power cut")
             if not reply.startswith("ok"):
                 raise RuntimeError(f"board power cut failed: {reply}")
+
+    def do_power_resume():
+        nonlocal emu, gps
         emu, gps = boot()
+
+    def do_power_cut():
+        do_power_cut_hold()
+        do_power_resume()
 
     controller = Controller(
         sd_path=sd, has_board=args.board_sim,
@@ -918,6 +952,8 @@ def run(args, state, config, merged, elf, lock_fd=None):
         board_control=lambda cmd: send_command(board_control, cmd),
         stop_server=stop_server, start_server=start_server,
         power_cut=do_power_cut,
+        power_cut_hold=do_power_cut_hold,
+        power_resume=do_power_resume,
         wifi_control=set_wifi_live if wifi_symbols is not None else None,
         wifi_fallback_reason=wifi_fallback_reason,
         usb_on=saved_usb_state(state / "board.json") if args.board_sim else True,
@@ -1050,11 +1086,14 @@ def run(args, state, config, merged, elf, lock_fd=None):
                         event = None
                     if event == "power_off" and emu:
                         controller.boot_held = False
+                        controller.cut_held = False
                         stop_chip()
+                        session.write("runner", "Chip stopped (PMU power-off).")
                         push_web_state()
                         poll_web_route()
                     elif event == "power_on" and emu is None:
                         controller.boot_held = False
+                        controller.cut_held = False
                         emu, gps = boot()
                         push_web_state()
                         poll_web_route()
