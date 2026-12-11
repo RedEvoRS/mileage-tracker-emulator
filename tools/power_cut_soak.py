@@ -362,11 +362,11 @@ class SoakWorker:
 
     def _sleep_emu(self, driver: RunnerDriver, seconds: float) -> float:
         start = self._emu_time(driver)
-        deadline = time.monotonic() + max(30, seconds * 2)
+        deadline = time.monotonic() + max(90, seconds * 5)
         now = start
         while now - start < seconds:
             if time.monotonic() >= deadline:
-                raise StepFailure("emulated delay", "GPS clock did not advance")
+                raise StepFailure("emulated delay", "GPS clock did not reach the requested elapsed time")
             self._sleep(driver, 0.01)
             now = self._emu_time(driver)
         return now - start

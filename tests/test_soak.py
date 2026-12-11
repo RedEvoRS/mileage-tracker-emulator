@@ -20,6 +20,19 @@ import power_cut_soak as soak  # noqa: E402
 
 
 class SoakHelperTests(unittest.TestCase):
+    def test_slowly_advancing_clock_finishes_delay_but_stalled_clock_is_bounded(self):
+        worker = soak.SoakWorker("unit", 1, 1, {"s": 1}, SimpleNamespace(),
+                                 threading.Event(), threading.Lock())
+        worker._sleep = lambda *a: None
+        ticks = iter((0, 3, 6, 9, 12, 15))
+        worker._emu_time = lambda driver: next(ticks)
+        with patch.object(soak.time, "monotonic", side_effect=(0, 12, 24, 36, 48, 60)):
+            self.assertEqual(worker._sleep_emu(None, 15), 15)
+        worker._emu_time = lambda driver: 0
+        with patch.object(soak.time, "monotonic", side_effect=(0, 91)):
+            with self.assertRaises(soak.StepFailure):
+                worker._sleep_emu(None, 15)
+
     def test_failure_replay_keeps_hotswap_type_firmware_checkout_and_prefix(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
