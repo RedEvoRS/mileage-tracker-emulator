@@ -6,13 +6,14 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 import power_cut_soak as soak  # noqa: E402
-from reset_campaign import reset_findings  # noqa: E402
+from reset_campaign import ResetWorker, reset_findings  # noqa: E402
 
 
 class SoakHelperTests(unittest.TestCase):
@@ -39,6 +40,19 @@ class SoakHelperTests(unittest.TestCase):
         self.assertEqual([f["kind"] for f in hits], ["crash", "E4006"])
         self.assertEqual(hits[0]["line"], "Backtrace: unrelated")
         self.assertEqual(len(reset_findings(lines, False)), 3)
+
+    def test_shutdown_can_win_after_runner_acknowledged_reset(self):
+        worker = Mock(spec=ResetWorker)
+        worker.evidence = {}
+        worker.command.side_effect = lambda cmd, *args: "ok soft reset" if cmd == "reset" else "ok"
+        worker.hold.return_value = False
+        worker.observe_reboot.return_value = "setup"
+        spec = soak.CycleSpec(17, "f", "shutdown", 0)
+        self.assertEqual(ResetWorker.phase_reset(worker, spec), "reset_ack_then_pmu_off")
+        worker.hold.assert_called_once_with(allow_off=True)
+        worker.check_at_event.assert_called_once()
+        worker.release.assert_not_called()
+        self.assertEqual(worker.evidence["control"], "ok soft reset")
 
     def test_snapshot_image_matches_source_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:

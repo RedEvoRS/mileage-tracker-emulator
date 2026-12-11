@@ -67,18 +67,23 @@ class ResetWorker(SoakWorker):
     def command(self, name, expect="ok"):
         return self._cmd(self.driver, name, expect)
 
-    def inspection_command(self, command):
+    def inspection_command(self, command, expect="ok"):
         # Inspection is observational. An intervening firmware line (e.g. the
         # second hang banner) must still be available after the check.
         cursor = self.driver.cursor
         try:
-            self.command(command)
+            return self.command(command, expect)
         finally:
             self.driver.cursor = cursor
 
-    def hold(self):
-        self.inspection_command("inspect hold")
+    def hold(self, allow_off=False):
+        reply = self.inspection_command("inspect hold", "any" if allow_off else "ok")
+        if reply == "error chip is powered off" and allow_off:
+            return False
+        if not reply.startswith("ok"):
+            raise StepFailure("hold for inspection", reply)
         self.held = True
+        return True
 
     def release(self):
         if self.held:
@@ -105,8 +110,15 @@ class ResetWorker(SoakWorker):
         self.wait_for("serial", RE_SETUP, "setup")
         self.wait_for("server", RE_EVENTS_200, "boot POST 200")
 
-    def observe_reboot(self):
-        self.wait_for("serial", RE_SETUP, "setup after reset")
+    def observe_reboot(self, allow_shutdown):
+        targets = [("setup", "serial", RE_SETUP)]
+        if allow_shutdown:
+            targets.append(("powered_off", "runner", RE_PMU_STOPPED))
+        outcome, _ = wait_any(self.driver, targets, 90, "setup after reset")
+        if outcome == "powered_off":
+            self.check_at_event()
+            self.command("usb on")
+            self.wait_for("serial", RE_SETUP, "setup after shutdown")
         try:
             self.wait_for("server", RE_EVENTS_200, "next boot POST", timeout=12)
             self.evidence["next_boot_post_200"] = True
@@ -114,6 +126,7 @@ class ResetWorker(SoakWorker):
             if self.driver.eof or self.driver.proc.poll() is not None:
                 raise
             self.evidence["next_boot_post_200"] = False
+        return outcome
 
     def upload(self):
         tag, line = wait_any(self.driver, [("upload", "server", RE_UPLOAD_REQ),
@@ -152,19 +165,25 @@ class ResetWorker(SoakWorker):
         self.evidence["trigger"] = marker
         self.mark_boot()
         reply = self.command("reset", "any")
+        self.evidence["control"] = reply
         if reply.startswith("error chip is powered off") and spec.cycle_type == "f":
             # If shutdown won the race, count what actually happened.
+            self.check_at_event()
             self.command("usb on")
             event = "pmu_power_off"
         elif reply.startswith("ok soft reset"):
-            self.hold()
+            held = self.hold(allow_off=spec.cycle_type == "f")
             self.check_at_event()
-            self.release()
-            event = "soft_reset"
+            if held:
+                self.release()
+                event = "soft_reset"
+            else:
+                self.command("usb on")
+                event = "reset_ack_then_pmu_off"
         else:
             raise StepFailure("reset", reply)
-        self.evidence["control"] = reply
-        self.observe_reboot()
+        if self.observe_reboot(allow_shutdown=event == "soft_reset" and spec.cycle_type == "f") == "powered_off":
+            event = "reset_ack_then_pmu_off"
         if spec.cycle_type in ("b", "f"):
             self.command("usb on")
         return event
