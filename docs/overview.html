@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mileage Tracker Emulator · Real firmware, virtual miles</title>
+<style>
+  * { box-sizing: border-box }
+  :root {
+    --paper: #f8f7f1;
+    --ink: #172923;
+    --text: #40514a;
+    --rule: #c5cec4;
+    --accent: #cd4121;
+    --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 17px/1.5 "Segoe UI", Arial, sans-serif }
+  .page { width: min(90%, 1120px); margin: auto }
+  header, footer, .brand, .source, .section-title { display: flex; align-items: center; gap: 12px }
+  header, footer { justify-content: space-between; padding: 22px 0; border-bottom: 1px solid var(--rule) }
+  .brand { font-weight: 700; letter-spacing: -.035em; font-size: 20px }
+  .brand svg { width: 36px; height: 36px; flex: none }
+  a { color: inherit; text-underline-offset: 4px }
+  .source { gap: 7px; font-size: 15px; font-weight: 600; text-decoration: none; white-space: nowrap }
+  a:hover { color: var(--accent); text-decoration: underline }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 4px }
+  .hero { display: grid; grid-template-columns: 49% 51%; align-items: center; padding: 36px 0 42px }
+  .label, .section-title { font: bold 13px/1.45 var(--mono); letter-spacing: .09em; text-transform: uppercase }
+  .label { color: var(--accent) }
+  h1 { font-size: clamp(44px, 6.4vw, 80px); line-height: 1; letter-spacing: -.065em; margin: 20px 0 24px }
+  h1 span { color: var(--accent) }
+  p { margin: 0; color: var(--text) }
+  .intro { max-width: 44ch; font-size: clamp(18px, 1.6vw, 21px); line-height: 1.48 }
+  .board { width: 100%; height: auto; display: block; color: var(--ink) }
+  .section-title { margin: 0 0 26px }
+  .section-title::after { content: ""; height: 1px; background: var(--rule); flex: 1 }
+  .flow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5%; margin-bottom: 48px }
+  .icon { display: flex; align-items: center; color: var(--accent) }
+  .icon svg { width: 36px; height: 36px }
+  .flow article:not(:last-child) .icon::after {
+    content: ""; margin: 0 0 0 20px; flex: 1; border-top: 1px dashed var(--rule);
+  }
+  h3 { font-size: 23px; line-height: 1.2; letter-spacing: -.035em; margin: 14px 0 9px }
+  .cases { display: grid; grid-template-columns: 32% 1fr; gap: 5%; margin-bottom: 36px }
+  fieldset { border: none; margin: 0; padding: 0; min-width: 0 }
+  legend { padding: 0; margin-bottom: 12px; color: var(--text); font-size: 15px }
+  label { display: flex; align-items: center; gap: 12px; padding: 10px 0; font-weight: 600; cursor: pointer }
+  label + label { border-top: 1px solid var(--rule) }
+  input { margin: 0; width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer }
+  label:hover, label:has(:checked) { color: var(--accent) }
+  .stories { background: #142e27; color: #fffef6; padding: 26px 32px; border-radius: 12px; align-content: center }
+  .stories h3 { font-size: 26px; margin-top: 0 }
+  .stories p { color: #e0eae5 }
+  .stories code { color: #a7efd0; font: 15px/1.5 var(--mono); display: block; margin-top: 18px }
+  .stories article + article { border-top: 1px solid #59716a; margin-top: 20px; padding-top: 20px }
+  @supports selector(:has(input)) {
+    @media screen {
+      .stories article { display: none }
+      .stories article + article { margin: 0; padding: 0; border: 0 }
+      .cases:has(#outage:checked) #retry, .cases:has(#card:checked) #storage,
+      .cases:has(#midnight:checked) #years, .cases:has(#drive:checked) #upload { display: block }
+    }
+  }
+  footer { border-top: 1px solid var(--rule); border-bottom: none; font-size: 15px; padding-bottom: 36px }
+  footer p { max-width: 76ch }
+  @media (max-width: 900px) {
+    .flow { gap: 3% }
+    .flow p, .stories p { font-size: 16px }
+    h3 { font-size: 21px }
+    .intro { font-size: 17px }
+    .hero { padding: 32px 0 }
+    .cases { grid-template-columns: 33% 1fr; gap: 4% }
+  }
+  @media (max-width: 700px) {
+    header { padding: 16px 0 }
+    .brand { font-size: 17px; line-height: 1.15; gap: 8px }
+    .source { font-size: 14px }
+    .wide { display: none }
+    .hero, .flow, .cases { display: block }
+    h1 { font-size: clamp(42px, 12vw, 64px); margin: 14px 0 18px }
+    .board { max-width: 440px; margin: 16px auto 0 }
+    .hero { padding-bottom: 24px }
+    .flow article { padding-left: 50px; position: relative; margin-bottom: 24px }
+    .icon { position: absolute; top: 0; left: 0 }
+    .flow article:not(:last-child) .icon::after { display: none }
+    .flow { margin-bottom: 32px }
+    .stories { margin-top: 14px; padding: 22px }
+    .stories h3 { font-size: 22px }
+    footer { flex-direction: column; align-items: start }
+  }
+  @media print {
+    @page { margin: 12mm }
+    body { font-size: 10pt; background: white }
+    .page { width: 100% }
+    header, footer { padding: 8px 0 }
+    .hero { display: grid; padding: 14px 0 }
+    h1 { font-size: 34pt; margin: 8px 0 }
+    .intro, .flow p, .stories p, footer { font-size: 10pt }
+    .flow, .stories { display: grid; gap: 16px; margin-bottom: 20px }
+    .flow article { padding: 0; margin: 0 }
+    .icon { display: none }
+    .section-title { margin-bottom: 10px }
+    .cases { display: block; margin-bottom: 0 }
+    fieldset, .stories code { display: none }
+    .stories { grid-template-columns: 1fr 1fr; background: transparent; padding: 0 }
+    .stories article + article { border: 0; padding: 0; margin: 0 }
+    .stories, .stories p { color: var(--ink) }
+    h3, .stories h3 { font-size: 13pt; margin: 0 0 4px }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <rect x="1" y="1" width="34" height="34" rx="9" fill="currentColor"/>
+        <path d="M10 25h12a3.5 3.5 0 0 0 0-7h-8a3.5 3.5 0 0 1 0-7h10" stroke="#fffdf4" stroke-width="2.5"/>
+        <circle cx="10" cy="25" r="3" fill="#fffdf4"/><circle cx="25" cy="11" r="4" fill="#ff7045"/>
+      </svg>
+      Mileage Tracker Emulator
+    </div>
+    <a class="source" href="https://github.com/RedEvoRS/mileage-tracker-emulator">
+      <span><span class="wide">View on </span>GitHub</span>
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+        <path d="M3 13 13 3M4 3h9v9"/>
+      </svg>
+    </a>
+  </header>
+  <main>
+    <div class="hero">
+      <div>
+        <div class="label">ESP32-S3 &nbsp;/&nbsp; GPS trip logger</div>
+        <h1>Real firmware.<br><span>Virtual miles.</span></h1>
+        <p class="intro">We built a virtual T-Beam Supreme so we can take our GPS mileage tracker for a drive on a PC. After a firmware fix, we can replay the exact trip that broke it.</p>
+      </div>
+      <!-- Concept illustration. All geometry is inline so the page travels as one file. -->
+      <svg class="board" viewBox="0 0 560 370" role="img" aria-label="Illustration of a virtual ESP32-S3 board receiving a GPS signal and tracing a route to a map pin">
+        <defs>
+          <pattern id="grid" width="48" height="26" patternUnits="userSpaceOnUse">
+            <path d="M0 0 48 26M0 26 48 0" stroke="currentColor" stroke-opacity=".14" stroke-width=".8"/>
+          </pattern>
+          <radialGradient id="fade"><stop offset=".55" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
+          <mask id="edge"><ellipse cx="280" cy="185" rx="280" ry="185" fill="url(#fade)"/></mask>
+          <linearGradient id="metal" x2=".8" y2=".9">
+            <stop stop-color="#98aca7"/><stop offset=".46" stop-color="#f6f3df"/><stop offset="1" stop-color="#aec0b9"/>
+          </linearGradient>
+          <linearGradient id="pcb" x2="1" y2="1">
+            <stop stop-color="#2e7660"/><stop offset="1" stop-color="#10483e"/>
+          </linearGradient>
+          <pattern id="pins" width="13" height="12" patternUnits="userSpaceOnUse">
+            <circle cx="6" cy="6" r="4" fill="#efba65"/><circle cx="6" cy="6" r="2" fill="#142923"/>
+          </pattern>
+          <g id="mount">
+            <circle r="8" fill="#ebbd72"/><circle r="5" fill="#102c24"/><path d="M-4 2Q0-3 4 2" fill="none" stroke="#80968a" stroke-width="2"/>
+          </g>
+          <g id="resistor">
+            <rect width="14" height="6" rx="1" fill="#b3c7b8"/><rect x="3" width="8" height="6" fill="#172e2a"/>
+          </g>
+          <g id="bank"><use href="#resistor"/><use href="#resistor" y="10"/><use href="#resistor" y="20"/></g>
+          <g id="board-top"><rect width="356" height="164" rx="16"/></g>
+        </defs>
+        <rect width="560" height="370" fill="url(#grid)" mask="url(#edge)"/>
+        <!-- A synthetic route and destination -->
+        <path d="M303 236l49 27q15 8-1 17l-43 24q-16 9 0 18l30 16q15 8 31 0l98-54"
+              fill="none" stroke="#eb532c" stroke-width="5" stroke-dasharray="9 10" stroke-linecap="round"/>
+        <ellipse cx="470" cy="282" rx="24" ry="12" fill="#eb532c" fill-opacity=".14" stroke="#eb532c"/>
+        <ellipse cx="470" cy="282" rx="10" ry="5" fill="#d7411d"/>
+        <path fill="#e94d26" d="M470 280c-6-9-32-35-32-55a32 32 0 1 1 64 0c0 20-26 46-32 55"/>
+        <circle cx="470" cy="225" r="13" fill="#fff9e9"/>
+        <path d="M467 197q-23 4-25 26" fill="none" stroke="#ff9565" stroke-width="3" stroke-linecap="round"/>
+        <!-- Board substrate, plated holes and traces -->
+        <g transform="translate(36 227) matrix(.94 -.52 .83 .57 0 0)">
+          <use href="#board-top" x="-22" y="33" fill="#19382c" opacity=".1"/>
+          <use href="#board-top" x="-15" y="22" fill="#19382c" opacity=".14"/>
+          <use href="#board-top" x="-9" y="10" fill="#092c29" stroke="#092c29" stroke-width="3"/>
+          <use href="#board-top" x="-5" y="6" fill="#155044" stroke="#407664"/>
+          <use href="#board-top" fill="url(#pcb)" stroke="#102e27" stroke-width="2"/>
+          <rect x="3" y="3" width="350" height="158" rx="14" fill="none" stroke="#82ad89"/>
+          <use href="#mount" x="16" y="16"/><use href="#mount" x="340" y="16"/>
+          <use href="#mount" x="16" y="148"/><use href="#mount" x="340" y="148"/>
+          <rect x="39" y="12" width="286" height="12" fill="url(#pins)"/>
+          <rect x="39" y="144" width="286" height="12" fill="url(#pins)"/>
+          <path d="M10 50h12l22-22h62l22 22h75l22-22h48l11 11h41M10 55h15l22-22h56l22 22h81l22-22h42l11 11h44M30 135h64l34-34h112l36 36h44l26-26V52M30 130h61l34-34h118l36 36h38l24-24V52M40 125h48l34-34h124l36 36h32l22-22V52"
+                fill="none" stroke="#6aac86" stroke-width="1.4"/>
+          <use href="#bank" x="28" y="40"/><use href="#bank" x="39" y="104"/>
+          <use href="#bank" x="161" y="34"/><use href="#bank" x="161" y="105"/>
+          <use href="#bank" x="317" y="39"/><use href="#bank" x="317" y="103"/>
+          <rect x="157" y="67" width="22" height="28" fill="#122522" stroke="#bacabb" stroke-dasharray="2 2" stroke-width="4"/>
+          <circle cx="163" cy="73" r="2" fill="#7f918c"/>
+          <!-- USB connector -->
+          <path d="M-14 66h36v38h-36z" fill="#6e837f" stroke="#0b2720"/>
+          <rect x="-14" y="66" width="36" height="38" fill="url(#metal)" transform="translate(10 -11)" stroke="#27423b"/>
+          <path d="M-14 66l10-11v38l-10 11z" fill="#132824" stroke="#9db2ab" stroke-width="3"/>
+          <path d="M-9 70v22" stroke="#96acaa" stroke-width="2"/>
+          <!-- Radio shield -->
+          <rect x="48" y="36" width="102" height="90" rx="4" fill="#102722" stroke="#efbd75" stroke-width="5" stroke-dasharray="4 4"/>
+          <rect x="52" y="40" width="94" height="82" rx="4" fill="#647d75"/>
+          <rect x="59" y="32" width="94" height="82" rx="4" fill="url(#metal)" stroke="#ecf3da" stroke-width="2"/>
+          <g font-family="monospace" fill="#2d4941" text-anchor="middle">
+            <text x="106" y="72" font-size="15" font-weight="bold">ESP32-S3</text>
+            <path d="M75 82h62M75 87h40M75 92h16" stroke="#758c83" stroke-width="2"/>
+            <circle cx="141" cy="43" r="3" fill="#799187"/>
+          </g>
+          <!-- OLED and controls -->
+          <rect x="186" y="36" width="120" height="90" rx="6" fill="#0b241e"/>
+          <rect x="194" y="27" width="120" height="90" rx="6" fill="#163732" stroke="#75a68e"/>
+          <rect x="202" y="35" width="104" height="74" rx="3" fill="#091918" stroke="#718b84" stroke-width="2"/>
+          <g stroke="#95fad4" stroke-width="3" fill="none" stroke-linejoin="round">
+            <path d="M214 92h17V75h20l10-10h-17V49h36"/>
+            <circle cx="214" cy="92" r="3"/><circle cx="280" cy="49" r="4" fill="#95fad4"/>
+            <path d="M277 95v-6m6 6V84m6 11V79m6 16V74"/>
+          </g>
+          <rect x="320" y="75" width="22" height="20" rx="3" fill="#c9cdc0"/>
+          <circle cx="331" cy="85" r="8" fill="#112721"/><circle cx="334" cy="82" r="7" fill="#364b45"/>
+          <circle cx="28" cy="116" r="5" fill="#ff6332" stroke="#ffb476" stroke-width="2"/>
+          <path d="M198 133h52m4 0h5m5 0h5" stroke="#aad2aa" stroke-width="3"/>
+        </g>
+        <!-- GPS satellite -->
+        <g transform="translate(114 75) rotate(-27)" stroke="#173c30" stroke-linejoin="round" stroke-width="2">
+          <path d="M-52 0H52" stroke-width="5"/>
+          <path d="M-59-14h37v28h-37zM22-14h37v28H22z" fill="#295a51"/>
+          <path d="M-47-13v26m13 0v-26m-24 13h35m36 0h45M34-13v26m13 0v-26" stroke="#a7ceba" stroke-width="1"/>
+          <rect x="-15" y="-19" width="30" height="38" rx="4" fill="url(#metal)"/>
+          <path d="M-14-9h28M-14 10h28" stroke="#dd602d" stroke-width="5"/>
+          <path d="M-16 31q16-22 32 0z" fill="#f4c677"/>
+          <path d="M0 31v8m-10 6q10 7 20 0m-27 9q17 12 34 0" stroke="#ea542b" stroke-width="3" fill="none" stroke-linecap="round"/>
+        </g>
+      </svg>
+    </div>
+
+    <section aria-labelledby="how">
+      <h2 class="section-title" id="how">How a trip works</h2>
+      <div class="flow">
+        <article>
+          <div class="icon">
+            <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+              <circle cx="7" cy="29" r="4"/><path d="M11 29h16a4 4 0 0 0 0-8H8a4 4 0 0 1 0-8h6M25 18s7-6 7-10a7 7 0 0 0-14 0c0 4 7 10 7 10Z"/><circle cx="25" cy="8" r="2"/>
+            </svg>
+          </div>
+          <h3>We script the drive</h3>
+          <p>A text file says when to drive, turn and park. Our virtual GPS turns those moves into the same serial messages a real receiver sends at 9,600 baud.</p>
+        </article>
+        <article>
+          <div class="icon">
+            <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+              <rect x="6" y="6" width="24" height="24" rx="3"/><path d="M12 1v5m6-5v5m6-5v5M12 30v5m6-5v5m6-5v5M1 12h5m-5 6h5m-5 6h5m24-12h5m-5 6h5m-5 6h5M12 12h12v12H12z"/>
+            </svg>
+          </div>
+          <h3>The tracker logs it</h3>
+          <p>Espressif’s ESP-EMU emulates the ESP32-S3 chip and runs the real firmware binary. We model the rest of the board, including the OLED and microSD card.</p>
+        </article>
+        <article>
+          <div class="icon">
+            <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+              <rect x="3" y="3" width="30" height="12" rx="3"/><rect x="3" y="21" width="30" height="12" rx="3"/><path d="M8 9h3m3 0h3M8 27h3m3 0h3m8-18h3m-3 18h3"/>
+            </svg>
+          </div>
+          <h3>It uploads locally</h3>
+          <p>After parking, the tracker uploads over virtual Wi-Fi. A temporary copy of our server saves the GPS track as GPX and the trip summary as JSON. Both stay on the PC.</p>
+        </article>
+      </div>
+    </section>
+
+    <section aria-labelledby="examples">
+      <h2 class="section-title" id="examples">Test drives</h2>
+      <div class="cases">
+        <fieldset>
+          <legend>Choose a walkthrough.</legend>
+          <label><input type="radio" name="case" id="outage" checked> Server outage</label>
+          <label><input type="radio" name="case" id="card"> SD card removal</label>
+          <label><input type="radio" name="case" id="midnight"> New Year’s Eve</label>
+          <label><input type="radio" name="case" id="drive"> Normal drive</label>
+        </fieldset>
+        <div class="stories" aria-live="polite" aria-atomic="true">
+          <article id="retry">
+            <h3>What if the server goes down?</h3>
+            <p>We stop the server just before upload. The tracker keeps the trip on the card and retries. When the server comes back, we check that exactly one trip arrived and the tracker deleted its queued copy.</p>
+            <code>server down → queued → server up → HTTP&nbsp;200</code>
+          </article>
+          <article id="storage">
+            <h3>Pull the card mid-drive</h3>
+            <p>We eject the virtual microSD card while the tracker is writing. The failed write ends that trip. We check that the next trip records to internal flash and uploads even with the card still out.</p>
+            <code>sd out → write fails → next trip on LittleFS</code>
+          </article>
+          <article id="years">
+            <h3>Which year gets the miles?</h3>
+            <p>We drive two miles in Berlin, crossing midnight halfway through. The server should receive one trip. The mileage viewer should count about a mile in each year, even though it’s still December in UTC.</p>
+            <code>1 trip → ~1 mi in 2025 + ~1 mi in 2026</code>
+          </article>
+          <article id="upload">
+            <h3>Take a 300 m test drive</h3>
+            <p>We start parked, drive north at a target speed of 25 mph, then park again. After its five-minute cooldown, the tracker closes the trip. We check for one upload, a diagnostics report and an empty trip queue.</p>
+            <code>park 15 → drive 0 300m 25 → park 1</code>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <p><strong>We still road-test the board.</strong> GPS reception, battery life and what survives a sudden power cut all need checks on real hardware.</p>
+    <a class="source" href="https://github.com/RedEvoRS/mileage-tracker-emulator/blob/main/scenarios/README.md">Run the scenarios ↗</a>
+  </footer>
+</div>
+</body>
+</html>
