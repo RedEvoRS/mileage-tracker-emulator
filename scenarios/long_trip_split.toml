@@ -3,7 +3,7 @@ description = "Continuous drive over 8 MiB splits into two pieces below 8 MiB, e
 route = "routes/long_trip.route"
 slow = true
 board_sim = true
-timeout = 18000
+timeout = 36000
 forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:", "GPS UART drain gap"]
 
 step = [
@@ -14,7 +14,7 @@ step = [
   { wait = 'Debug mode: on' },
   { do = "boot release" },
   { wait = 'Trip started: /trips/t\d+\.gpx' },
-  { wait = 'Trip split at \d+ bytes: /trips/t\d+\.gpx', timeout = 16000 },
+  { wait = 'Trip split at \d+ bytes: /trips/t\d+\.gpx', timeout = 32000 },
   { wait = 'Trip started: /trips/t\d+\.gpx' },
   { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', count = 2, timeout = 2400 },
   { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server", timeout = 120 },

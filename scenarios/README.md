@@ -163,5 +163,7 @@ both sides of that instant. The gap check covers all of trip 2, including the
 upload window. The delayed variant uses `server delay 2.5`: delay is wall seconds,
 while firmware deadlines advance in emulated time in fast mode. Its measured
 `reply` duration in the serial upload line is the useful comparison with the
-firmware reply timeout; the ratio varies with host load. Neither variant models
+firmware reply timeout; the ratio varies with host load. If a faster host reaches
+the reply timeout, reduce the delayed variant's wall-time delay to target about
+8-9 firmware seconds. Neither variant models
 physical SD latency or radio throughput, so passing is emulator evidence only.
