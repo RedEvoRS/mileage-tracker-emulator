@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="emu-token" content="__EMU_TOKEN__">
+  <title>Mileage Tracker Emulator</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="row">
+      <h1>Mileage Tracker Emulator</h1>
+      <span id="board-name" class="badge">board</span>
+      <span id="conn-badge" class="badge">Connecting</span>
+      <span id="power-badge" class="badge">Power</span>
+    </div>
+    <button id="btn-quit" type="button" class="danger">Quit &amp; save</button>
+  </header>
+
+  <main class="layout">
+    <section class="card">
+      <h2>OLED &amp; Board Buttons</h2>
+      <p id="board-hint" class="hint hidden">OLED and board buttons require <code>--board-sim</code>.</p>
+      <div class="oled-frame"><img id="oled-img" src="/oled.png" width="512" height="256" alt="SH1106 128x64 OLED"></div>
+      <div class="row mt">
+        <button id="btn-boot" type="button" data-board-only="1">BOOT (hold)</button>
+        <label class="chk" data-board-only="1"><input id="chk-boot-latch" type="checkbox" data-board-only="1"> Latch BOOT</label>
+        <button type="button" data-cmd="power short" data-board-only="1">POWER short</button>
+        <button type="button" data-cmd="power long" data-board-only="1">POWER long</button>
+      </div>
+      <p class="hint">Hold BOOT (or Latch BOOT) and tap POWER short to toggle debug mode.</p>
+      <div class="row mt">
+        <button type="button" data-cmd="reset" data-power-only="1">Reset</button>
+        <button type="button" data-cmd="power cut" data-power-only="1" class="danger">Power cut</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Switches</h2>
+      <div class="sw-grid">
+        <div class="sw"><span>USB power</span><button id="sw-usb" type="button" class="sw-btn" data-board-only="1">ON</button></div>
+        <div class="sw"><span>SD card</span><button id="sw-sd" type="button" class="sw-btn">IN</button></div>
+        <div class="sw sw-wide"><div><span>Home WiFi</span><div id="wifi-note" class="hint">Checking mode...</div></div><button id="sw-wifi" type="button" class="sw-btn">ON</button></div>
+        <div class="sw"><span>Local server</span><button id="sw-server" type="button" class="sw-btn">UP</button></div>
+        <div class="sw"><span>Wrong token (401)</span><button id="sw-token" type="button" class="sw-btn">OFF</button></div>
+        <div class="sw"><span>Server error (503)</span><button id="sw-error" type="button" class="sw-btn">OFF</button></div>
+        <div class="sw"><span>GPS sky</span><button id="sw-sky" type="button" class="sw-btn">ON</button></div>
+        <div class="sw"><span>GPS antenna</span><button id="sw-antenna" type="button" class="sw-btn">ON</button></div>
+        <div class="sw"><span>GPS ACK <small class="hint">(next boot)</small></span><button id="sw-ack" type="button" class="sw-btn">ON</button></div>
+      </div>
+      <h2 class="mt">Route Progress</h2>
+      <div class="route">
+        <div class="between"><strong id="route-name">-</strong><span id="route-state" class="badge">parked</span></div>
+        <progress id="route-bar" value="0" max="100"></progress>
+        <div class="between"><span>Time: <strong id="route-time">0:00 / 0:00</strong></span><span>Distance: <strong id="route-dist">0 m / 0 m</strong></span></div>
+      </div>
+    </section>
+
+    <section class="card full">
+      <div class="between">
+        <h2>Console &amp; Streams</h2>
+        <div class="row filters" id="stream-filters">
+          <label><input type="checkbox" value="serial" checked> serial</label>
+          <label><input type="checkbox" value="control" checked> control</label>
+          <label><input type="checkbox" value="runner" checked> runner</label>
+          <label><input type="checkbox" value="gps" checked> gps</label>
+          <label><input type="checkbox" value="server" checked> server</label>
+          <label><input type="checkbox" value="board" checked> board</label>
+          <button id="btn-serial-only" type="button" class="sm">Serial only</button>
+          <button id="btn-all-streams" type="button" class="sm">All</button>
+          <button id="btn-clear-log" type="button" class="sm">Clear</button>
+          <button id="btn-jump-bottom" type="button" class="sm hidden">Resume auto-scroll</button>
+        </div>
+      </div>
+      <div id="log-view" class="log-view" role="log" aria-live="off"></div>
+      <div id="reply-list" class="replies"></div>
+      <form id="cmd-form" class="cmd-form" autocomplete="off">
+        <input id="cmd-input" type="text" placeholder="Type console command (e.g. help, battery 20, air 55)..." maxlength="256">
+        <button type="submit">Send</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

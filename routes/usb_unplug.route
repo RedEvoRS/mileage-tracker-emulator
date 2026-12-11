@@ -1,0 +1,7 @@
+# Synthetic short drive so USB removal mid-trip finishes the trip without starting a second one.
+# Whole-degree origin only.
+origin 45 -93 260
+
+park 15
+drive 0 220m 25
+park 1

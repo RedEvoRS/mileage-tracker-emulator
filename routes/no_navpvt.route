@@ -1,0 +1,7 @@
+# Synthetic drive after a 95 s park so GPS config timeout + NAV-PVT fallback fire before moving.
+# Whole-degree origin only.
+origin 45 -93 260
+
+park 95
+drive 0 400m 25
+park 1

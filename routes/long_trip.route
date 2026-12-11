@@ -1,0 +1,7 @@
+# Synthetic ~20.2 h continuous drive to exceed the firmware's 8 MiB GPX split limit.
+# Whole-degree origin only; heading west keeps 3-digit negative longitude (~118.5 B/pt).
+origin 45 -100 260
+
+park 15
+drive 270 1135km 35
+park 1

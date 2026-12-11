@@ -1,0 +1,18 @@
+name = "loop_hang"
+description = "Main-loop hang triggers the 60 s task watchdog reset; the next boot skips the hang, logs E1003, and normal firmware boots cleanly."
+route = "routes/quick_trip.route"
+defines = ["WATCHDOG_BENCH_HANG"]
+timeout = 240
+
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'WATCHDOG BENCH: blocking loop until watchdog reset\.' },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server", count = 2 },
+  { do = "quit" },
+  { restart = true },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server" },
+  { do = "quit" },
+  { check = "events", snapshot_accepted = true, raised = [1003], no_active = true },
+]

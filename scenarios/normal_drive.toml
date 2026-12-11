@@ -1,0 +1,20 @@
+name = "normal_drive"
+description = "Normal drive and upload (HTTP 200), GPX+JSON stored, diagnostics snapshot accepted, no active faults."
+route = "routes/quick_trip.route"
+board_sim = true
+timeout = 240
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'GPS configured on attempt' },
+  { check = "oled", exists = true, blank = false },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 120 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)' },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server" },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.1, max_distance_miles = 0.4 },
+  { check = "events", snapshot_accepted = true, no_active = true, absent = [4001, 4006, 5003, 5004] },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]

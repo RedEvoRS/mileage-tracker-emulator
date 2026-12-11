@@ -1,0 +1,29 @@
+name = "usb_unplugged_trip_open"
+description = "USB removed mid-trip confirms 10 s loss, finalizes trip, uploads while awake, powers off after 10 min idle (E2009), and wakes on USB."
+route = "routes/usb_unplug.route"
+board_sim = true
+timeout = 360
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { do = "usb off" },
+  { wait = 'VBUS removed -- confirming before ending the trip\.' },
+  { wait = 'VBUS off for 10 s -- car off: finalizing trip, staying awake\.' },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx' },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)' },
+  { wait = 'Preparing PMU power-off \(battery critical / idle\)\.', timeout = 240 },
+  { wait = '"event":\s*"power_off"', stream = "board" },
+  { sleep = 0.5 },
+  { check = "oled", exists = true, blank = true },
+  { do = "usb on" },
+  { wait = '"event":\s*"power_on".*"usb"', stream = "board" },
+  { wait = 'PMU power-on source 0x[0-9A-Fa-f]+, power-off source 0x02\.' },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server" },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.05 },
+  { check = "events", snapshot_accepted = true, raised = [2009], no_active = true },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]

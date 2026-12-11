@@ -1,0 +1,7 @@
+# Synthetic ~90 s drive for mid-trip SD removal and LittleFS fallback.
+# Whole-degree origin only.
+origin 45 -93 260
+
+park 15
+drive 0 1200m 30
+park 1

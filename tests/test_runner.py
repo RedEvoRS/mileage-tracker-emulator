@@ -129,6 +129,27 @@ class RunnerTests(unittest.TestCase):
                 config["enrolled"] = True
                 runner.build(args, config)
                 self.assertEqual(compile_call.call_count, 3)
+                self.assertNotIn("--build-property", compile_call.call_args.args[0])
+
+                # A bench define rebuilds with the tracker's documented switch,
+                # is cached like any other input, and dropping it rebuilds.
+                args.define = ["WATCHDOG_BENCH_STARTUP_HANG"]
+                runner.build(args, config)
+                self.assertEqual(compile_call.call_count, 4)
+                command = compile_call.call_args.args[0]
+                index = command.index("--build-property")
+                self.assertEqual(command[index + 1], "compiler.cpp.extra_flags=-DWATCHDOG_BENCH_STARTUP_HANG")
+                runner.build(args, config)
+                self.assertEqual(compile_call.call_count, 4)
+                args.define = []
+                runner.build(args, config)
+                self.assertEqual(compile_call.call_count, 5)
+
+    def test_define_pattern_allows_names_and_numbers_only(self):
+        for good in ("WATCHDOG_BENCH_HANG", "SD_BENCH_POWER_CUT=2", "A1"):
+            self.assertIsNotNone(runner.DEFINE_PATTERN.fullmatch(good), good)
+        for bad in ("lower", "X=abc", "X=1 -DY", "X;rm", "_X", "X=", "-DX", "X=\"1\""):
+            self.assertIsNone(runner.DEFINE_PATTERN.fullmatch(bad), bad)
 
 
 class ShutdownSignalTests(unittest.TestCase):
@@ -164,9 +185,26 @@ class ShutdownSignalTests(unittest.TestCase):
             text = next((state / "logs").iterdir()).read_text(encoding="utf-8")
             self.assertIn("[serial] still logged [token]", text)
 
+    def test_session_strips_terminal_colour_codes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "logs").mkdir()
+            session = runner.Session(state, "synthetic-token")
+            seen = []
+            session.on_write = lambda ts, name, line: seen.append(line)
+            with patch("builtins.print") as printed:
+                session.write("server", '[INFO] "\x1b[35m\x1b[1mPOST /v1/device-events HTTP/1.1\x1b[0m" 503 -')
+            session.log.close()
+            plain = '[INFO] "POST /v1/device-events HTTP/1.1" 503 -'
+            self.assertEqual(seen, [plain])
+            self.assertTrue(printed.call_args.args[0].endswith(plain))
+            text = next((state / "logs").iterdir()).read_text(encoding="utf-8")
+            self.assertIn(f"[server] {plain}\n", text)
+            self.assertNotIn("\x1b", text)
+
 
 class FaultControlTests(unittest.TestCase):
-    def make_controller(self, *, has_board=True, running=True):
+    def make_controller(self, *, has_board=True, running=True, wifi_control=None, wifi_fallback_reason=None):
         self.running = running
         self.calls = []
         self.emu_replies = {}
@@ -204,6 +242,8 @@ class FaultControlTests(unittest.TestCase):
             stop_server=stop_server,
             start_server=start_server,
             power_cut=power_cut,
+            wifi_control=wifi_control,
+            wifi_fallback_reason=wifi_fallback_reason,
         )
 
     def test_sd_out_and_in_track_state_and_honor_emu_errors(self):
@@ -229,15 +269,50 @@ class FaultControlTests(unittest.TestCase):
         self.assertIn("next boot", ctl.execute("sd in"))
         self.assertTrue(ctl.sd_inserted)
 
-    def test_wifi_sets_next_boot_flag_and_documents_limit_in_reply(self):
+    def test_wifi_modes_default_fallback_and_live_gdb(self):
+        # Default next-boot mode (no --gdb-wifi).
         ctl = self.make_controller()
         reply = ctl.execute("wifi off")
         self.assertFalse(ctl.wifi_on)
+        self.assertIn("--gdb-wifi", reply)
         self.assertIn("restart", reply)
         self.assertIn("soft reset", reply)
         reply = ctl.execute("wifi on")
         self.assertTrue(ctl.wifi_on)
         self.assertTrue(reply.startswith("ok wifi on"))
+
+        # Fallback mode when ELF symbols are missing.
+        fb = self.make_controller(wifi_fallback_reason="missing ELF symbol(s)")
+        reply = fb.execute("wifi off")
+        self.assertIn("next-boot fallback", reply)
+        self.assertIn("missing ELF symbol(s)", reply)
+
+        # Live GDB hook mode acts immediately, is idempotent, and preserves state on error.
+        state = {"on": True}
+
+        def wifi_control(want_on):
+            self.calls.append(("wifi", want_on))
+            if state["on"] == want_on:
+                return False
+            state["on"] = want_on
+            return True
+
+        live = self.make_controller(wifi_control=wifi_control)
+        self.assertEqual(live.execute("wifi off"), "ok wifi off (active now via GDB hook)")
+        self.assertFalse(live.wifi_on)
+        self.assertEqual(live.execute("wifi off"), "ok wifi already off (live GDB hook)")
+        self.assertEqual(live.execute("wifi on"), "ok wifi on (active now via GDB hook)")
+        self.assertTrue(live.wifi_on)
+        self.running = False
+        self.assertIn("next boot", live.execute("wifi off"))
+        self.assertFalse(live.wifi_on)
+
+        def fail_wifi(_want):
+            raise RuntimeError("stub disconnected")
+
+        broken = self.make_controller(wifi_control=fail_wifi)
+        self.assertEqual(broken.execute("wifi off"), "error stub disconnected")
+        self.assertTrue(broken.wifi_on)
 
     def test_server_down_up_token_and_error_controls(self):
         ctl = self.make_controller()
@@ -274,10 +349,14 @@ class FaultControlTests(unittest.TestCase):
         self.assertEqual(self.calls[-1], ("emu", "reset --soft"))
         self.assertEqual(ctl.execute("power cut"), "ok power cut; rebooted")
         self.assertEqual(self.calls[-1], ("power_cut",))
-        self.assertEqual(ctl.execute("power short"), "ok")
+        self.assertEqual(ctl.execute("power short"), "ok power short")
         self.assertEqual(self.calls[-1], ("board", "power short"))
-        self.assertEqual(ctl.execute("usb off"), "ok")
+        self.assertEqual(ctl.execute("usb off"), "ok usb off")
         self.assertEqual(self.calls[-1], ("board", "usb off"))
+        self.board_replies["rtc"] = "ok rtc 2026-01-01T00:00:00Z"
+        self.assertEqual(ctl.execute("rtc"), "ok rtc 2026-01-01T00:00:00Z")
+        self.board_replies["air 99"] = "error air out of range"
+        self.assertEqual(ctl.execute("air 99"), "error air out of range")
 
         self.running = False
         self.assertEqual(ctl.execute("reset"), "error chip is powered off")
@@ -302,7 +381,13 @@ class FaultControlTests(unittest.TestCase):
         emu_off = runner.emu_command(args, Path("/tmp/st"), Path("/tmp/f.bin"), Path("/tmp/fw.elf"),
                                      Path("/tmp/sd.img"), 1, 2, 3, sd_inserted=False, wifi_on=False)
         self.assertNotIn("--sd", emu_off)
+        self.assertNotIn("--gdb", emu_off)
         self.assertEqual(emu_off[emu_off.index("--wifi-ssid") + 1], runner.SSID_OFF)
+
+        emu_gdb = runner.emu_command(args, Path("/tmp/st"), Path("/tmp/f.bin"), Path("/tmp/fw.elf"),
+                                     Path("/tmp/sd.img"), 1, 2, 3, sd_inserted=True, wifi_on=False, gdb_port=3333)
+        self.assertEqual(emu_gdb[emu_gdb.index("--gdb") + 1], "3333")
+        self.assertEqual(emu_gdb[emu_gdb.index("--wifi-ssid") + 1], runner.SSID)
 
         emu_on = runner.emu_command(args, Path("/tmp/st"), Path("/tmp/f.bin"), Path("/tmp/fw.elf"),
                                     Path("/tmp/sd.img"), 1, 2, 3, sd_inserted=True, wifi_on=True)

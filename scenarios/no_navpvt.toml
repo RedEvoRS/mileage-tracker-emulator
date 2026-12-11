@@ -1,0 +1,22 @@
+name = "no_navpvt"
+description = "Unacknowledged GPS config times out (E3004), falls back to RMC-only speed, and still records and uploads a sane trip."
+route = "routes/no_navpvt.route"
+timeout = 240
+forbid_serial = ["GPS NAV-PVT returned", "Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { do = "gps ack off" },
+  { do = "power cut" },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'WARNING: GPS not configured after 5 attempts' },
+  { wait = 'WARNING: GPS NAV-PVT unavailable for 10 s -- trusting RMC speed \(fallback\)\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 120 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)' },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server" },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.15, max_distance_miles = 0.4 },
+  { check = "events", snapshot_accepted = true, raised = [3004], no_active = true },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]
