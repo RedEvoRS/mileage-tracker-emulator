@@ -563,6 +563,45 @@ its error. A missed long press can proceed to the next cold boot. Other
 incomplete attempts stop that board. The signature fields independently describe
 zero sectors, invalid mirrored FAT headers, the ack-record CRC and the
 directory entry. A mostly empty healthy card can have a zero fraction near one.
+## Card failure campaign
+
+The soak above only cuts power. Real cards can also lose or garble data inside
+themselves. `tools/card_fault_campaign.py` imitates that by editing the card
+image while the emulated chip is off, then boots the board a few more times and
+records what the firmware does and which sectors it changes.
+
+- **Failures** (applied to what the previous cycle wrote): `torn`, `dropped`,
+  `au_revert`, `au_erase` (allocation unit), `remapped`, and `fat_wipe_782`
+  (both FAT copies read back as zero).
+- **Starting states** aimed at one code path: `fat_first_sector_ack`,
+  `ack_corrupt`, `diag_dir_zero`, `diag_missing`, `fat_wipe_diag_zero`,
+  `ack_alias_fat0`, `ack_alias_used_card`, and `ack_alias_high` / `_all` / `_zero` /
+  `_far`, which first MOVE the queued trips (and, for the variants, the ack and
+  segment files) to other clusters so a later FAT update touches other words of the
+  aliased sector (a test edit, recorded under `relocated`).
+- `--script delete,ack_delete,alloc_delete` makes boot 1 of each sequence upload
+  and delete the queued trips (after a new trip, or an ack write, first) and switch
+  off cleanly; records then carry `sector0` (record CRC and tail in both FAT
+  copies) and `fat0_history` (every write to either copy's first sector, with the
+  changed words and the writes just before it). `--layout 4k` uses 4 KiB clusters
+  in a 512 MiB image so a short trip fits one cluster.
+
+The card uses the layout of the tracker's own 32 GB card (1,170 reserved
+sectors, two 7,607-sector FATs, data at 8 MiB), in a 256 MiB image.
+
+```bash
+python3 tools/card_fault_campaign.py --firmware v1.14 --run-id demo --cycles 11 \
+  --tracker-dir "$TRACKER_DIR" --output state/cardfail \
+  --models torn,dropped,fat_first_sector_ack --followups 3
+python3 tools/card_fault_campaign.py --output state/cardfail --summarize state/cardfail/records-demo.jsonl
+```
+
+`records-<run-id>.jsonl` has one line per boot. Sectors the test wrote are in
+`injected_changed_sectors`; only `firmware_changed_sectors` and the flags in
+`signature` describe the firmware. With `--strace <strace binary>`, every card
+write is also checked in order (`trace_fat_nonfat`: non-FAT data written into
+the FAT area). Emulated failures say how the firmware copes with a failed card,
+not how often real cards fail that way.
 
 ## Checks
 
@@ -632,6 +671,8 @@ tests/                  Tests (run locally), OLED pixel fixtures in tests/fixtur
 docs/                   The ESP-EMU trial report and how-to
 tools/fatcheck.py       Offline FAT32 consistency checker for SD card images
 tools/power_cut_soak.py Seeded power-cut soak driver across driving, upload, ack, boot and shutdown
+tools/card_faults.py    Card failure models for an emulated SD image
+tools/card_fault_campaign.py  Runs those failures against the firmware and records each boot
 tools/check_pii.py      Personal-information scan, run before every push
 .github/workflows/       pii-scan.yml: the same scan on every pull request (the only CI)
 ```

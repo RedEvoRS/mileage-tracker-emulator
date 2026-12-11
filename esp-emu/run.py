@@ -165,6 +165,7 @@ def tracker_version(tracker):
 
 
 def build_root():
+    """Firmware build output; a Linux disk in WSL builds much faster."""
     return Path(os.environ.get("EMU_BUILD_ROOT", ROOT / "build")).expanduser().resolve()
 
 

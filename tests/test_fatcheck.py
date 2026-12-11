@@ -103,6 +103,22 @@ class FatCheckTests(unittest.TestCase):
             mkfat32.create_fat32(str(img), size_mib=36, spc=1)
         return img, FatLayout(img)
 
+    def test_signature_782_reads_an_intact_ack_record_as_is(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            img, lay = self._fresh_image(tmp)
+            lay.write_cluster(lay.root_clus, _make_dir_entry(b"DIAG       ", 0x10, 3))
+            lay.write_cluster(3, _make_dir_entry(b"ACK-1      ", 0x20, 0))
+            ack = bytearray(512)
+            ack[:4] = b"ELG2"
+            struct.pack_into("<Q", ack, 8, 1)
+            struct.pack_into("<I", ack, 76, zlib.crc32(ack[:76]))
+            lay.write_fat_sector0(bytes(ack))
+            sig = fatcheck.signature_782(img)
+            self.assertTrue(sig["ack_crc_as_is"], sig)
+            self.assertTrue(sig["ack_record_in_fat"])
+            self.assertTrue(sig["diag_single_ack_cluster0"])
+            self.assertTrue(sig["full_match"], sig)  # a fresh card has an all-zero FAT region
+
     def test_signature_requires_four_independent_features(self):
         with tempfile.TemporaryDirectory() as tmp:
             img, lay = self._fresh_image(tmp)
