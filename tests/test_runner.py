@@ -204,7 +204,7 @@ class ShutdownSignalTests(unittest.TestCase):
 
 
 class FaultControlTests(unittest.TestCase):
-    def make_controller(self, *, has_board=True, running=True, wifi_control=None, wifi_fallback_reason=None):
+    def make_controller(self, *, has_board=True, running=True, wifi_control=None, wifi_fallback_reason=None, **extra):
         self.running = running
         self.calls = []
         self.emu_replies = {}
@@ -253,7 +253,7 @@ class FaultControlTests(unittest.TestCase):
             power_cut_hold=power_cut_hold,
             power_resume=power_resume,
             wifi_control=wifi_control,
-            wifi_fallback_reason=wifi_fallback_reason,
+            wifi_fallback_reason=wifi_fallback_reason, **extra,
         )
 
     def test_sd_out_and_in_track_state_and_honor_emu_errors(self):
@@ -352,6 +352,18 @@ class FaultControlTests(unittest.TestCase):
         self.assertIn("next boot", ctl.execute("gps sky on"))
         self.assertEqual(ctl.gps_state["sky"], "on")
         self.assertEqual(len(self.calls), 3)
+
+    def test_inspection_and_firmware_selection(self):
+        actions = []
+        ctl = self.make_controller(inspect_chip=lambda value: actions.append(value) or "ok",
+                                   select_firmware=lambda bank: actions.append(bank) or "ok")
+        self.assertEqual(ctl.execute("inspect hold"), "ok")
+        self.assertEqual(ctl.execute("inspect release"), "ok")
+        self.assertTrue(ctl.execute("firmware startup").startswith("error"))
+        self.assertEqual(actions, [True, False])
+        ctl.execute("power cut hold")
+        self.assertEqual(ctl.execute("firmware startup"), "ok")
+        self.assertEqual(actions[-1], "startup")
 
     def test_reset_power_cut_board_passthrough_and_errors(self):
         ctl = self.make_controller(has_board=True)

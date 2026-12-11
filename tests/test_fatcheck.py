@@ -6,6 +6,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import zlib
 import unittest
 from unittest.mock import patch
 
@@ -75,6 +76,30 @@ class FatCheckTests(unittest.TestCase):
         with patch("builtins.print"):
             mkfat32.create_fat32(str(img), size_mib=36, spc=1)
         return img, FatLayout(img)
+
+    def test_signature_requires_four_independent_features(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            img, lay = self._fresh_image(tmp)
+            healthy = fatcheck.signature_782(img)
+            self.assertFalse(healthy["full_match"])
+            self.assertFalse(healthy["fat0_overwritten_both"])
+            lay.write_cluster(lay.root_clus, _make_dir_entry(b"DIAG       ", 0x10, 3))
+            lay.write_cluster(3, _make_dir_entry(b"ACK-1      ", 0x20, 0))
+            sector = bytearray(512)
+            sector[:4] = b"ELG2"
+            struct.pack_into("<Q", sector, 8, 1)
+            struct.pack_into("<I", sector, 76, zlib.crc32(sector[:76]))
+            struct.pack_into("<II", sector, 0, 0, 0x7fffffff)
+            lay.write_fat_sector0(sector)
+            sig = fatcheck.signature_782(img)
+            self.assertTrue(sig["full_match"], sig)
+            self.assertFalse(sig["ack_crc_as_is"])
+            self.assertTrue(sig["ack_crc_restored"])
+            sector[30] ^= 1
+            lay.write_fat_sector0(sector)
+            sig = fatcheck.signature_782(img)
+            self.assertFalse(sig["full_match"])
+            self.assertFalse(sig["ack_record_in_fat"])
 
     def test_clean_blank_and_populated_images_are_ok(self):
         with tempfile.TemporaryDirectory() as tmp:

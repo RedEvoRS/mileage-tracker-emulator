@@ -12,6 +12,7 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 import power_cut_soak as soak  # noqa: E402
+from reset_campaign import reset_findings  # noqa: E402
 
 
 class SoakHelperTests(unittest.TestCase):
@@ -30,6 +31,14 @@ class SoakHelperTests(unittest.TestCase):
             soak.parse_weights("z=1")
         with self.assertRaises(ValueError):
             soak.parse_weights("a=0,b=0")
+
+    def test_watchdog_panic_does_not_hide_a_later_crash(self):
+        lines = ["Task watchdog got triggered", "Backtrace: expected", "Rebooting...",
+                 "Backtrace: unrelated", "ERROR: could not create trip file"]
+        hits = reset_findings(lines, True)
+        self.assertEqual([f["kind"] for f in hits], ["crash", "E4006"])
+        self.assertEqual(hits[0]["line"], "Backtrace: unrelated")
+        self.assertEqual(len(reset_findings(lines, False)), 3)
 
     def test_snapshot_image_matches_source_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:

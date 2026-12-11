@@ -471,6 +471,38 @@ board stops immediately and copies `sd.img`, the pre-cycle `sd_prev.img`, logs,
 `events.db`, serial tail, and FAT0/FAT1 sector 0 hex dumps into
 `state/soak-failures/<timestamp>_<board>_c<cycle>_s<seed>/`.
 
+Set `EMU_BUILD_ROOT` to a WSL ext4 directory to store firmware build objects
+there when using Linux `ARDUINO_CLI`. Board state stays under `state/`.
+
+### Reset campaign
+
+Run a soft-reset campaign against an explicitly selected tracker checkout. The
+firmware label in the output should match that checkout. Keep each run ID unique.
+
+```bash
+python3 tools/power_cut_soak.py --reset-mode soft --firmware v1.07 \
+  --tracker-dir "$TRACKER_DIR" --board-prefix c782b- --boards 2 --cycles 100 \
+  --seed 42 --run-id soft-42 --results-dir "$RESULTS" \
+  --summary-json "$RESULTS/summary-soft-42.json"
+```
+
+`--reset-mode wdt710` repeats two startup watchdog resets, a loop watchdog
+reset, a normal boot with a diagnostics ack, a trip upload, a long-press
+shutdown and a cut on the same card. `mixed` follows each seven-step sequence
+with 63 soft-reset cycles. These runs prebuild the tracker's two stock bench
+variants and install their application partitions while the chip is off.
+Normal soft-reset cycles use a cold power-on to establish the target phase,
+then send the runner's chip-only `reset`. The trigger line and seeded offset
+identify a timing window around each operation.
+
+The driver holds the ESP-EMU process for stable FAT inspection, preserving
+chip and card state across the two consecutive watchdog resets. Every
+completed attempt appends to `records.jsonl`. An `incomplete` attempt includes
+its error. A missed long press can proceed to the next cold boot. Other
+incomplete attempts stop that board. The signature fields independently describe
+zero sectors, invalid mirrored FAT headers, the ack-record CRC and the
+directory entry. A mostly empty healthy card can have a zero fraction near one.
+
 ## Checks
 
 These need no emulator and no board. Run them from this repository before
