@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import struct
 import sys
+import zlib
 
 SECTOR, FAT_MASK, EOC, BAD_CLUSTER, FIRST_RESERVED = 512, 0x0FFFFFFF, 0x0FFFFFF8, 0x0FFFFFF7, 0x0FFFFFF0
 FSINFO_SIGS = (0x41615252, 0x61417272, 0xAA550000)
@@ -35,6 +36,7 @@ class FatCheckReport:
     files_checked: int = 0
     dirs_checked: int = 0
     bpb: dict[str, int] = field(default_factory=dict)
+    diag_entries: list[tuple[str, int, int, bool]] = field(default_factory=list)
     fat0_sector0: bytes = b""
     fat1_sector0: bytes = b""
 
@@ -290,6 +292,8 @@ def check_image(path: str | Path) -> FatCheckReport:
                 first_clus = (struct.unpack_from("<H", e, 20)[0] << 16) | struct.unpack_from("<H", e, 26)[0]
                 size = struct.unpack_from("<I", e, 28)[0]
 
+                if dir_path.lower() == "/diag":
+                    report.diag_entries.append((short, first_clus, size, is_dir))
                 if short in (".", ".."):
                     idx = 0 if short == "." else 1
                     dots[idx] += 1
@@ -327,6 +331,47 @@ def check_image(path: str | Path) -> FatCheckReport:
 
     report.status = "damaged" if report.damaged else ("benign" if report.benign else "ok")
     return report
+
+
+def signature_782(path: str | Path, report: FatCheckReport | None = None) -> dict:
+    """Compare four independent features of the card image with tracker #782."""
+    report = report or check_image(path)
+    b = report.bpb
+    result = dict(fat_region_zeroed=None, fat0_overwritten_both=False, ack_record_in_fat=False,
+                  ack_crc_as_is=False, ack_crc_restored=False, diag_single_ack_cluster0=False,
+                  full_match=False)
+    if not b or b["num_fats"] != 2:
+        return result
+    first = b["reserved"]
+    second = first + b["fat_sz"]
+    end = second + b["fat_sz"]
+    zero = bytes(SECTOR)
+    count = total = 0
+    with Path(path).open("rb") as image:
+        for lo, hi in ((9, first), (max(9, first + 1), second), (max(9, second + 1), end)):
+            if lo >= hi:
+                continue
+            image.seek((b["start_lba"] + lo) * SECTOR)
+            remaining = hi - lo
+            while remaining:
+                sectors = min(remaining, 2048)
+                data = image.read(sectors * SECTOR)
+                count += sum(data[i:i + SECTOR] == zero for i in range(0, len(data), SECTOR))
+                remaining -= sectors
+                total += sectors
+    a, other = report.fat0_sector0, report.fat1_sector0
+    invalid = (struct.unpack_from("<I", a)[0] & FAT_MASK) != (0x0FFFFF00 | b["media"])
+    crc = struct.unpack_from("<I", a, 76)[0]
+    restored = zlib.crc32(b"ELG2" + bytes(4) + a[8:76]) == crc
+    as_is = zlib.crc32(a[:76]) == crc
+    ack = (restored or (as_is and a[:8] == b"ELG2" + bytes(4))) and int.from_bytes(a[8:16], "little") > 0
+    diag = len(report.diag_entries) == 1 and report.diag_entries[0] in (
+        ("ACK-1", 0, 0, False), ("ACK-0", 0, 0, False))
+    result.update(fat_region_zeroed=count / total if total else None,
+                  fat0_overwritten_both=invalid and a == other, ack_record_in_fat=ack,
+                  ack_crc_as_is=as_is, ack_crc_restored=restored, diag_single_ack_cluster0=diag,
+                  full_match=bool(total and count == total and invalid and a == other and ack and diag))
+    return result
 
 
 def format_report(report: FatCheckReport, *, dump_fat0: bool = False) -> str:

@@ -174,7 +174,7 @@ def scan_serial_errors(lines: list[str]) -> list[dict[str, object]]:
     ]
 
 
-def poll_events_db(db_path: Path, last_rowid: int) -> tuple[int, list[dict[str, object]]]:
+def poll_events_db(db_path: Path, last_rowid: int, *, all_codes=False) -> tuple[int, list[dict[str, object]]]:
     if not db_path.is_file():
         return last_rowid, []
     try:
@@ -187,7 +187,7 @@ def poll_events_db(db_path: Path, last_rowid: int) -> tuple[int, list[dict[str, 
     findings, max_id = [], last_rowid
     for rowid, code, raw_json in rows:
         max_id = max(max_id, int(rowid))
-        if int(code) in WATCHED_EVENT_CODES:
+        if all_codes or int(code) in WATCHED_EVENT_CODES:
             findings.append({"source": "events.db", "kind": f"E{int(code)}", "stop": int(code) == 4011,
                              "rowid": int(rowid), "detail": str(raw_json)})
     return max_id, findings
@@ -214,22 +214,25 @@ def wait_any(driver: RunnerDriver, targets: list[tuple[str, str, re.Pattern[str]
 
 
 def preserve_failure(state_dir: Path, board: str, rec: CycleRecord, fat_report: fatcheck.FatCheckReport,
-                     serial_tail: list[str], prev_img: Path | None) -> Path:
+                     serial_tail: list[str], prev_img: Path | None, *, output: Path | None = None,
+                     full: bool = True, replay_command: str | None = None,
+                     failure_image: Path | None = None, single_replay: str | None = None) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out_dir = ROOT / "state" / "soak-failures" / f"{stamp}_{board}_c{rec.cycle}_s{rec.cycle_seed}"
+    out_dir = (output or ROOT / "state" / "soak-failures") / f"{stamp}_{board}_c{rec.cycle}_s{rec.cycle_seed}"
     out_dir.mkdir(parents=True, exist_ok=True)
     for src, name in (
-        (state_dir / "sd.img", "sd.img"), (prev_img, "sd_prev.img"),
+        (failure_image or state_dir / "sd.img", "sd.img"), (prev_img, "sd_prev.img"),
         (latest_run_log(state_dir), None), (state_dir / "logs/esp-emu.log", "esp-emu.log"),
         (state_dir / "data/diagnostics/events.db", "events.db"),
     ):
-        if src and src.is_file():
+        if full and src and src.is_file():
             shutil.copy2(src, out_dir / (name or src.name))
-    replay = f"python3 tools/power_cut_soak.py --board soak-replay --seed {rec.worker_seed} --cycles {rec.cycle}"
+    replay = replay_command or f"python3 tools/power_cut_soak.py --board soak-replay --seed {rec.worker_seed} --cycles {rec.cycle}"
     payload = {
         "cycle": asdict(rec), "fatcheck": fat_report.to_dict(), "replay_full_history": replay,
-        "replay_single_cycle": f"python3 tools/power_cut_soak.py --board soak-replay --cycle-seed {rec.cycle_seed}",
-        "serial_tail": serial_tail[-40:],
+        "replay_single_cycle": (single_replay if replay_command else
+                                f"python3 tools/power_cut_soak.py --board soak-replay --cycle-seed {rec.cycle_seed}"),
+        "serial_tail": serial_tail[-40:], "diag_entries": fat_report.diag_entries,
     }
     (out_dir / "report.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     lines = [
@@ -545,8 +548,32 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--server-python", type=Path, default=None)
     ap.add_argument("--esp-emu", type=Path, default=None)
     ap.add_argument("--arduino-cli", default=None)
+    ap.add_argument("--reset-mode", choices=("soft", "wdt710", "mixed", "updel", "updel-wdt"))
+    ap.add_argument("--stop-at-epoch", type=int, help="stop admitting reset cycles at this Unix timestamp")
+    ap.add_argument("--firmware", choices=("v1.07", "v1.14"))
+    ap.add_argument("--run-id")
+    ap.add_argument("--results-dir", type=Path)
     ap.add_argument("--summary-json", type=Path, default=None)
     args = ap.parse_args(argv)
+
+    worker_class = SoakWorker
+    if args.reset_mode:
+        from reset_campaign import ResetWorker
+        if not (args.firmware and args.run_id and args.results_dir):
+            ap.error("reset campaigns need --firmware, --run-id and --results-dir")
+        if args.reset_mode == "wdt710" and args.firmware != "v1.07":
+            ap.error("wdt710 replay requires v1.07")
+        if args.only_type or args.weights:
+            ap.error("reset campaigns select their own SD activity mix")
+        if args.summary_json is None:
+            if re.fullmatch(r"[A-Za-z0-9_-]+", args.run_id) is None:
+                ap.error("specify --summary-json or use a filename-safe run ID")
+            args.summary_json = args.results_dir / f"summary-{args.run_id}.json"
+        if args.reset_mode.startswith("updel"):
+            from upload_delete import UploadDeleteWorker
+            worker_class = UploadDeleteWorker
+        else:
+            worker_class = ResetWorker
 
     if args.only_type and args.weights:
         ap.error("specify either --only-type or --weights, not both")
@@ -569,7 +596,7 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
 
     workers = [
-        SoakWorker(b, args.seed + i, n, weights, args, stop_event, print_lock, fixed_cycle_seed=args.cycle_seed)
+        worker_class(b, args.seed + i, n, weights, args, stop_event, print_lock, fixed_cycle_seed=args.cycle_seed)
         for i, (b, n) in enumerate(zip(boards, counts, strict=True)) if n > 0
     ]
     started, all_records, errors = time.monotonic(), [], []
@@ -587,6 +614,10 @@ def main(argv: list[str] | None = None) -> int:
     summary = summarize_records(all_records, time.monotonic() - started)
     summary.update(seed=args.seed, boards=boards, weights=weights, errors=errors,
                    records=[asdict(r) for r in all_records])
+    if args.reset_mode:
+        summary.update(arm="B", firmware=args.firmware, run_id=args.run_id, reset_mode=args.reset_mode,
+                       completed_events=sum(r.event != "incomplete" for r in all_records),
+                       incomplete_attempts=sum(r.event == "incomplete" for r in all_records))
     out_json = args.summary_json or (
         ROOT / "state" / f"soak-summary-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
     )
