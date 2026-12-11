@@ -498,6 +498,43 @@ before the long-press IRQ, so the VBUS interrupt batch can finish first.
 Set `EMU_BUILD_ROOT` to a WSL ext4 directory to store firmware build objects
 there when using Linux `ARDUINO_CLI`. Board state stays under `state/`.
 
+Use `--only-type s` for mounted-card removal and reinsertion. It chooses a
+GPX append, upload/delete, diagnostics acknowledgment, boot mount window, or
+shutdown seal, then one of five seeded variants: keep running, soft reset,
+power cut after reinsertion, power cut while absent and insert while off, or
+a quick reseat. The requested absence is 0–30 emulated seconds for variants
+i–iv; reseats use back-to-back eject/insert commands and a conservative
+GPS-clock bracket around both commands. `gps status` measures model elapsed time.
+Control latency can extend the interval, so inspect `injection` in the record
+before treating a reseat as achieved within one second. A PMU shutdown during
+absence is recorded separately. A recovery boot and acknowledgment are checked
+before the cycle record is appended.
+
+For a campaign, pass `--arm C --firmware v1.07 --run-id <run>` together with
+`--records-jsonl <results>/records.jsonl --summary-json <results>/summary-<run>.json
+--failure-root <results>/failures`. Records append after each cycle, including
+driver failures. Failure bundles contain at most 20 full image pairs per
+failure directory; later bundles retain the report, FAT sector dumps and serial
+tail. Each record includes FAT-sector differences and `signature_782()` results:
+the fraction of zero sectors before the data area, invalid matching FAT heads,
+ack CRC checks with original and restored headers, and the `/diag` listing.
+These observations describe the emulator's completed sector writes. They do
+not model connector bounce, torn writes or card controller power-loss behavior.
+`--serial-builds` is another name for `--stagger-start`.
+`--objects-from build/<finished-board>/objects` copies only Arduino intermediate
+objects; each board still performs its own normal build and cache validation
+with its own throwaway settings. Firmware binaries and cache keys are not copied.
+
+Replay aids for type `s`: `--force-phase`, `--force-variant` and `--force-offsets a,b,...`
+pin the plan (offsets cycle by cycle number); `--reseat-on-write n,m,...` makes a
+variant `v` reseat come right after that many card writes follow the phase trigger;
+`--quick` skips the recovery boot and E4008 follow-ups. For a per-write log of the
+card image, pass `--esp-emu` a wrapper that runs ESP-EMU under
+`strace -D -f --seccomp-bpf -ttt -e trace=lseek,write -P <sd.img> -A -o <board>/sd-writes.tr`.
+`tools/sdtrace.py` then adds `injection.card_trace` to each record (writes just
+before and after the reseat) and any write below the first FAT sector other than
+FSInfo (sector 1 or 7) stops the board and saves a failure bundle.
+
 ### Reset campaign
 
 Run a soft-reset campaign against an explicitly selected tracker checkout. The

@@ -91,7 +91,7 @@ class FatCheckTests(unittest.TestCase):
             self.assertEqual(sig["fat_region_zeroed"], 1)
             self.assertTrue(sig["full_match"], sig)
             self.assertFalse(sig["ack_crc_as_is"])
-            self.assertTrue(sig["ack_crc_restored"])
+            self.assertTrue(sig["ack_crc_restored_header"])
             ack[20] ^= 1
             lay.write_fat_sector0(ack)
             self.assertFalse(fatcheck.signature_782(img)["ack_record_in_fat"])
@@ -120,7 +120,7 @@ class FatCheckTests(unittest.TestCase):
             sig = fatcheck.signature_782(img)
             self.assertTrue(sig["full_match"], sig)
             self.assertFalse(sig["ack_crc_as_is"])
-            self.assertTrue(sig["ack_crc_restored"])
+            self.assertTrue(sig["ack_crc_restored_header"])
             sector[30] ^= 1
             lay.write_fat_sector0(sector)
             sig = fatcheck.signature_782(img)

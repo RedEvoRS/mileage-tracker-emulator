@@ -334,27 +334,31 @@ def check_image(path: str | Path) -> FatCheckReport:
 
 
 def signature_782(path: str | Path) -> dict[str, object]:
-    """Measure the incident signature, including directories on a wiped FAT.
+    """Measure the tracker #782 incident signature, independent of the generic status.
 
-    Inspect each directory's first cluster even if its FAT link is free: that
-    is where the incident's surviving root and /diag entries were found.
-    Never infer a signature from the generic checker's damage classification.
+    The incident left four things: the FAT region zeroed, both copies of FAT
+    sector 0 overwritten with the same bytes, an ack record (an 80-byte ELG
+    record with a valid CRC) where FAT[0] and FAT[1] should be, and a /DIAG
+    folder holding only an empty ack file at cluster 0. The ack's first eight
+    bytes may have been replaced by FAT[0] and FAT[1], so the CRC is also tried
+    with the ELG2 header restored (`ack_crc_restored_header`). Directory reads
+    include the first cluster even when its FAT link is erased, because that
+    is the surviving evidence. Read-only: this never repairs the image.
     """
-    result = dict(fat_region_zeroed=0.0, fat0_overwritten_both=False,
-                  ack_record_in_fat=False, ack_crc_as_is=False, ack_crc_restored=False,
-                  diag_single_ack_cluster0=False, full_match=False, diag_listing=[])
+    result = dict(fat_region_zeroed=0.0, fat0_overwritten_both=False, ack_record_in_fat=False,
+                  ack_crc_as_is=False, ack_crc_restored_header=False,
+                  diag_single_ack_cluster0=False, full_match=False, diag_entries=[])
+    size = Path(path).stat().st_size
     with Path(path).open("rb") as f:
-        found = _find_boot_lba(f, Path(path).stat().st_size)
+        found = _find_boot_lba(f, size)
         if found is None:
-            result["error"] = "missing FAT32 BPB"
-            return result
+            return {**result, "error": "missing FAT32 BPB"}
         start, b = found
         spc, reserved, copies = b[13], struct.unpack_from("<H", b, 14)[0], b[16]
         fat_sz, root = struct.unpack_from("<I", b, 36)[0], struct.unpack_from("<I", b, 44)[0]
         data = start + reserved + copies * fat_sz
-        if copies != 2 or not fat_sz or data * SECTOR > Path(path).stat().st_size:
-            result["error"] = "unsupported FAT geometry"
-            return result
+        if copies != 2 or not fat_sz or data * SECTOR >= size:
+            return {**result, "error": "unsupported FAT geometry"}
         starts = [start + reserved + i * fat_sz for i in range(2)]
         sectors = []
         for lba in starts:
@@ -365,22 +369,26 @@ def signature_782(path: str | Path) -> dict[str, object]:
         checked = [region[i:i + SECTOR] for i in range(0, len(region), SECTOR)
                    if start + 9 + i // SECTOR not in starts]
         result["fat_region_zeroed"] = sum(s == bytes(SECTOR) for s in checked) / len(checked) if checked else 0.0
+        result["fat_reserved_values"] = [struct.unpack_from("<II", s) for s in sectors]
         expected = 0x0FFFFF00 | b[21]
         result["fat0_overwritten_both"] = sectors[0] == sectors[1] and all(
             (struct.unpack_from("<I", s)[0] & FAT_MASK) != expected for s in sectors)
-        ack = sectors[0][:80]
-        stored = struct.unpack_from("<I", ack, 76)[0]
-        restored = b"ELG2" + bytes(4) + ack[8:76]
-        result["ack_crc_as_is"] = ack[:4] in (b"ELG1", b"ELG2") and zlib.crc32(ack[:76]) == stored
-        result["ack_crc_restored"] = zlib.crc32(restored) == stored
-        result["ack_record_in_fat"] = result["ack_crc_as_is"] or result["ack_crc_restored"]
+
+        def ack_ok(record: bytes) -> bool:
+            return (record[:4] in (b"ELG1", b"ELG2") and struct.unpack_from("<Q", record, 8)[0] > 0
+                    and zlib.crc32(record[:76]) == struct.unpack_from("<I", record, 76)[0])
+
+        record = sectors[0][:80]
+        result["ack_crc_as_is"] = ack_ok(record)
+        result["ack_crc_restored_header"] = ack_ok(b"ELG2" + bytes(4) + record[8:])
+        result["ack_record_in_fat"] = result["ack_crc_as_is"] or result["ack_crc_restored_header"]
 
         def entries(cluster):
             out, seen = [], set()
             while 2 <= cluster < EOC and cluster not in seen:
                 seen.add(cluster)
                 offset = (data + (cluster - 2) * spc) * SECTOR
-                if offset + spc * SECTOR > Path(path).stat().st_size:
+                if offset + spc * SECTOR > size:
                     break
                 f.seek(offset)
                 raw = f.read(spc * SECTOR)
@@ -402,9 +410,9 @@ def signature_782(path: str | Path) -> dict[str, object]:
 
         diag = next((e for e in entries(root) if e["name"].lower() == "diag" and e["directory"]), None)
         listing = entries(diag["cluster"]) if diag else []
-        result["diag_listing"] = listing
+        result["diag_entries"] = listing
         result["diag_single_ack_cluster0"] = len(listing) == 1 and (
-            listing[0]["name"].lower() in ("ack-0", "ack-1") and not listing[0]["directory"]
+            listing[0]["name"].upper() in ("ACK-0", "ACK-1") and not listing[0]["directory"]
             and listing[0]["cluster"] == 0 and listing[0]["size"] == 0)
         result["full_match"] = bool(result["fat_region_zeroed"] == 1.0 and result["fat0_overwritten_both"]
                                     and result["ack_record_in_fat"] and result["diag_single_ack_cluster0"])

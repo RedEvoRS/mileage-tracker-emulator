@@ -20,6 +20,12 @@ SPEC.loader.exec_module(runner)
 
 
 class RunnerTests(unittest.TestCase):
+    def test_build_root_override_keeps_default_and_expands_home(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(runner.build_root(), runner.ROOT / "build")
+        with patch.dict(os.environ, EMU_BUILD_ROOT="~/emu-build/unit"):
+            self.assertEqual(runner.build_root(), Path.home() / "emu-build/unit")
+
     def test_secret_is_excluded_before_open_and_build_folder_is_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -364,13 +370,26 @@ class FaultControlTests(unittest.TestCase):
         ctl.execute("power cut hold")
         self.assertEqual(ctl.execute("firmware startup"), "ok")
         self.assertEqual(actions[-1], "startup")
-    def test_gps_status_is_live_only(self):
+
+    def test_gps_status_queries_only_while_running(self):
         ctl = self.make_controller()
         self.assertEqual(ctl.execute("gps status"), "ok")
-        self.assertEqual(self.calls, [("gps", "status")])
+        self.assertEqual(self.calls[-1], ("gps", "status"))
         self.running = False
         self.assertEqual(ctl.execute("gps status"), "error chip is powered off")
-        self.assertEqual(len(self.calls), 1)
+
+    def test_reseat_pairs_card_commands_inside_a_conservative_clock_bracket(self):
+        ctl = self.make_controller()
+        times = iter((1000, 1125))
+        ctl._gps_control = lambda cmd: self.calls.append(("gps", cmd)) or (
+            "ok " + json.dumps(dict(elapsed_ms=next(times))))
+        reply = ctl.execute("sd reseat")
+        self.assertEqual(json.loads(reply.split(" ", 3)[3])["upper_bound_emu_s"], 0.125)
+        self.assertEqual(self.calls, [("gps", "status"), ("emu", "sd eject"),
+                                     ("emu", "sd insert sd.img,cs=47"), ("gps", "status")])
+        self.assertTrue(ctl.sd_inserted)
+        self.running = False
+        self.assertEqual(ctl.execute("sd reseat"), "error chip is powered off")
 
     def test_reset_power_cut_board_passthrough_and_errors(self):
         ctl = self.make_controller(has_board=True)

@@ -14,7 +14,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, nullcontext
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import json
 import math
@@ -23,8 +23,10 @@ from pathlib import Path
 import random
 import re
 import shutil
+import shlex
 import signal
 import sqlite3
+import struct
 import sys
 import threading
 import time
@@ -35,13 +37,14 @@ for _dir in (ROOT / "esp-emu", ROOT / "tools"):
         sys.path.insert(0, str(_dir))
 
 import fatcheck  # noqa: E402
+import sdtrace  # noqa: E402
 from scenario import RunnerDriver, StepFailure, latest_run_log  # noqa: E402
 
-CYCLE_TYPES = ("a", "b", "c", "d", "e", "f", "g", "h")
+CYCLE_TYPES = ("a", "b", "c", "d", "e", "f", "g", "h", "s")
 CYCLE_LABELS = {
     "a": "drive_gpx_append", "b": "upload_and_delete", "c": "diag_journal_ack",
     "d": "early_boot", "e": "clean_power_off", "f": "shutdown_race", "g": "server_outage",
-    "h": "late_trip_append",
+    "h": "late_trip_append", "s": "sd_out_in",
 }
 DEFAULT_WEIGHTS = {"a": 22.0, "b": 18.0, "c": 24.0, "d": 20.0, "e": 2.0, "f": 10.0, "g": 8.0}
 DEFAULT_START_UTC = "2026-01-01T00:00:00Z"
@@ -61,13 +64,14 @@ RE_POWEROFF_RECOVERED = re.compile(r"Power-off recovery complete")
 RE_POWER_ON = re.compile(r'"event":\s*"power_on"')
 
 SERIAL_WATCHERS = (
+    ("E4001", False, re.compile(r"\bE4001\b|microSD unavailable|no microSD card or mount failed")),
     ("E4011", True, re.compile(r"WARNING: microSD filesystem check failed|\bE4011\b")),
     ("crash", True, re.compile(r"Guru Meditation|Backtrace:|abort\(\) was called|assert failed")),
     ("E4006", False, re.compile(r"ERROR: (?:could not create trip file|write to .* failed|could not finalize)|\bE4006\b")),
     ("E4007", False, re.compile(r"fsck: could not repair|\bE4007\b")),
     ("E4008", False, re.compile(r"\bE4008\b")),
 )
-WATCHED_EVENT_CODES = (4006, 4007, 4008, 4011)
+WATCHED_EVENT_CODES = (4001, 4006, 4007, 4008, 4011)
 
 
 @dataclass
@@ -78,6 +82,9 @@ class CycleSpec:
     offset_s: float
     emu_offset_s: float | None = None
     pre_delay_s: float = 0.0
+    variant: str = ""
+    absent_s: float = 0.0
+    reseat_after_writes: int = 0
 
 
 @dataclass
@@ -110,6 +117,7 @@ class CycleRecord:
     observed_emu_offset_s: float | None = None
     recovery_fat_status: str | None = None
     recovery_signature: dict[str, object] = field(default_factory=dict)
+    injection: dict[str, object] = field(default_factory=dict)
 
 
 def parse_weights(text: str) -> dict[str, float]:
@@ -137,6 +145,12 @@ def plan_cycle(cycle_seed: int, weights: dict[str, float], *, fast_scale: float 
     rng = random.Random(cycle_seed)
     keys = [k for k in CYCLE_TYPES if weights.get(k, 0.0) > 0]
     ctype = rng.choices(keys, weights=[weights[k] for k in keys], k=1)[0]
+    if ctype == "s":
+        phase = rng.choice(("gpx_append", "upload_delete", "ack_write", "boot_mount", "shutdown_seal"))
+        variant = rng.choice(("i", "ii", "iii", "iv", "v"))
+        return CycleSpec(cycle_seed, ctype, phase, round(rng.uniform(0, 0.15 if phase == "shutdown_seal" else 2), 3),
+                         variant=variant, absent_s=round(0 if variant == "v"
+                                                       else rng.uniform(0, 30), 3))
     if ctype == "a":
         return CycleSpec(cycle_seed, ctype, "driving", round(rng.uniform(0.05, 2.5), 3))
     if ctype == "h":
@@ -166,6 +180,24 @@ def plan_cycle(cycle_seed: int, weights: dict[str, float], *, fast_scale: float 
         emu = round(rng.uniform(0.0, 2.0), 3)
         return CycleSpec(cycle_seed, ctype, f"{fault}_{phase}", round(emu / fast_scale, 4), emu_offset_s=emu, pre_delay_s=pre)
     return CycleSpec(cycle_seed, ctype, f"{fault}_{phase}", 0.0, pre_delay_s=pre)
+
+
+def force_spec(spec: CycleSpec, args: argparse.Namespace, index: int) -> CycleSpec:
+    """Pin a type-s cycle's phase, variant and offset for a replay.
+
+    --force-offsets cycles through its values by cycle number, so a few cycles
+    sweep the neighbourhood of one reported timing.
+    """
+    if spec.cycle_type != "s":
+        return spec
+    phase = getattr(args, "force_phase", None) or spec.submode
+    variant = getattr(args, "force_variant", None) or spec.variant
+    offsets = getattr(args, "force_offsets", None)
+    offset = offsets[(index - 1) % len(offsets)] if offsets else spec.offset_s
+    absent = 0.0 if variant == "v" else spec.absent_s
+    after = getattr(args, "reseat_on_write", None)
+    return replace(spec, submode=phase, variant=variant, offset_s=offset, absent_s=absent,
+                   reseat_after_writes=after[(index - 1) % len(after)] if after else 0)
 
 
 def write_soak_route(path: Path, legs: int = 6000) -> Path:
@@ -207,6 +239,34 @@ def scan_serial_errors(lines: list[str]) -> list[dict[str, object]]:
     ]
 
 
+def fat_write_diff(previous: Path, current: Path, report: fatcheck.FatCheckReport) -> dict[str, object]:
+    """Capture FAT-sector changes, including invalid entries after reinsertion."""
+    if not previous.is_file() or not report.bpb:
+        return {}
+    b = report.bpb
+    changed, invalid, dumps = [], [], []
+    with previous.open("rb") as old, current.open("rb") as new:
+        base = b["start_lba"] + b["reserved"]
+        old.seek(base * 512)
+        new.seek(base * 512)
+        for sector in range(b["num_fats"] * b["fat_sz"]):
+            a, z = old.read(512), new.read(512)
+            if a == z:
+                continue
+            changed.append(base + sector)
+            for i in range(128):
+                before, after = struct.unpack_from("<I", a, i * 4)[0], struct.unpack_from("<I", z, i * 4)[0]
+                cluster = (sector % b["fat_sz"]) * 128 + i
+                valid = (after & fatcheck.FAT_MASK == 0x0FFFFF00 | b["media"] if cluster == 0
+                         else (after & fatcheck.FAT_MASK | 0x0C000000) >= fatcheck.EOC if cluster == 1
+                         else fatcheck._valid_entry(after, b["clusters"] + 1))
+                if before != after and not valid and len(invalid) < 32:
+                    invalid.append(dict(lba=base + sector, cluster=cluster, old=before, new=after))
+                    if len(dumps) < 4:
+                        dumps.append(dict(lba=base + sector, before=a.hex(), after=z.hex()))
+    return dict(changed_sectors=changed, invalid_updates=invalid, invalid_sector_dumps=dumps)
+
+
 def poll_events_db(db_path: Path, last_rowid: int, *, all_codes=False) -> tuple[int, list[dict[str, object]]]:
     if not db_path.is_file():
         return last_rowid, []
@@ -224,6 +284,24 @@ def poll_events_db(db_path: Path, last_rowid: int, *, all_codes=False) -> tuple[
             findings.append({"source": "events.db", "kind": f"E{int(code)}", "stop": int(code) == 4011,
                              "rowid": int(rowid), "detail": str(raw_json)})
     return max_id, findings
+
+
+def boot_observation(db_path: Path, findings: list[dict[str, object]]) -> dict[str, object]:
+    """Separate current-boot diagnostics from queued events about older boots."""
+    with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+        row = db.execute("SELECT snapshot_json FROM devices WHERE device_id='emu-01'").fetchone()
+    status = json.loads(row[0]) if row else {}
+    active = status.get("active", [])
+    active_codes = sorted({f"E{v['code']}" if isinstance(v, dict) else f"E{v}" for v in active})
+    current, historical = set(), set()
+    for finding in findings:
+        code = finding["kind"]
+        if not code.startswith("E"):
+            continue
+        detail = json.loads(finding["detail"]) if finding["source"] == "events.db" else {}
+        (current if not detail or detail.get("boot_counter") == status.get("boot_counter") else historical).add(code)
+    return dict(boot_counter=status.get("boot_counter"), active_codes=active_codes,
+                current_boot_codes=sorted(current), historical_codes=sorted(historical))
 
 
 def wait_any(driver: RunnerDriver, targets: list[tuple[str, str, re.Pattern[str]]],
@@ -250,7 +328,7 @@ def preserve_failure(state_dir: Path, board: str, rec: CycleRecord, fat_report: 
                      serial_tail: list[str], prev_img: Path | None, *, failure_root: Path | None = None,
                      weights: dict[str, float] | None = None, resumed: bool = False, full: bool | None = None,
                      replay_command: str | None = None, failure_image: Path | None = None,
-                     single_replay: str | None = None) -> Path:
+                     single_replay: str | None = None, tracker_dir: Path | None = None) -> Path:
     """Write a failure bundle. `full` None keeps images for the first 20 bundles under the root;
     reset campaigns pass it explicitly, with their own `replay_command` and `failure_image`."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -270,15 +348,16 @@ def preserve_failure(state_dir: Path, board: str, rec: CycleRecord, fat_report: 
     ):
         if full and src and src.is_file():
             shutil.copy2(src, out_dir / (name or src.name))
-    replay_board = board[:20] + "-replay"
+    replay_board = f"c782{rec.arm.lower()}-replay" if rec.arm else board[:20] + "-replay"
+    replay_base = f"python3 tools/power_cut_soak.py --board {replay_board}"
+    if tracker_dir:
+        replay_base += " --tracker-dir " + shlex.quote(str(tracker_dir))
     weight_arg = ",".join(f"{k}={v:g}" for k, v in (weights or DEFAULT_WEIGHTS).items())
-    replay = replay_command or (f"python3 tools/power_cut_soak.py --board {replay_board} --seed {rec.worker_seed} "
-                                f"--cycles {rec.cycle} --weights {weight_arg}")
+    replay = replay_command or f"{replay_base} --seed {rec.worker_seed} --cycles {rec.cycle} --weights {weight_arg}"
     payload = {
         "cycle": asdict(rec), "fatcheck": fat_report.to_dict(), "replay_full_history": replay,
         "replay_single_cycle": (single_replay if replay_command else
-                                f"python3 tools/power_cut_soak.py --board {replay_board} "
-                                f"--cycle-seed {rec.cycle_seed} --only-type {rec.cycle_type}"),
+                                f"{replay_base} --cycle-seed {rec.cycle_seed} --only-type {rec.cycle_type}"),
         "replay_note": ("Use the recorded firmware. Full history replays the worker seed sequence through this cycle. "
                         + ("Restore the original starting board state for a resumed history." if resumed
                            else "Single-cycle replay starts with a fresh card.")),
@@ -313,24 +392,180 @@ class SoakWorker:
         self.records: list[CycleRecord] = []
         self.halted_reason: str | None = None
         self.observed_emu_offset_s: float | None = None
+        self.injection: dict[str, object] = {}
+        self.trace = sdtrace.TraceReader(self.state_dir / "sd-writes.tr")
+        self.cycle_writes: list[sdtrace.CardWrite] = []
+
+    def _collect_trace(self) -> None:
+        self.cycle_writes.extend(self.trace.poll())
+
+    def _wait_card_writes(self, driver: RunnerDriver, count: int, timeout: float = 20.0) -> None:
+        """Block until the card write log shows `count` more writes (a replay aid)."""
+        seen, deadline = 0, time.monotonic() + timeout
+        while seen < count:
+            new = self.trace.poll()
+            self.cycle_writes.extend(new)
+            seen += len(new)
+            if time.monotonic() >= deadline:
+                raise StepFailure("card write wait", f"only {seen} of {count} card writes seen")
+            driver.pump()
+            time.sleep(0.001)
+
+    def _stamp_record(self, rec: CycleRecord) -> None:
+        rec.arm, rec.firmware, rec.run_id = self.args.arm, self.args.firmware, self.args.run_id
+        if rec.cycle_type == "s" and rec.event == "power_cut":
+            rec.event = "sd_out_in"
+        rec.phase = rec.phase or rec.submode
 
     def _append_record(self, rec: CycleRecord) -> None:
+        self._stamp_record(rec)
         if self.args.records_jsonl:
-            with self.print_lock:
-                with self.args.records_jsonl.open("a", encoding="utf-8") as out:
-                    out.write(json.dumps(asdict(rec)) + "\n")
-                    out.flush()
+            self.args.records_jsonl.parent.mkdir(parents=True, exist_ok=True)
+            with self.print_lock, self.args.records_jsonl.open("a", encoding="utf-8") as out:
+                out.write(json.dumps(asdict(rec)) + "\n")
+                out.flush()
 
-    def _gps_elapsed(self, driver: RunnerDriver) -> float:
-        return json.loads(self._cmd(driver, "gps status")[3:])["elapsed_ms"] / 1000.0
+    def _emu_time(self, driver: RunnerDriver) -> float:
+        reply = self._cmd(driver, "gps status")
+        return json.loads(reply[3:])["elapsed_ms"] / 1000.0
 
-    def _sleep_emu(self, driver: RunnerDriver, seconds: float) -> None:
-        started = self._gps_elapsed(driver)
-        deadline = time.monotonic() + 30
-        while (remaining := seconds - (self._gps_elapsed(driver) - started)) > 0:
+    def _sleep_emu(self, driver: RunnerDriver, seconds: float) -> float:
+        """Wait `seconds` of emulated (GPS clock) time and return how long it really took."""
+        start = self._emu_time(driver)
+        deadline = time.monotonic() + max(90, seconds * 5)
+        now = start
+        while now - start < seconds:
             if time.monotonic() >= deadline:
-                raise StepFailure("emulated_delay", f"clock did not advance {seconds}s")
-            self._sleep(driver, min(0.05, max(0.001, remaining / self.args.fast_scale)))
+                raise StepFailure("emulated delay", "GPS clock did not reach the requested elapsed time")
+            remaining = seconds - (now - start)
+            self._sleep(driver, min(0.05, max(0.001, remaining / getattr(self.args, "fast_scale", 7.0))))
+            now = self._emu_time(driver)
+        return now - start
+
+    def _run_hotswap(self, driver: RunnerDriver, spec: CycleSpec, stopped_by: str):
+        event_start = len(driver.events)
+        self._boot_from_stopped(driver, stopped_by)
+        if spec.submode == "boot_mount":
+            wait_any(driver, [("pmu", "serial", re.compile(r"PMU ready, MAX-M10S GPS rail"))], 60, "s_pre_mount")
+        else:
+            wait_any(driver, [("setup", "serial", RE_SETUP)], 60, "s_setup")
+            if spec.submode == "gpx_append":
+                wait_any(driver, [("trip", "serial", RE_TRIP_START)], 60, "s_trip")
+            elif spec.submode == "upload_delete":
+                tag, _ = wait_any(driver, [("upload", "serial", RE_UPLOAD_SER),
+                    ("req", "server", RE_UPLOAD_REQ), ("trip", "serial", RE_TRIP_START)], 60, "s_upload_trigger")
+                if tag == "trip":
+                    self._cmd(driver, "usb off")
+                    wait_any(driver, [("upload", "serial", RE_UPLOAD_SER),
+                        ("req", "server", RE_UPLOAD_REQ)], 60, "s_upload")
+            elif spec.submode == "ack_write":
+                wait_any(driver, [("ack", "server", RE_EVENTS_200)], 60, "s_ack")
+            else:
+                self._cmd(driver, "usb off")
+                # Give the VBUS interrupt batch time to clear before injecting
+                # a long-press IRQ; a physical hold also takes time to mature.
+                self._sleep_emu(driver, 2)
+                self._cmd(driver, "power long")
+                wait_any(driver, [("seal", "serial", RE_PREP_POWEROFF)], 45, "s_shutdown")
+        reseat_on_write = spec.reseat_after_writes
+        try:
+            if reseat_on_write and spec.variant == "v":
+                # Replay aid: reseat right after the Nth card write that follows the phase trigger.
+                self._collect_trace()
+                self._wait_card_writes(driver, reseat_on_write)
+                actual_offset = None
+            elif spec.submode == "shutdown_seal":
+                # Clock-query round trips can outlive this narrow window.
+                self._sleep(driver, spec.offset_s / getattr(self.args, "fast_scale", 7.0))
+                actual_offset = None
+            else:
+                actual_offset = self._sleep_emu(driver, spec.offset_s)
+        except StepFailure:
+            driver.pump()
+            if spec.submode != "shutdown_seal" or not any(
+                    stream == "runner" and RE_PMU_STOPPED.search(line) for stream, line in driver.events[event_start:]):
+                raise
+            self.injection = dict(phase_missed="PMU stopped before card removal", injected_while_running=False)
+            return "pmu_off", self._drain_findings(driver)
+        self.injection = dict(variant=spec.variant, requested_absent_s=spec.absent_s,
+                              requested_offset_emu_s=spec.offset_s, actual_offset_emu_s=actual_offset)
+        self.injection["wall_reseat_start"] = time.time()
+        reply = self._cmd(driver, "sd reseat" if spec.variant == "v" else "sd out", expect="any")
+        self.injection["wall_reseat_end"] = time.time()
+        if "next boot" in reply or reply == "error chip is powered off":
+            self._cmd(driver, "sd in")
+            self.injection["phase_missed"] = "PMU stopped before card removal"
+            self.injection["injected_while_running"] = False
+            return "pmu_off", self._drain_findings(driver)
+        if not reply.startswith("ok"):
+            raise StepFailure("card removal", reply)
+        self.injection["injected_while_running"] = True
+        if spec.variant == "v":
+            self.injection["reseat_upper_bound_emu_s"] = json.loads(reply.split(" ", 3)[3])["upper_bound_emu_s"]
+        if spec.submode == "shutdown_seal":
+            self.injection["offset_clock"] = "wall sleep / fast_scale; no clock query before removal"
+        if spec.variant == "iv":
+            reply = self._cmd(driver, "power cut hold", expect="any")
+            stopped_by = "cut_hold" if reply.startswith("ok") else "pmu_off"
+            self._cmd(driver, "sd in")
+            self.injection["absent_clock"] = "off after pull; no emulated time while stopped"
+        else:
+            try:
+                if spec.variant != "v":
+                    absent_start = self._emu_time(driver)
+                    self._sleep_emu(driver, spec.absent_s)
+                    self._cmd(driver, "sd in")
+                    self.injection["actual_absent_emu_s"] = self._emu_time(driver) - absent_start
+                # Allow the stale mounted filesystem to attempt writes on the card.
+                if spec.variant == "ii":
+                    self._cmd(driver, "reset")
+                    wait_any(driver, [("setup", "serial", RE_SETUP)], 90, "s_soft_reset")
+                elif spec.variant in ("i", "v"):
+                    self.injection["after_insert_emu_s"] = self._sleep_emu(driver, 15)
+                reply = self._cmd(driver, "power cut hold", expect="any")
+                stopped_by = "cut_hold" if reply.startswith("ok") else "pmu_off"
+            except StepFailure:
+                # Shutdown can turn the chip off while the card is absent.
+                driver.pump()
+                if not any(RE_PMU_STOPPED.search(line) for stream, line in driver.events[event_start:]
+                           if stream == "runner"):
+                    raise
+                self._cmd(driver, "sd in")
+                stopped_by = "pmu_off"
+                self.injection["pmu_off_during_absence"] = True
+        if stopped_by == "cut_hold":
+            self._cmd(driver, "usb on")
+        return stopped_by, self._drain_findings(driver)
+
+    def _e4008_followups(self, driver: RunnerDriver, stopped_by: str):
+        followups, findings = [], []
+        report = fatcheck.check_image(self.sd_path)
+        self.injection["e4008_followup_boots"] = followups
+        try:
+            for _ in range(2):
+                self._boot_from_stopped(driver, stopped_by)
+                wait_any(driver, [("setup", "serial", RE_SETUP)], 90, "s_e4008_setup")
+                wait_any(driver, [("ack", "server", RE_EVENTS_200)], 90, "s_e4008_ack")
+                self._sleep_emu(driver, 3)
+                self._cmd(driver, "power cut hold")
+                stopped_by = "cut_hold"
+                extra = self._drain_findings(driver)
+                report = fatcheck.check_image(self.sd_path)
+                observation = boot_observation(self.db_path, extra)
+                observation["fat_status"] = report.status
+                followups.append(observation)
+                findings += extra
+                if report.status == "damaged" or any(f["stop"] for f in extra):
+                    break
+        except Exception as exc:
+            driver.stop()
+            findings += self._drain_findings(driver)
+            findings.append(dict(source="driver", kind="harness_error", stop=True, line=str(exc)))
+            report = fatcheck.check_image(self.sd_path)
+        self.injection["e4008_persisted"] = any(
+            "E4008" in o["active_codes"] or "E4008" in o["current_boot_codes"] for o in followups)
+        self.injection["e4008_followup_complete"] = len(followups) == 2 and not any(f["stop"] for f in findings)
+        return stopped_by, findings, report
 
     def _recover(self, driver: RunnerDriver, stopped_by: str) -> list[dict[str, object]]:
         before = self._drain_findings(driver)
@@ -395,6 +630,8 @@ class SoakWorker:
 
     def _run_cycle(self, driver: RunnerDriver, spec: CycleSpec, stopped_by: str) -> tuple[str, list[dict[str, object]]]:
         ctype = spec.cycle_type
+        if ctype == "s":
+            return self._run_hotswap(driver, spec, stopped_by)
         restore_cmd = None
         if ctype == "g":
             fault_cmd = "server down" if spec.submode.startswith("down_") else "server error on"
@@ -421,9 +658,9 @@ class SoakWorker:
         if ctype in ("a", "h"):
             wait_any(driver, [("trip", "serial", RE_TRIP_START)], 60.0, "a_trip_start")
             if ctype == "h":
-                start = self._gps_elapsed(driver)
+                start = self._emu_time(driver)
                 deadline = time.monotonic() + 1800
-                while (elapsed := self._gps_elapsed(driver) - start) < spec.emu_offset_s:
+                while (elapsed := self._emu_time(driver) - start) < spec.emu_offset_s:
                     if self.stop_event.is_set() or time.monotonic() > deadline:
                         raise StepFailure("h_elapsed", "late-trip delay interrupted or timed out")
                     self._sleep(driver, min(0.5, max(0.001, (spec.emu_offset_s - elapsed) / self.args.fast_scale)))
@@ -511,6 +748,12 @@ class SoakWorker:
                             or os.getloadavg()[0] < self.args.start_load_limit):
                         break
                     time.sleep(5)
+                if self.args.objects_from:
+                    destination = Path(os.environ.get("EMU_BUILD_ROOT", ROOT / "build")).expanduser() / self.board / "objects"
+                    source = self.args.objects_from.resolve()
+                    if source != destination.resolve():
+                        shutil.copytree(source, destination, dirs_exist_ok=True)
+                    self._log("reused Arduino objects; normal per-board build validation remains enabled")
                 driver.start()
                 driver.wait_ready(1800.0)
                 wait_any(driver, [("setup", "serial", RE_SETUP)], 90.0, "initial_setup")
@@ -526,11 +769,15 @@ class SoakWorker:
                     self._log("stopping between cycles (.soak-stop requested)")
                     break
                 cseed = self.fixed_cycle_seed if self.fixed_cycle_seed is not None else worker_rng.randrange(0, 2**32)
-                spec = plan_cycle(cseed, self.weights, fast_scale=self.args.fast_scale)
+                spec = force_spec(plan_cycle(cseed, self.weights, fast_scale=self.args.fast_scale),
+                                  self.args, idx)
                 if self.args.keep_prev_image and self.sd_path.is_file():
                     snapshot_image(self.sd_path, self.prev_path)
+                self.trace.poll()
+                self.cycle_writes = []
                 t0 = time.monotonic()
                 self.observed_emu_offset_s = None
+                self.injection = {}
                 cycle_error = False
                 try:
                     stopped_by, findings = self._run_cycle(driver, spec, stopped_by)
@@ -543,6 +790,36 @@ class SoakWorker:
                     except Exception:
                         driver.stop()
                 fat_rep = fatcheck.check_image(self.sd_path)
+                sig = fatcheck.signature_782(self.sd_path)
+                next_findings = []
+                if (spec.cycle_type == "s" and not cycle_error and fat_rep.status != "damaged"
+                        and not any(f["stop"] for f in findings) and not getattr(self.args, "quick", False)):
+                    # Scan this event's recovery boot now, before appending its record.
+                    try:
+                        self._boot_from_stopped(driver, stopped_by)
+                        wait_any(driver, [("setup", "serial", RE_SETUP)], 90, "s_recovery_setup")
+                        wait_any(driver, [("ack", "server", RE_EVENTS_200)], 60, "s_recovery_ack")
+                        self._sleep(driver, 0.15)
+                        self._cmd(driver, "power cut hold")
+                        stopped_by = "cut_hold"
+                        next_findings = self._drain_findings(driver)
+                    except Exception as exc:
+                        driver.stop()
+                        next_findings = self._drain_findings(driver)
+                        next_findings.append(dict(source="driver", kind="harness_error", stop=True, line=str(exc)))
+                    after = fatcheck.check_image(self.sd_path)
+                    if after.status == "damaged" or fat_rep.status == "ok":
+                        fat_rep = after
+                    sig = fatcheck.signature_782(self.sd_path)
+                    findings += next_findings
+                    if not any(f["stop"] for f in findings):
+                        self.injection["recovery_boot"] = boot_observation(self.db_path, next_findings)
+                        if any(f["kind"] == "E4008" for f in findings):
+                            stopped_by, extra, rep = self._e4008_followups(driver, stopped_by)
+                            findings += extra
+                            if rep.status == "damaged" or fat_rep.status == "ok":
+                                fat_rep = rep
+                            sig = fatcheck.signature_782(self.sd_path)
                 elapsed = time.monotonic() - t0
                 stop_board = cycle_error or fat_rep.status == "damaged" or any(bool(f["stop"]) for f in findings)
                 rec = CycleRecord(
@@ -551,17 +828,16 @@ class SoakWorker:
                     len(fat_rep.lost_clusters), len(fat_rep.fat_diffs),
                     list(fat_rep.damaged), findings, round(elapsed, 2), stop_board,
                 )
-                rec.arm, rec.firmware, rec.run_id = self.args.arm, self.args.firmware, self.args.run_id
-                rec.event = "pmu_shutdown" if spec.cycle_type == "e" else "power_cut"
+                self._stamp_record(rec)
+                if spec.cycle_type == "e":
+                    rec.event = "pmu_shutdown"
                 if cycle_error:
                     rec.event = "harness_error"
-                rec.phase = spec.submode
-                rec.signature = fatcheck.signature_782(self.sd_path)
                 rec.fat_detail = list(fat_rep.damaged) + list(fat_rep.benign)
                 rec.observed_emu_offset_s = self.observed_emu_offset_s
                 # A recovery boot belongs to the injected event, not the next
                 # random cycle. Hold it stopped again for the next snapshot.
-                if not stop_board:
+                if not stop_board and spec.cycle_type != "s":  # type s runs its own recovery boot above
                     try:
                         recovery = self._recover(driver, stopped_by)
                     except Exception as exc:
@@ -585,11 +861,23 @@ class SoakWorker:
                 rec.stopped_board = stop_board
                 rec.elapsed_s = round(time.monotonic() - t0, 2)
                 self.records.append(rec)
-                if stop_board or any(f["kind"] in ("E4008", "E4011", "crash") for f in rec.firmware_findings):
+                rec.signature, rec.injection = sig, dict(self.injection)
+                if spec.cycle_type == "s":
+                    rec.injection.update(variant=spec.variant, requested_absent_s=spec.absent_s)
+                    rec.injection["fat_writes"] = fat_write_diff(self.prev_path, self.sd_path, fat_rep)
+                    if "wall_reseat_start" in self.injection and self.trace.size():
+                        self._collect_trace()
+                        rec.injection["card_trace"] = sdtrace.summarize_around(
+                            self.cycle_writes, float(self.injection["wall_reseat_start"]),
+                            float(self.injection["wall_reseat_end"]), sdtrace.reserved_sectors(self.prev_path))
+                    rec.next_boot_codes = sorted({f["kind"] for f in next_findings if f["kind"].startswith("E")})
+                reserved_hit = rec.injection.get("card_trace", {}).get("reserved_write_count", 0)
+                if (stop_board or sig["full_match"] or reserved_hit
+                        or any(f["kind"] in ("E4008", "E4011", "crash") for f in rec.firmware_findings)):
                     fdir = preserve_failure(self.state_dir, self.board, rec, fat_rep, driver.by_stream["serial"],
                                             self.prev_path if self.args.keep_prev_image else None,
                                             failure_root=self.args.failure_root, weights=self.weights,
-                                            resumed=self.args.resume)
+                                            resumed=self.args.resume, tracker_dir=self.args.tracker_dir)
                     rec.failure_dir = str(fdir)
                 self._append_record(rec)
                 if stop_board:
@@ -606,8 +894,9 @@ class SoakWorker:
             # Build failures precede a run log; retain the runner's output too.
             error_dir = self.args.failure_root or ROOT / "state" / "soak-failures"
             error_dir.mkdir(parents=True, exist_ok=True)
-            (error_dir / f"{self.args.run_id}-{self.board}-runner-tail.txt").write_text(
-                "\n".join(driver.untagged[-80:] + driver.by_stream["serial"][-80:]) + "\n", encoding="utf-8")
+            (error_dir / f"{self.args.run_id or self.board}-{self.board}-runner-tail.txt").write_text(
+                "\n".join(driver.untagged[-80:] + [f"[{s}] {t}" for s, t in driver.events[-80:]]) + "\n",
+                encoding="utf-8")
             raise
         finally:
             driver.stop()
@@ -700,10 +989,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run-id", default="")
     ap.add_argument("--max-wall-seconds", type=float, default=None,
                     help="Stop between cycles after this run's wall-time budget")
-    ap.add_argument("--stagger-start", action="store_true",
-                    help="Start one board at a time (Linux)")
+    ap.add_argument("--stagger-start", "--serial-builds", dest="stagger_start", action="store_true",
+                    help="Build and start boards one at a time (Linux)")
     ap.add_argument("--start-load-limit", type=float, default=23.0,
                     help="Maximum Linux load for staggered startup; 0 disables the load wait")
+    ap.add_argument("--force-phase", choices=("gpx_append", "upload_delete", "ack_write", "boot_mount", "shutdown_seal"),
+                    default=None, help="replay: pin every type-s cycle to this phase")
+    ap.add_argument("--force-variant", choices=("i", "ii", "iii", "iv", "v"), default=None,
+                    help="replay: pin every type-s cycle to this variant")
+    ap.add_argument("--force-offsets", type=lambda t: [float(x) for x in t.split(",") if x], default=None,
+                    help="replay: comma-separated emulated-second offsets used cycle by cycle")
+    ap.add_argument("--reseat-on-write", type=lambda t: [int(x) for x in t.split(",") if x], default=None,
+                    help="replay: comma-separated counts, used cycle by cycle; a variant v reseat comes right "
+                         "after that many card writes follow the phase trigger (needs the strace wrapper "
+                         "that writes sd-writes.tr)")
+    ap.add_argument("--quick", action="store_true",
+                    help="type s: skip the recovery boot and E4008 follow-ups (about twice as many cycles per hour; "
+                         "next_boot_codes stays empty). The next cycle's own boot still scans the card")
+    ap.add_argument("--objects-from", type=Path, default=None,
+                    help="Reuse a finished Arduino objects directory; each board still builds its own settings")
     args = ap.parse_args(argv)
     args.startup_lock = threading.Lock()
     args.deadline = time.monotonic() + args.max_wall_seconds if args.max_wall_seconds is not None else None
