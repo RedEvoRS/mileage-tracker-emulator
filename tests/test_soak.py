@@ -221,6 +221,14 @@ class SoakHelperTests(unittest.TestCase):
             self.assertEqual(rows[0]["event"], "sd_out_in")
             self.assertEqual(rows[0]["firmware"], "v1.07")
 
+    def test_default_weights_include_a_few_dozen_late_trip_cuts_per_300_cycles(self):
+        share = soak.DEFAULT_WEIGHTS["h"] / sum(soak.DEFAULT_WEIGHTS.values())
+        self.assertTrue(20 <= 300 * share <= 50, share)
+        late = [soak.plan_cycle(seed, soak.DEFAULT_WEIGHTS) for seed in range(300)]
+        late = [spec for spec in late if spec.cycle_type == "h"]
+        self.assertGreaterEqual(len(late), 15)
+        self.assertTrue(all(60 <= spec.emu_offset_s <= 1800 for spec in late))
+
     def test_parse_weights_and_plan_cycle_are_deterministic(self):
         weights = soak.parse_weights("a=10, c=20, g=5")
         self.assertEqual(weights["a"], 10.0)
