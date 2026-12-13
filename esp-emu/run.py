@@ -27,11 +27,14 @@ import urllib.request
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import card_swap
 import gdb_wifi
 import viewer_sim
 import web_ui
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
 DEFAULT_ROUTE = ROOT / "routes/quick_trip.route"
 FQBN = "esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashSize=8M,PSRAM=enabled"
 SSID, SSID_OFF, PASSWORD = "emu-wifi", "emu-wifi-off", "emu-wifi-pass"
@@ -48,7 +51,7 @@ BOARD_COMMANDS = frozenset({"usb", "boot", "battery", "battery-mv", "die", "air"
 # Terminal colour and cursor codes (CSI sequences), e.g. Werkzeug's coloured log lines (#24).
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 SERVER = """
-import json, os, sys
+import json, os, sys, time
 c = json.load(sys.stdin)
 os.environ.update(INGEST_AUTH_TOKEN=c['token'], DISPLAY_TZ=c.get('display_tz', 'UTC'), INGEST_DATA_ROOT=c['data'])
 sys.path.insert(0, c['app'])
@@ -61,9 +64,38 @@ if c.get('error_status'):
         if request.path != '/health':
             request.get_data(cache=False)
             return ('simulated server error', code)
+handler = None
+if c.get('upload_gate'):
+    from pathlib import Path
+    import time
+    from werkzeug.serving import WSGIRequestHandler
+
+    class PacedUploadReply(WSGIRequestHandler):
+        def end_headers(self):
+            if self.command == 'POST' and self.path == '/upload':
+                try:
+                    release = float(Path(c['upload_gate']).read_text())
+                except (FileNotFoundError, ValueError):
+                    release = 0
+                release = min(release, time.monotonic() + 12)
+                while time.monotonic() < release:
+                    self.send_header('X-Emulator-Wait', '1')
+                    self.flush_headers()
+                    time.sleep(min(0.2, max(0.0, release - time.monotonic())))
+            super().end_headers()
+
+    handler = PacedUploadReply
+delay_s = float(c.get('delay_seconds') or 0)
+if delay_s > 0:
+    from flask import request
+    @app.app.after_request
+    def _fault_delay(response):
+        if request.path == '/upload':
+            time.sleep(delay_s)
+        return response
 # Single-threaded so ingest's SIGALRM-bounded body drain runs on the main thread
 # (matching Gunicorn sync workers) and 401 replies do not reset large uploads.
-app.app.run(host='127.0.0.1', port=c['port'], debug=False, threaded=False, use_reloader=False)
+app.app.run(host='127.0.0.1', port=c['port'], debug=False, threaded=False, use_reloader=False, request_handler=handler)
 """
 
 
@@ -141,7 +173,12 @@ def tracker_version(tracker):
                 os.environ[name] = value
 
 
-def build(args, config):
+def build_root():
+    """Firmware build output; a Linux disk in WSL builds much faster."""
+    return Path(os.environ.get("EMU_BUILD_ROOT", ROOT / "build")).expanduser().resolve()
+
+
+def build(args, config, *, variant=None):
     tracker = args.tracker_dir
     source = tracker / "firmware/04_trip_logger"
     if not (source / "04_trip_logger.ino").is_file():
@@ -165,7 +202,9 @@ def build(args, config):
     if defines:  # Only hash when set, so boards without bench flags keep their cache.
         digest.update(b"defines\0" + " ".join(defines).encode("ascii"))
     key = digest.hexdigest()
-    folder = ROOT / "build" / args.board
+    folder = build_root() / args.board
+    if variant:
+        folder = folder / variant
     sketch, output = folder / "04_trip_logger", folder / "binaries"
     merged, elf = output / "04_trip_logger.ino.merged.bin", output / "04_trip_logger.ino.elf"
     cache = folder / "inputs.sha256"
@@ -479,11 +518,14 @@ def record_enrollment(config, state, data):
     return True
 
 
-def server_payload(config, data, app_dir, token_ok=True, error_status=0):
-    return dict(token=config["token"] if token_ok else WRONG_TOKEN,
-                data=str(data), port=config["port"], app=str(app_dir),
-                display_tz=config.get("display_tz", "UTC"),
-                error_status=int(error_status))
+def server_payload(config, data, app_dir, token_ok=True, error_status=0, delay_seconds=0.0):
+    payload = dict(token=config["token"] if token_ok else WRONG_TOKEN,
+                   data=str(data), port=config["port"], app=str(app_dir),
+                   display_tz=config.get("display_tz", "UTC"),
+                   error_status=int(error_status))
+    if delay_seconds:
+        payload["delay_seconds"] = float(delay_seconds)
+    return payload
 
 
 def gps_command(args, state, uart, cosim, gps_control, gps_state, *, start_utc=None):
@@ -532,7 +574,10 @@ class Controller:
 
     def __init__(self, *, sd_path, has_board, emu_running, emu_control, gps_control,
                  board_control, stop_server, start_server, power_cut,
-                 wifi_control=None, wifi_fallback_reason=None, usb_on=True, sd_inserted=True):
+                 power_cut_hold=None, power_resume=None, inspect_chip=None, select_firmware=None,
+                 wifi_control=None, wifi_fallback_reason=None, usb_on=True, sd_inserted=True,
+                 reseat_hold_ms=card_swap.RESEAT_HOLD_MS, card_guard=None, notify=print,
+                 sleep=time.sleep, clock=time.monotonic):
         self.sd_path = Path(sd_path)
         self.has_board = bool(has_board)
         self._emu_running = emu_running
@@ -542,10 +587,15 @@ class Controller:
         self._stop_server = stop_server
         self._start_server = start_server
         self._power_cut = power_cut
+        self._power_cut_hold = power_cut_hold
+        self._power_resume = power_resume
+        self._inspect_chip = inspect_chip
+        self._select_firmware = select_firmware
         self._wifi_control = wifi_control
         self._wifi_fallback_reason = wifi_fallback_reason
         self.usb_on = bool(usb_on)
         self.boot_held = False
+        self.cut_held = False
         self.sd_inserted = bool(sd_inserted)
         self.wifi_on = True
         if wifi_control is not None:
@@ -557,8 +607,16 @@ class Controller:
         self.server_up = True
         self.server_token_ok = True
         self.server_error = False
+        self.server_delay_s = 0.0
         self.gps_state = {"sky": "on", "antenna": "on", "ack": "on"}
         self.quit_requested = False
+        # Card swaps: `sd reseat` keeps the card out this many emulated ms (issue #39), and the
+        # guard puts sector 0 back if the card model zeroes it after an insertion.
+        self.reseat_hold_ms = int(reseat_hold_ms)
+        self.card_guard = card_guard or card_swap.BootSectorGuard(
+            self.sd_path, notify=lambda message: notify(message))
+        self._sleep = sleep
+        self._clock = clock
 
     def snapshot(self, *, board="", powered=True):
         return {
@@ -574,6 +632,7 @@ class Controller:
             "server_up": self.server_up,
             "server_token_ok": self.server_token_ok,
             "server_error": self.server_error,
+            "server_delay_s": self.server_delay_s,
             "gps_sky": self.gps_state["sky"],
             "gps_antenna": self.gps_state["antenna"],
             "gps_ack": self.gps_state["ack"],
@@ -585,14 +644,22 @@ class Controller:
             notes.append("token=wrong")
         if self.server_error:
             notes.append("error=503")
+        if self.server_delay_s > 0:
+            notes.append(f"delay={self.server_delay_s:g}s")
         return f" ({', '.join(notes)})" if notes else ""
+
+    def _start_server_with_state(self):
+        if self.server_delay_s > 0:
+            self._start_server(self.server_token_ok, 503 if self.server_error else 0, self.server_delay_s)
+        else:
+            self._start_server(self.server_token_ok, 503 if self.server_error else 0)
 
     def _restart_server(self):
         try:
             self._stop_server()
         finally:
             self.server_up = False
-        self._start_server(self.server_token_ok, 503 if self.server_error else 0)
+        self._start_server_with_state()
         self.server_up = True
 
     def execute(self, raw_line):
@@ -611,6 +678,24 @@ class Controller:
         # board_sim.py answers most commands with a bare "ok"; name the command (#25).
         return f"ok {command}" if reply == "ok" else reply
 
+    def _hold_card_out(self, hold_ms):
+        """Keep the ejected card out for `hold_ms` emulated ms, measured on the GPS model's clock.
+
+        Returns (emulated ms held, whether the hold was met). Gives up after a wall deadline
+        so a stalled clock cannot hang the console; the reply then says `hold_met: false`.
+        """
+        if hold_ms <= 0:
+            return 0, True
+        start = json.loads(self._gps_control("status")[3:])["elapsed_ms"]
+        deadline = self._clock() + max(2.0, hold_ms / 20.0)
+        held = 0
+        while held < hold_ms:
+            if self._clock() >= deadline:
+                return held, False
+            self._sleep(0.001)
+            held = json.loads(self._gps_control("status")[3:])["elapsed_ms"] - start
+        return held, True
+
     def _dispatch(self, words):
         head = words[0]
         if head == "quit":
@@ -622,8 +707,14 @@ class Controller:
             if len(words) != 1:
                 return "error usage: help"
             board_help = "; board: usb, power short|long, boot, battery, battery-mv, die, air, rtc" if self.has_board else ""
-            return ("ok commands: sd out|in, wifi off|on, server down|up|token wrong|right|error on|off, "
-                    f"gps sky on|off|weak|worst|urban, gps antenna|ack off|on, reset, power cut, quit{board_help}")
+            return ("ok commands: sd out|in|reseat [ms]|guard, wifi off|on, server down|up|token wrong|right|error on|off|delay <s|off>, "
+                    f"gps sky on|off|weak|worst|urban, gps antenna|ack off|on, gps status, reset, power cut [hold], power resume, quit{board_help}")
+        if head == "inspect" and self._inspect_chip and words[1:] in (["hold"], ["release"]):
+            return self._inspect_chip(words[1] == "hold")
+        if head == "firmware" and self._select_firmware and len(words) == 2:
+            if self._emu_running():
+                return "error select firmware while powered off"
+            return self._select_firmware(words[1])
         if head == "reset":
             if len(words) != 1:
                 return "error usage: reset"
@@ -640,15 +731,65 @@ class Controller:
                     return "error chip is powered off"
                 self._power_cut()
                 self.boot_held = False
+                self.cut_held = False
                 notes = (["sd=out"] if not self.sd_inserted else []) + (["wifi=off"] if not self.wifi_on else [])
                 suffix = f" ({', '.join(notes)})" if notes else ""
                 return f"ok power cut; rebooted{suffix}"
+            if words == ["power", "cut", "hold"]:
+                if self._power_cut_hold is None:
+                    return "error power cut hold is unavailable"
+                if not self._emu_running():
+                    return "error chip is powered off"
+                self._power_cut_hold()
+                self.boot_held = False
+                self.cut_held = True
+                return "ok power cut; held off"
+            if words == ["power", "resume"]:
+                if self._power_resume is None:
+                    return "error power resume is unavailable"
+                if self._emu_running():
+                    return "error chip is already running"
+                if not self.cut_held:
+                    return "error chip is not held off from power cut"
+                self._power_resume()
+                self.cut_held = False
+                self.boot_held = False
+                notes = (["sd=out"] if not self.sd_inserted else []) + (["wifi=off"] if not self.wifi_on else [])
+                suffix = f" ({', '.join(notes)})" if notes else ""
+                return f"ok power resumed{suffix}"
             if len(words) == 2 and words[1] in ("short", "long"):
                 if not self.has_board:
                     return "error power short/long require --board-sim"
                 return self._board_reply(words)
-            return "error usage: power cut" + (" | power short | power long" if self.has_board else "")
+            return ("error usage: power cut [hold] | power resume"
+                    + (" | power short | power long" if self.has_board else ""))
         if head == "sd":
+            if words[:2] == ["sd", "reseat"] and len(words) <= 3:
+                hold_ms = self.reseat_hold_ms
+                if len(words) == 3:
+                    if not words[2].isdigit() or int(words[2]) > 5000:
+                        return "error usage: sd reseat [hold emulated ms, 0-5000]"
+                    hold_ms = int(words[2])
+                if not self._emu_running():
+                    return "error chip is powered off"
+                if not self.sd_inserted:
+                    return "error card is already out"
+                before = json.loads(self._gps_control("status")[3:])["elapsed_ms"]
+                removed = self._dispatch(["sd", "out"])
+                if not removed.startswith("ok"):
+                    return removed
+                held_ms, hold_met = self._hold_card_out(hold_ms)
+                inserted = self._dispatch(["sd", "in"])
+                if not inserted.startswith("ok"):
+                    return inserted
+                after = json.loads(self._gps_control("status")[3:])["elapsed_ms"]
+                return "ok sd reseat " + json.dumps(dict(
+                    upper_bound_emu_s=(after - before) / 1000, hold_ms=hold_ms,
+                    held_emu_ms=held_ms, hold_met=hold_met))
+            if words == ["sd", "guard"]:
+                # Wait out the watch window, then report (and forget) what it found.
+                self.card_guard.wait()
+                return "ok sd guard " + json.dumps(dict(events=self.card_guard.drain()))
             if words == ["sd", "out"]:
                 if not self.sd_inserted:
                     return "ok sd already out"
@@ -668,12 +809,14 @@ class Controller:
                     return "ok sd in (card will be present at next boot)"
                 # ESP-EMU runs with cwd=state and its control channel splits on
                 # whitespace with no quoting, so send the bare file name (#22).
+                self.card_guard.arm()  # reference copy of sector 0, taken before the new card exists
                 reply = self._emu_control(f"sd insert {self.sd_path.name},cs=47")
                 if not reply.startswith("ok"):
+                    self.card_guard.stop()
                     return f"error {reply or 'no reply from ESP-EMU'}"
                 self.sd_inserted = True
                 return "ok sd in (firmware remounts on reboot)"
-            return "error usage: sd out | sd in"
+            return "error usage: sd out | sd in | sd reseat [ms] | sd guard"
         if head == "wifi":
             if len(words) == 2 and words[1] in ("off", "on"):
                 want_on = words[1] == "on"
@@ -713,7 +856,7 @@ class Controller:
             if words == ["server", "up"]:
                 if self.server_up:
                     return "ok server already up"
-                self._start_server(self.server_token_ok, 503 if self.server_error else 0)
+                self._start_server_with_state()
                 self.server_up = True
                 return f"ok server up{self._server_note()}"
             if len(words) == 3 and words[1] == "token" and words[2] in ("wrong", "right"):
@@ -735,8 +878,32 @@ class Controller:
                     note = "HTTP 503 on uploads/events" if want_err else "normal responses"
                     return f"ok server error {words[2]} ({note}; server restarted)"
                 return f"ok server error {words[2]} (server is down; applies on server up)"
-            return "error usage: server down | server up | server token wrong|right | server error on|off"
+            if len(words) == 3 and words[1] == "delay":
+                if words[2] == "off":
+                    want_delay = 0.0
+                else:
+                    try:
+                        want_delay = float(words[2])
+                    except ValueError:
+                        return "error server delay must be 0..30 seconds (or 'off')"
+                    if not math.isfinite(want_delay) or not 0.0 <= want_delay <= 30.0:
+                        return "error server delay must be 0..30 seconds (or 'off')"
+                label = "off" if want_delay == 0.0 else f"{want_delay:g}s"
+                if self.server_delay_s == want_delay:
+                    return f"ok server delay already {label}"
+                self.server_delay_s = want_delay
+                if self.server_up:
+                    self._restart_server()
+                    note = f"/upload replies delayed {want_delay:g}s" if want_delay > 0 else "normal responses"
+                    return f"ok server delay {label} ({note}; server restarted)"
+                return f"ok server delay {label} (server is down; applies on server up)"
+            return "error usage: server down | server up | server token wrong|right | server error on|off | server delay <seconds|off>"
         if head == "gps":
+            if words == ["gps", "status"]:
+                if not self._emu_running():
+                    return "error chip is powered off"
+                reply = self._gps_control("status")
+                return reply if reply.startswith("ok") else f"error {reply or 'no reply from GPS'}"
             if len(words) == 3 and ((words[1] == "sky" and words[2] in ("on", "off", "weak", "worst", "urban"))
                                     or (words[1] in ("antenna", "ack") and words[2] in ("on", "off"))):
                 kind, state = words[1], words[2]
@@ -750,7 +917,7 @@ class Controller:
                     return f"ok gps {kind} {state}"
                 self.gps_state[kind] = state
                 return f"ok gps {kind} {state} (saved for next boot)"
-            return "error usage: gps sky on|off|weak|worst|urban | gps antenna|ack off|on"
+            return "error usage: gps sky on|off|weak|worst|urban | gps antenna|ack off|on | gps status"
         if head in BOARD_COMMANDS:
             if not self.has_board:
                 return f"error {head} requires --board-sim"
@@ -828,12 +995,16 @@ def run(args, state, config, merged, elf, lock_fd=None):
     def clear_running():
         marker.unlink(missing_ok=True)
 
-    def start_server(token_ok=True, error_status=0):
+    def start_server(token_ok=True, error_status=0, delay_seconds=0.0):
         nonlocal server
         proc = session.start("server", [str(args.server_python), "-B", "-u", "-c", SERVER],
                              stdin=subprocess.PIPE, cwd=str(ROOT))
-        json.dump(server_payload(config, data, args.tracker_dir / "server/mileage-ingest",
-                                 token_ok=token_ok, error_status=error_status), proc.stdin)
+        payload = server_payload(config, data, args.tracker_dir / "server/mileage-ingest",
+                                 token_ok=token_ok, error_status=error_status,
+                                 delay_seconds=delay_seconds)
+        if args.pace_upload_reply:
+            payload["upload_gate"] = str(state / "upload-release.at")
+        json.dump(payload, proc.stdin)
         proc.stdin.close()
         try:
             wait_health(proc, config["port"])
@@ -850,8 +1021,34 @@ def run(args, state, config, merged, elf, lock_fd=None):
         old, server = server, None
         session.stop_process(old)
 
+    inspection_held = False
+
+    def inspect_chip(hold):
+        # SD writes reach the backing file synchronously. Waiting for the
+        # kernel stop gives the checker a stable view without another reset.
+        nonlocal inspection_held
+        if emu is None:
+            return "error chip is powered off"
+        if hold != inspection_held:
+            emu.send_signal(signal.SIGSTOP if hold else signal.SIGCONT)
+            os.waitid(os.P_PID, emu.pid, os.WSTOPPED if hold else os.WCONTINUED)
+            inspection_held = hold
+        return "ok"
+
+    def select_firmware(name):
+        nonlocal elf
+        banks = getattr(args, "firmware_banks", {})
+        if name not in banks:
+            return "error unknown firmware bank"
+        image, selected_elf = banks[name]
+        install_firmware(image, flash)
+        elf = selected_elf
+        return "ok " + name
+
     def stop_chip():
         nonlocal emu, gps, wifi_hook
+        if inspection_held:
+            inspect_chip(False)
         old_hook, old_emu, old_gps = wifi_hook, emu, gps
         wifi_hook = emu = gps = None
         emu_clean = False
@@ -902,14 +1099,20 @@ def run(args, state, config, merged, elf, lock_fd=None):
             raise RuntimeError("GDB WiFi hook is not running")
         return wifi_hook.set_wifi_on(want_on)
 
-    def do_power_cut():
-        nonlocal emu, gps
+    def do_power_cut_hold():
         stop_chip()
         if board:
             reply = send_command(board_control, "power cut")
             if not reply.startswith("ok"):
                 raise RuntimeError(f"board power cut failed: {reply}")
+
+    def do_power_resume():
+        nonlocal emu, gps
         emu, gps = boot()
+
+    def do_power_cut():
+        do_power_cut_hold()
+        do_power_resume()
 
     controller = Controller(
         sd_path=sd, has_board=args.board_sim,
@@ -919,9 +1122,14 @@ def run(args, state, config, merged, elf, lock_fd=None):
         board_control=lambda cmd: send_command(board_control, cmd),
         stop_server=stop_server, start_server=start_server,
         power_cut=do_power_cut,
+        power_cut_hold=do_power_cut_hold,
+        power_resume=do_power_resume,
+        inspect_chip=inspect_chip, select_firmware=select_firmware,
         wifi_control=set_wifi_live if wifi_symbols is not None else None,
         wifi_fallback_reason=wifi_fallback_reason,
         usb_on=saved_usb_state(state / "board.json") if args.board_sim else True,
+        reseat_hold_ms=args.reseat_hold_ms,
+        notify=lambda message: print(message, flush=True),
         sd_inserted=not getattr(args, "no_sd", False),
     )
     web_server = None
@@ -992,7 +1200,7 @@ def run(args, state, config, merged, elf, lock_fd=None):
             subprocess.run([sys.executable, str(ROOT / "esp-emu/mkfat32.py"), "create",
                             str(sd), "--size-mib", "256"], check=True)
         data.mkdir(exist_ok=True)
-        previous = set(data.rglob("*.gpx"))
+        previous = set(data.rglob("*.gpx")) if args.until_upload else set()
         start = time.monotonic()
         start_server()
         print(f"Local ingest ready: http://{address(config['port'])}; tz: {display_tz}; trips: {data}", flush=True)
@@ -1018,7 +1226,7 @@ def run(args, state, config, merged, elf, lock_fd=None):
                 session.events.put(("input", line.strip()))
 
         threading.Thread(target=keyboard, daemon=True).start()
-        print("Commands: sd out|in, wifi off|on, server down|up|token|error, gps sky|antenna|ack, "
+        print("Commands: sd out|in, wifi off|on, server down|up|token|error|delay, gps sky|antenna|ack|status, "
               "reset, power cut, help, quit" + (", or board commands." if board else "."), flush=True)
         while True:
             try:
@@ -1052,11 +1260,14 @@ def run(args, state, config, merged, elf, lock_fd=None):
                         event = None
                     if event == "power_off" and emu:
                         controller.boot_held = False
+                        controller.cut_held = False
                         stop_chip()
+                        session.write("runner", "Chip stopped (PMU power-off).")
                         push_web_state()
                         poll_web_route()
                     elif event == "power_on" and emu is None:
                         controller.boot_held = False
+                        controller.cut_held = False
                         emu, gps = boot()
                         push_web_state()
                         poll_web_route()
@@ -1086,12 +1297,13 @@ def run(args, state, config, merged, elf, lock_fd=None):
                 next_enrollment_check = now_mono + 1
                 if record_enrollment(config, state, data):
                     session.write("runner", "Diagnostics snapshot accepted; the next build drops the enrollment settings.")
-            complete = [p for p in set(data.rglob("*.gpx")) - previous if p.with_suffix(".json").is_file()]
-            if args.until_upload and complete and enrolled(data):
-                uploaded_at = uploaded_at or now_mono
-                if now_mono - uploaded_at > 3:
-                    session.write("runner", f"Uploaded {complete[-1].name} and JSON; diagnostics snapshot accepted.")
-                    break
+            if args.until_upload:
+                complete = [p for p in set(data.rglob("*.gpx")) - previous if p.with_suffix(".json").is_file()]
+                if complete and enrolled(data):
+                    uploaded_at = uploaded_at or now_mono
+                    if now_mono - uploaded_at > 3:
+                        session.write("runner", f"Uploaded {complete[-1].name} and JSON; diagnostics snapshot accepted.")
+                        break
             if args.timeout and now_mono - start > args.timeout:
                 raise RuntimeError("Run timeout reached before quit/upload completion")
     finally:
@@ -1125,9 +1337,15 @@ def main():
     parser.add_argument("--gdb-wifi", action="store_true",
                         help="Enable immediate same-boot wifi off/on via ESP-EMU --gdb "
                              "(its debugger port listens on all interfaces; see README)")
+    parser.add_argument("--reseat-hold-ms", type=int, default=card_swap.RESEAT_HOLD_MS, metavar="MS",
+                        help="Emulated ms `sd reseat` keeps the card out (0 = back-to-back; default %(default)s)")
     parser.add_argument("--define", action="append", default=[], metavar="NAME[=NUMBER]",
                         help="Add a compile-time define, such as a firmware bench flag "
                              "(WATCHDOG_BENCH_STARTUP_HANG); repeatable")
+    parser.add_argument("--pace-upload-reply", action="store_true",
+                        help="pace local GPX response headers until the board-specific test deadline")
+    parser.add_argument("--reset-bench", action="store_true",
+                        help="Prepare normal, startup-hang and loop-hang banks for reset replay")
     parser.add_argument("--web", nargs="?", const=0, default=None, type=int, metavar="PORT",
                         help="Serve local web control page on 127.0.0.1 (PORT 0 or omitted picks a free port)")
     parser.add_argument("--viewer", nargs="?", const=0, default=None, type=int, metavar="PORT",
@@ -1189,7 +1407,7 @@ def main():
             acquire_board_lock(lock)
         except BlockingIOError:
             parser.error("This board is already running (or an earlier helper is still exiting); choose another --board")
-        if state.is_symlink() or (ROOT / "build" / args.board).is_symlink():
+        if state.is_symlink() or (build_root() / args.board).is_symlink():
             parser.error("State/build board folders must not be symlinks")
         if args.fresh and state.exists():
             if not args.yes and input(f"Delete saved flash, SD, token, trips and logs for {args.board}? [y/N] ").lower() != "y":
@@ -1229,6 +1447,14 @@ def main():
         gps_module = runpy.run_path(str(ROOT / "esp-emu/gps_sim.py"))
         args.gps_library = gps_module["build_library"](args.tools_python)
         merged, elf = build(args, config)
+        if args.reset_bench:
+            if args.define:
+                parser.error("--reset-bench requires a normal base image")
+            args.firmware_banks = {"normal": (merged, elf)}
+            for name, flag in (("startup", "WATCHDOG_BENCH_STARTUP_HANG"), ("loop", "WATCHDOG_BENCH_HANG")):
+                bench = argparse.Namespace(**vars(args))
+                bench.define = [flag]
+                args.firmware_banks[name] = build(bench, config, variant=name)
         run(args, state, config, merged, elf, lock_fd=lock.fileno())
     return 0
 
