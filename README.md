@@ -402,6 +402,20 @@ as the console, so typed and clicked changes stay in sync:
   `runner`, `gps`, `server`, `board`) with auto-scroll that pauses when you
   scroll up, recent command replies, and a command bar.
 
+### Regular and debug modes
+
+The same web page shows either firmware display mode. In **regular mode**, the
+OLED shows the normal status display:
+
+![Emulator web page in regular mode, showing the trip OLED, board buttons, switches and route progress](docs/screenshots/regular-mode.png)
+
+In **debug mode**, the OLED shows detailed GPS, power and system readings:
+
+![Emulator web page in debug mode, showing diagnostic readings on the OLED alongside the same controls](docs/screenshots/debug-mode.png)
+
+To switch modes, select **Latch BOOT**, click **POWER short**, then clear
+**Latch BOOT**. Repeat the sequence to switch back.
+
 After **Quit & save** (or Ctrl+C in the terminal) the page shows "Stopped" and
 disables its controls; the log and its filters stay readable until you close
 the tab.
