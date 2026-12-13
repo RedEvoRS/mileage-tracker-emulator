@@ -564,7 +564,7 @@ class Controller:
     def __init__(self, *, sd_path, has_board, emu_running, emu_control, gps_control,
                  board_control, stop_server, start_server, power_cut,
                  power_cut_hold=None, power_resume=None, inspect_chip=None, select_firmware=None,
-                 wifi_control=None, wifi_fallback_reason=None, usb_on=True,
+                 wifi_control=None, wifi_fallback_reason=None, usb_on=True, sd_inserted=True,
                  reseat_hold_ms=card_swap.RESEAT_HOLD_MS, card_guard=None, notify=print,
                  sleep=time.sleep, clock=time.monotonic):
         self.sd_path = Path(sd_path)
@@ -585,7 +585,7 @@ class Controller:
         self.usb_on = bool(usb_on)
         self.boot_held = False
         self.cut_held = False
-        self.sd_inserted = True
+        self.sd_inserted = bool(sd_inserted)
         self.wifi_on = True
         if wifi_control is not None:
             self.wifi_note = "applies now via GDB hook (--gdb-wifi)"
@@ -687,7 +687,7 @@ class Controller:
                 return "error usage: help"
             board_help = "; board: usb, power short|long, boot, battery, battery-mv, die, air, rtc" if self.has_board else ""
             return ("ok commands: sd out|in|reseat [ms]|guard, wifi off|on, server down|up|token wrong|right|error on|off, "
-                    f"gps sky|antenna|ack off|on, reset, power cut [hold], power resume, quit{board_help}")
+                    f"gps sky on|off|weak|worst, gps antenna|ack off|on, gps status, reset, power cut [hold], power resume, quit{board_help}")
         if head == "inspect" and self._inspect_chip and words[1:] in (["hold"], ["release"]):
             return self._inspect_chip(words[1] == "hold")
         if head == "firmware" and self._select_firmware and len(words) == 2:
@@ -863,7 +863,8 @@ class Controller:
                 if not self._emu_running():
                     return "error chip is powered off"
                 return self._gps_control("status")
-            if len(words) == 3 and words[1] in ("sky", "antenna", "ack") and words[2] in ("on", "off"):
+            if len(words) == 3 and ((words[1] == "sky" and words[2] in ("on", "off", "weak", "worst"))
+                                    or (words[1] in ("antenna", "ack") and words[2] in ("on", "off"))):
                 kind, state = words[1], words[2]
                 if self._emu_running():
                     reply = self._gps_control(f"{kind} {state}")
@@ -875,7 +876,7 @@ class Controller:
                     return f"ok gps {kind} {state}"
                 self.gps_state[kind] = state
                 return f"ok gps {kind} {state} (saved for next boot)"
-            return "error usage: gps status | sky|antenna|ack off|on"
+            return "error usage: gps status | gps sky on|off|weak|worst | gps antenna|ack off|on"
         if head in BOARD_COMMANDS:
             if not self.has_board:
                 return f"error {head} requires --board-sim"
@@ -1087,6 +1088,7 @@ def run(args, state, config, merged, elf, lock_fd=None):
         usb_on=saved_usb_state(state / "board.json") if args.board_sim else True,
         reseat_hold_ms=args.reseat_hold_ms,
         notify=lambda message: print(message, flush=True),
+        sd_inserted=not getattr(args, "no_sd", False),
     )
     web_server = None
     route_schedule = None
@@ -1289,6 +1291,7 @@ def main():
     parser.add_argument("--tools-python", type=Path, default=os.environ.get("EMU_TOOLS_PYTHON"),
                         help="Python venv with ziglang when no system C++ compiler is installed")
     parser.add_argument("--board-sim", action="store_true", help="Use board_sim.py instead of fixed board.json")
+    parser.add_argument("--no-sd", action="store_true", help="Start with no microSD card inserted (internal flash only)")
     parser.add_argument("--gdb-wifi", action="store_true",
                         help="Enable immediate same-boot wifi off/on via ESP-EMU --gdb "
                              "(its debugger port listens on all interfaces; see README)")

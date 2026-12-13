@@ -107,8 +107,12 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(model.settings["ack"], 0)
         gps.apply_command(model, "SKY ON", (500, BASE))
         self.assertTrue(model.settings["sky"])
-        self.assertEqual(model.apply.call_count, 5)
-        for bad in ("", "sky", "sky maybe", "power off", "ack nak", "sky on extra"):
+        gps.apply_command(model, "sky weak", (520, BASE))
+        self.assertEqual(model.settings["sky"], 2)
+        gps.apply_command(model, "SKY WORST", (540, BASE))
+        self.assertEqual(model.settings["sky"], 3)
+        self.assertEqual(model.apply.call_count, 7)
+        for bad in ("", "sky", "sky maybe", "power off", "ack nak", "sky on extra", "antenna weak"):
             with self.assertRaises(ValueError):
                 gps.apply_command(model, bad, (600, BASE))
 
@@ -242,6 +246,16 @@ class BridgeTests(unittest.TestCase):
         recovered = self.drain(5050, 9000)
         self.assertIn(ubx(5, 1, b"\x06\x8a"), recovered)
         self.assertIn(b",A,", recovered)
+        t = 9000
+        for mode in ("weak", "worst"):
+            gps.apply_command(self.model, f"sky {mode}", (t, BASE + t))
+            degraded = self.drain(t + 25, t + 4000)
+            self.assertIn(b",A,", degraded)
+            self.assertIn(b"\xb5\x62\x01\x07", degraded)
+            t += 4000
+        self.model.settings["sky"] = 99
+        with self.assertRaisesRegex(RuntimeError, "Invalid GPS sky mode"):
+            self.model.apply(t, BASE + t)
 
 
 class ShutdownTests(unittest.TestCase):

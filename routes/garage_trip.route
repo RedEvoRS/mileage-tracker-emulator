@@ -1,0 +1,5 @@
+# Synthetic 800 m (~0.50 mi) drive ending at a stop; parked fixes continue indefinitely.
+origin 45 -93 260
+
+park 15
+drive 0 800m 30

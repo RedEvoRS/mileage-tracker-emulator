@@ -64,8 +64,14 @@ Route files are plain UTF-8 text (LF or CRLF). Blank lines and `#` comments
 - **RF, GSV, and UBX-MON-RF (`0A 38`):** Empty-payload `MON-RF` polls return a
   single 24-byte RF block (`28`-byte payload) whose antenna status, power, and
   AGC agree with `GSV` C/N0 levels:
-  - `antennaConnected=true, skyVisible=true`: `antStatus=OK (2)`,
+  - `antennaConnected=true, skyVisible=true, skyQuality=Clear`: `antStatus=OK (2)`,
     `antPower=ON (1)`, AGC ~29%, 17 satellites heard / 13 strong (>=30 dB-Hz).
+  - `antennaConnected=true, skyVisible=true, skyQuality=Weak|Worst`: valid 3D fix
+    under concrete multipath (`antStatus=OK (2)`, AGC ~18% / ~23%, attenuated `GSV`
+    C/N0, 5 / 7 SVs), correlated AR(1) position walk, elevated fluctuating
+    `hAcc`/`sAcc` and parked speed jitter (seeded PRNG). `Weak` fails the firmware's
+    in-trip trust gate on most epochs; `Worst` passes a fraction with occasional
+    speeds above 2 mph.
   - `antennaConnected=true, skyVisible=false`: fix lost (`RMC` status `V`,
     `NAV-PVT` `fixType=0`), sentences continue, `antStatus=OK (2)`, AGC ~14%
     (indoor/garage — healthy to `GpsAntenna`).
@@ -103,9 +109,9 @@ stays parked indefinitely. To repeat a route, use another `--board` or
 
 `gps_sim.py` exposes `GpsModel.settings` through an optional loopback control
 socket (`--control 127.0.0.1:<port>`) accepting newline-delimited
-`sky|antenna|ack on|off` commands (`ok` / `error <reason>`), plus matching
-`--sky`, `--antenna` and `--ack` startup flags so settings survive reboots
-within a runner session.
+`sky on|off|weak|worst` and `antenna|ack on|off` commands (`ok` / `error <reason>`),
+plus matching `--sky`, `--antenna` and `--ack` startup flags so settings survive
+reboots within a runner session.
 
 To run Python bridge tests after a runner has built a native library:
 

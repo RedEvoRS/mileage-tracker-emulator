@@ -1,0 +1,51 @@
+name = "charge_hot"
+description = "Charge guard hot limits and hysteresis on board air, PMU die (with -9 C offset), and either-sensor combination (E2004)."
+route = "routes/parked.route"
+board_sim = true
+timeout = 390
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = '"event":"charging","on":true', stream = "board" },
+  { wait = 'Charge guard: die 30\.0 C \(battery ~21 C, board air 25\.0 C\), charging on\.' },
+  { wait = 'Setup complete\. Logging trips\.' },
+
+  # Board air hot pause (46 C), hysteresis hold (40 C), resume (37 C)
+  { do = "air 46" },
+  { wait = '"event":"charging","on":false', stream = "board" },
+  { wait = 'Charging paused: board air too hot \(die 30\.0 C, battery ~21 C, board air 46\.0 C\)' },
+  { do = "air 40" },
+  { wait = 'Parked GPS continues:', stream = "gps", count = 2 },
+  { do = "air 37" },
+  { wait = '"event":"charging","on":true', stream = "board" },
+  { wait = 'Charging resumed \(die 30\.0 C, battery ~21 C, board air 37\.0 C\)' },
+
+  # PMU die hot pause (die 55 C -> est 46 C), hysteresis hold (die 49 C -> est 40 C), resume (die 46 C -> est 37 C)
+  { do = "air 25" },
+  { do = "die 55" },
+  { wait = '"event":"charging","on":false', stream = "board" },
+  { wait = 'Charging paused: die estimate too hot \(die 55\.0 C, battery ~46 C, board air 25\.0 C\)' },
+  { do = "die 49" },
+  { wait = 'Parked GPS continues:', stream = "gps", count = 2 },
+  { do = "die 46" },
+  { wait = '"event":"charging","on":true', stream = "board" },
+  { wait = 'Charging resumed \(die 46\.0 C, battery ~37 C, board air 25\.0 C\)' },
+
+  # Either sensor pauses (die normal, air hot); resumes only when both return in range
+  { do = "die 30" },
+  { do = "air 46" },
+  { wait = '"event":"charging","on":false', stream = "board" },
+  { wait = 'Charging paused: board air too hot \(die 30\.0 C, battery ~21 C, board air 46\.0 C\)' },
+  { do = "die 55" },
+  { do = "air 30" },
+  { wait = 'Parked GPS continues:', stream = "gps", count = 2 },
+  { do = "die 30" },
+  { wait = '"event":"charging","on":true', stream = "board" },
+  { wait = 'Charging resumed \(die 30\.0 C, battery ~21 C, board air 30\.0 C\)' },
+
+  { wait = 'Parked GPS continues:', stream = "gps", count = 3, timeout = 90 },
+  # Wait for the recovery to reach the server; a fixed wait can quit before the upload
+  { check = "events", within = 90, raised = [2004], cleared = [2004], no_active = true },
+  { do = "quit" },
+  { check = "events", snapshot_accepted = true, raised = [2004], cleared = [2004], no_active = true, absent = [2005, 2006, 2008] },
+]

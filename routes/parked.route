@@ -1,0 +1,4 @@
+# Stationary route for non-driving checks; parked fixes continue indefinitely.
+origin 45 -93 260
+
+park 1

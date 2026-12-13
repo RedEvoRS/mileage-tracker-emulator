@@ -1,0 +1,24 @@
+name = "cut_trip_sd"
+description = "Power cut mid-drive on microSD repairs the open GPX in place on reboot (E4010, backend=sd), uploads once, and preserves points up to the cut."
+route = "routes/cut_trip.route"
+board_sim = true
+timeout = 240
+forbid_serial = ["Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = 'Trip storage: microSD' },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { sleep = 3.0 },
+  { do = "power cut" },
+  { wait = 'GPS stopped:.*world UTC=', stream = "gps", capture_utc = "cut" },
+  { wait = 'PMU power-on source 0x[0-9A-Fa-f]+, power-off source 0x00\.' },
+  { wait = 'fsck: repaired /trips/t\d+\.gpx' },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 90 },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server", count = 2, timeout = 90 },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.08, end_ref = "cut", end_max_lag_seconds = 5.0 },
+  { check = "events", snapshot_accepted = true, raised = [4010], absent = [4007], no_active = true, match = [{ code = 4010, transition = "notice", context = { backend = "sd" } }] },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]

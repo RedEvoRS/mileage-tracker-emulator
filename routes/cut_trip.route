@@ -1,0 +1,6 @@
+# Mid-drive power cut: park for setup, drive ~43 s at 25 mph, then stay parked.
+origin 45 -93 260
+
+park 15
+drive 0 420m 25
+park 1

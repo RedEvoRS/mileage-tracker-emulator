@@ -782,6 +782,118 @@ void testExampleRouteThroughTinyGps(const std::string& path, double minDurSec, d
     assert(totalRelErr < 0.01);
 }
 
+void testDegradedSkyModes() {
+    GpsRoute route;
+    std::string err;
+    assert(GpsRoute::parse("origin 45 -93 260\npark 1000\n", route, err));
+
+    struct Stats {
+        int epochs = 0, valid = 0, inTripPass = 0, armPass = 0, over2Mph = 0, passOver2Mph = 0;
+        uint32_t minHacc = UINT32_MAX, maxHacc = 0, minSacc = UINT32_MAX, maxSacc = 0;
+        double maxDriftM = 0.0, maxSpdMps = 0.0;
+        std::vector<uint8_t> raw;
+    };
+    auto measure = [&](GpsSkyQuality quality) -> Stats {
+        GpsReceiver rx;
+        rx.setRoute(&route, kBaseUtcMs);
+        GpsSettings s;
+        s.timeToFixMs = 1000;
+        s.skyQuality = quality;
+        rx.apply(s, {0, kBaseUtcMs});
+        const auto vs = sketchValset();
+        const auto pollRf = buildUbx(0x0A, 0x38, {});
+        rx.fromFirmware(vs.data(), vs.size(), {300, kBaseUtcMs + 300});
+
+        StreamVerifier sv;
+        TinyGPSPlus gps;
+        TinyGPSCustom rmcStatus(gps, "GNRMC", 2);
+        DebugGsv debugGsv;
+        DebugRf lastRf;
+        GpsAntenna antenna;
+        Stats st;
+        uint8_t buf[512];
+        const auto origin = route.at(0);
+
+        for (uint64_t ms = 1000; ms <= 901000; ms += 100) {
+            if (ms == 30000 || ms == 60000) rx.fromFirmware(pollRf.data(), pollRf.size(), {ms, kBaseUtcMs + int64_t(ms)});
+            g_testMillis = uint32_t(ms);
+            size_t prevNmea = sv.nmeaLines.size(), prevUbx = sv.ubxPackets.size();
+            for (;;) {
+                const size_t n = rx.toFirmware(buf, sizeof(buf), {ms, kBaseUtcMs + int64_t(ms)});
+                if (n == 0) break;
+                if (ms <= 15000) st.raw.insert(st.raw.end(), buf, buf + n);
+                sv.feed(buf, n);
+            }
+            for (size_t i = prevNmea; i < sv.nmeaLines.size(); ++i) {
+                for (char c : sv.nmeaLines[i]) {
+                    debugGsv.encode(c);
+                    if (gps.encode(c)) debugGsv.update(g_testMillis);
+                }
+                debugGsv.encode('\r'); debugGsv.encode('\n');
+                if (gps.encode('\r')) debugGsv.update(g_testMillis);
+                if (gps.encode('\n')) debugGsv.update(g_testMillis);
+                if (rmcStatus.isUpdated() && rmcStatus.value()[0] == 'A' && gps.location.isValid()) {
+                    const double d = TinyGPSPlus::distanceBetween(origin.latDeg, origin.lonDeg,
+                                                                  gps.location.lat(), gps.location.lng());
+                    if (d > st.maxDriftM) st.maxDriftM = d;
+                }
+            }
+            for (size_t i = prevUbx; i < sv.ubxPackets.size(); ++i) {
+                const auto& pkt = sv.ubxPackets[i];
+                if (pkt.cls == 0x0A && pkt.id == 0x38) {
+                    assert(parseDebugMonRf(pkt.payload.data(), pkt.payload.size(), lastRf));
+                    assert(lastRf.valid && lastRf.antenna == 2 && lastRf.agcPct <= 50);
+                    antenna.update(g_testMillis, lastRf.valid, lastRf.agcPct, debugGsv.signal(g_testMillis));
+                    assert(antenna.observed() && !antenna.active());
+                } else if (pkt.cls == 0x01 && pkt.id == 0x07 && pkt.payload.size() == 92) {
+                    if (ms < 3000) continue;
+                    ++st.epochs;
+                    if (pkt.payload[20] == 3 && (pkt.payload[21] & 1)) {
+                        ++st.valid;
+                        const uint32_t hAcc = readLe32(pkt.payload.data() + 40);
+                        const uint32_t sAcc = readLe32(pkt.payload.data() + 68);
+                        const double spd = int32_t(readLe32(pkt.payload.data() + 60)) * 1e-3;
+                        if (hAcc < st.minHacc) st.minHacc = hAcc;
+                        if (hAcc > st.maxHacc) st.maxHacc = hAcc;
+                        if (sAcc < st.minSacc) st.minSacc = sAcc;
+                        if (sAcc > st.maxSacc) st.maxSacc = sAcc;
+                        if (spd > st.maxSpdMps) st.maxSpdMps = spd;
+                        const bool inTrip = hAcc <= 10000U && sAcc <= 1000U;
+                        const bool arm = hAcc <= 5000U && sAcc <= 500U;
+                        if (inTrip) ++st.inTripPass;
+                        if (arm) ++st.armPass;
+                        if (spd > 0.894) ++st.over2Mph;
+                        if (inTrip && spd > 0.894) ++st.passOver2Mph;
+                    }
+                }
+            }
+        }
+        assert(sv.clean() && gps.failedChecksum() == 0);
+        return st;
+    };
+
+    const Stats weak1 = measure(GpsSkyQuality::Weak);
+    const Stats weak2 = measure(GpsSkyQuality::Weak);
+    assert(weak1.raw == weak2.raw && !weak1.raw.empty()); // deterministic seeded PRNG
+    assert(weak1.epochs >= 890 && weak1.valid == weak1.epochs);
+    assert(weak1.maxDriftM >= 4.0 && weak1.maxDriftM <= 30.0);
+    assert(weak1.maxHacc > weak1.minHacc + 8000U); // hAcc large and varies
+    assert(weak1.maxSacc > 1500U && weak1.maxSpdMps > 0.9);
+    const double weakPassFrac = double(weak1.inTripPass) / double(weak1.valid);
+    assert(weakPassFrac < 0.20); // typical: most fixes fail the in-trip gate
+
+    const Stats worst = measure(GpsSkyQuality::Worst);
+    assert(worst.epochs >= 890 && worst.valid == worst.epochs);
+    assert(worst.maxDriftM >= 5.0 && worst.maxDriftM <= 35.0);
+    const double worstPassFrac = double(worst.inTripPass) / double(worst.valid);
+    assert(worstPassFrac > weakPassFrac && worstPassFrac >= 0.15 && worstPassFrac <= 0.65);
+    assert(worst.passOver2Mph > 0); // worst plausible: some passing fixes exceed 2 mph
+    std::printf("PASS: degraded sky modes (weak: pass=%.1f%% arm=%.1f%% pass>2mph=%d/%d maxDrift=%.1fm; "
+                "worst: pass=%.1f%% arm=%.1f%% pass>2mph=%d/%d maxDrift=%.1fm)\n",
+                weakPassFrac * 100.0, 100.0 * weak1.armPass / weak1.valid, weak1.passOver2Mph, weak1.valid, weak1.maxDriftM,
+                worstPassFrac * 100.0, 100.0 * worst.armPass / worst.valid, worst.passOver2Mph, worst.valid, worst.maxDriftM);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -792,6 +904,7 @@ int main(int argc, char** argv) {
     testNavPvtConsistencyAndDeterminism();
     testMonRfSkyVisibleAndAntennaCheck();
     testPacingPowerOffAndMidDriveReboot();
+    testDegradedSkyModes();
     testExampleRouteThroughTinyGps(routeDir + "/town_drive.route", 900.0, 1050.0);
     testExampleRouteThroughTinyGps(routeDir + "/short_hop.route", 100.0, 160.0);
     std::puts("ALL GPS RECEIVER TESTS PASSED");
