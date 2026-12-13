@@ -708,7 +708,7 @@ class Controller:
                 return "error usage: help"
             board_help = "; board: usb, power short|long, boot, battery, battery-mv, die, air, rtc" if self.has_board else ""
             return ("ok commands: sd out|in|reseat [ms]|guard, wifi off|on, server down|up|token wrong|right|error on|off|delay <s|off>, "
-                    f"gps sky on|off|weak|worst, gps antenna|ack off|on, gps status, reset, power cut [hold], power resume, quit{board_help}")
+                    f"gps sky on|off|weak|worst|urban, gps antenna|ack off|on, gps status, reset, power cut [hold], power resume, quit{board_help}")
         if head == "inspect" and self._inspect_chip and words[1:] in (["hold"], ["release"]):
             return self._inspect_chip(words[1] == "hold")
         if head == "firmware" and self._select_firmware and len(words) == 2:
@@ -904,7 +904,7 @@ class Controller:
                     return "error chip is powered off"
                 reply = self._gps_control("status")
                 return reply if reply.startswith("ok") else f"error {reply or 'no reply from GPS'}"
-            if len(words) == 3 and ((words[1] == "sky" and words[2] in ("on", "off", "weak", "worst"))
+            if len(words) == 3 and ((words[1] == "sky" and words[2] in ("on", "off", "weak", "worst", "urban"))
                                     or (words[1] in ("antenna", "ack") and words[2] in ("on", "off"))):
                 kind, state = words[1], words[2]
                 if self._emu_running():
@@ -917,7 +917,7 @@ class Controller:
                     return f"ok gps {kind} {state}"
                 self.gps_state[kind] = state
                 return f"ok gps {kind} {state} (saved for next boot)"
-            return "error usage: gps sky on|off|weak|worst | gps antenna|ack off|on | gps status"
+            return "error usage: gps sky on|off|weak|worst|urban | gps antenna|ack off|on | gps status"
         if head in BOARD_COMMANDS:
             if not self.has_board:
                 return f"error {head} requires --board-sim"

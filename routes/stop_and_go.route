@@ -1,0 +1,10 @@
+# Synthetic stop-and-go drive: 800 m leg 1 (~66 s), 60 s stop (under 5 min cooldown),
+# 800 m leg 2 (~66 s), then parked. Total moving distance = 1,600 m (~0.994 mi).
+# Whole-degree origin only; no real coordinates.
+origin 45 -93 260
+
+park 20
+drive 0 800m 30
+park 60
+drive 0 800m 30
+park 1

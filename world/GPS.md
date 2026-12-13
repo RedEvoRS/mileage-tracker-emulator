@@ -109,7 +109,7 @@ stays parked indefinitely. To repeat a route, use another `--board` or
 
 `gps_sim.py` exposes `GpsModel.settings` through an optional loopback control
 socket (`--control 127.0.0.1:<port>`) accepting newline-delimited
-`sky on|off|weak|worst` and `antenna|ack on|off` commands (`ok` / `error <reason>`),
+`sky on|off|weak|worst|urban` and `antenna|ack on|off` commands (`ok` / `error <reason>`),
 plus matching `--sky`, `--antenna` and `--ack` startup flags so settings survive
 reboots within a runner session.
 
@@ -131,3 +131,19 @@ On Windows, set `EMU_TOOLS_PYTHON` to a Windows Python with `ziglang` for that
 command; a WSL `.so` cannot be loaded by Windows Python. The C++ model tests
 remain `bash tests/run_gps_tests.sh`. In WSL, if TinyGPSPlus is installed in
 Windows Arduino's library folder, set `TINYGPS_DIR` to its WSL path first.
+
+## Usable degraded sky and parked wander
+
+`gps sky urban` keeps valid fixes with seeded, mildly correlated position
+noise (each axis bounded to 4 m), horizontal accuracy 6-9 m and speed
+accuracy 0.6-0.9 m/s. It represents usable driving accuracy that cannot
+start a trip under the tracker's stricter gate. The 15-minute C++ driving
+sample gives 100% in-trip passes and 0% start passes (898 fixes); these
+bounds are model choices, not measurements from a real receiver.
+
+For the existing 15-minute parked sample, in-trip-trusted positions reach
+11.78 m (`weak`) / 12.87 m (`worst`) from the true parked origin. The largest
+distance between any two trusted positions is 17.39 / 20.42 m, respectively.
+The tests measure both values so an anchor chosen from a noisy fix can be
+assessed too. This seeded sample does not bound real multipath: a sustained
+position jump or a falsely optimistic accuracy report can exceed it.

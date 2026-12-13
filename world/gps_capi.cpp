@@ -38,11 +38,12 @@ GPS_API int gps_apply(Model* model, int powered, int antenna, int sky, int ack,
                       uint32_t fixMs, uint64_t monoMs, int64_t utcMs) noexcept {
     return guarded(model, [&] {
         if (ack < 0 || ack > 2) throw std::runtime_error("Invalid GPS ACK mode");
-        if (sky < 0 || sky > 3) throw std::runtime_error("Invalid GPS sky mode");
+        if (sky < 0 || sky > 4) throw std::runtime_error("Invalid GPS sky mode");
         emu::GpsSettings settings;
         settings.powered = powered; settings.antennaConnected = antenna;
         settings.skyVisible = sky != 0;
         settings.skyQuality = sky == 2 ? emu::GpsSkyQuality::Weak
+                            : sky == 4 ? emu::GpsSkyQuality::Urban
                             : sky == 3 ? emu::GpsSkyQuality::Worst
                             : emu::GpsSkyQuality::Clear;
         settings.ackMode = static_cast<emu::GpsAckMode>(ack); settings.timeToFixMs = fixMs;
