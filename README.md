@@ -464,7 +464,7 @@ Meditation` / `Backtrace:`).
   deleting (`b`), acknowledging diagnostics (`c`), early in boot (`d`), during
   clean idle power-off (`e`), racing USB return or a cut against shutdown (`f`),
   and during/after an ingest outage (`g`).
-  Type `h` cuts 1-30 emulated minutes into a trip, sampled logarithmically,
+  Type `h` (about 1 cycle in 10 by default) cuts 1-30 emulated minutes into a trip, sampled logarithmically,
   including targets just before/after 1 Hz point commits. `gps status` verifies
   elapsed emulated time rather than assuming a fixed acceleration rate. At
   normal 1 Hz logging, 30 minutes does not reach the 8 MiB GPX size split.
