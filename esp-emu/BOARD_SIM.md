@@ -80,6 +80,7 @@ connection. These unauthenticated sockets are intended for a local runner.
 | `battery <percent>` | Set 0..100 percent; crossing configured warning levels latches IRQs |
 | `battery-mv <mV>` | Set battery voltage, 2500..4500 mV; independent of percent |
 | `die <C>` | Set PMU die temperature, -40..125 C |
+| `die fail` / `die ok` | Read the die temperature as raw 0 (385.7 C, an unready ADC), which the firmware treats as unreadable / restore the `die <C>` value |
 | `air <C>` | Set BME280 temperature, -40..85 C |
 | `air fail` / `air ok` | NACK BME280 transactions / restore normal reads |
 | `rtc lose-backup` | Set the clock's voltage-low flag |
