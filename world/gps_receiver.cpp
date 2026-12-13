@@ -604,6 +604,8 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
                             cno = int(clampRound(sv.baseCno - 12.0 + 2.0 * randSigned(), 16, 34));
                         else if (settings_.skyQuality == GpsSkyQuality::Weak && sv.baseCno >= 35)
                             cno = int(clampRound(sv.baseCno - 18.0 + 2.0 * randSigned(), 14, 29));
+                        else if (settings_.skyQuality == GpsSkyQuality::Urban)
+                            cno = int(clampRound(sv.baseCno - 6.0 + 2.0 * randSigned(), 15, 46));
                     } else if (!settings_.antennaConnected && sv.baseCno >= 33) {
                         cno = int(clampRound(14.0 + (int(sv.baseCno) - 33) / 2.0 + randSigned(), 13, 20));
                     } else if (settings_.antennaConnected && sv.baseCno >= 35) {

@@ -791,6 +791,7 @@ void testDegradedSkyModes() {
         int epochs = 0, valid = 0, inTripPass = 0, armPass = 0, over2Mph = 0, passOver2Mph = 0;
         uint32_t minHacc = UINT32_MAX, maxHacc = 0, minSacc = UINT32_MAX, maxSacc = 0;
         double maxDriftM = 0.0, maxSpdMps = 0.0, trustedDriftM = 0.0, trustedSpanM = 0.0;
+        int rfHeard = -1;
         double maxPositionErrorM = 0.0;
         std::vector<std::pair<double, double>> trustedPositions;
         std::vector<uint8_t> raw;
@@ -849,6 +850,7 @@ void testDegradedSkyModes() {
                     assert(lastRf.valid && lastRf.antenna == 2 && lastRf.agcPct <= 50);
                     antenna.update(g_testMillis, lastRf.valid, lastRf.agcPct, debugGsv.signal(g_testMillis));
                     assert(antenna.observed() && !antenna.active());
+                    st.rfHeard = debugGsv.signal(g_testMillis).heard;
                 } else if (pkt.cls == 0x01 && pkt.id == 0x07 && pkt.payload.size() == 92) {
                     if (ms < 3000) continue;
                     ++st.epochs;
@@ -911,6 +913,7 @@ void testDegradedSkyModes() {
     assert(urban.inTripPass == urban.valid && urban.armPass == 0);
     assert(urban.minHacc >= 6000 && urban.maxHacc <= 9000);
     assert(urban.minSacc >= 600 && urban.maxSacc <= 900);
+    assert(urban.rfHeard >= 8); // GSV reports C/N0, so the firmware's satellite count isn't zero
     assert(urban.passOver2Mph >= 890 && urban.maxPositionErrorM > 0.2 && urban.maxPositionErrorM < 6.0);
     std::printf("PASS: urban driving 15 min: in-trip=100%% start=0%% (%d fixes)\n", urban.valid);
     const Stats worst = measure(GpsSkyQuality::Worst);
