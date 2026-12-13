@@ -234,7 +234,10 @@ class RouteAndGpsStatusTests(unittest.TestCase):
         t.join(timeout=2)
         for peer in list(peers):
             peer.close()
-        self.assertEqual(json.loads(replies[0][3:]), {"elapsed_ms": 25000, "duration_ms": 48000, "distance_m": 300.0})
+        self.assertEqual(json.loads(replies[0][3:]), {
+            "elapsed_ms": 25000, "duration_ms": 48000, "distance_m": 300.0,
+            "world_utc": gps_sim.utc_text(world.utc_ns),
+        })
 
     def test_session_close_unblocks_pending_web_command(self):
         with tempfile.TemporaryDirectory() as tmp:

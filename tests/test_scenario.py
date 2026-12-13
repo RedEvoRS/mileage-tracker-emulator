@@ -124,6 +124,8 @@ for raw in sys.stdin:
     elif cmd == "power cut":
         emit("gps", "GPS stopped: sent=100 B; world UTC=2026-12-10T10:01:02.000+00:00")
         emit("control", "ok power cut; rebooted")
+    elif cmd == "gps status":
+        emit("control", 'ok {"elapsed_ms":60000,"duration_ms":120000,"distance_m":500.0,"world_utc":"2026-12-10T10:00:30.000+00:00"}')
     elif cmd:
         emit("control", f"ok {cmd}")
 log.close()
@@ -254,7 +256,11 @@ class ValidationAndSelectionTests(unittest.TestCase):
 
         bad_cases = [
             ("unknown_ref", 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\nend_ref="missing"\n', "not captured"),
+            ("unknown_crosses_ref", 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\ncrosses_ref="missing"\n', "not captured"),
             ("lag_no_ref", 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\nend_max_lag_seconds=5\n', "require 'end_ref'"),
+            ("trip_idx_only", 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\ntrip_index=1\n', "requires 'end_ref'"),
+            ("bad_gap_zero", 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\nmax_point_gap_seconds=0\n', "must be > 0"),
+            ("quit_capture", 'name="a"\ndescription="d"\n[[step]]\ndo="quit"\ncapture_utc="q"\n', "cannot be used"),
             ("bad_ref_name", 'name="a"\ndescription="d"\n[[step]]\nwait="x"\ncapture_utc="Bad Ref"\n', "ref name"),
             ("empty_match", 'name="a"\ndescription="d"\n[[step]]\ncheck="events"\nmatch=[]\n', "non-empty list"),
             ("match_no_crit", 'name="a"\ndescription="d"\n[[step]]\ncheck="events"\nmatch=[{code=4010}]\n', "transition.*context"),
@@ -358,6 +364,54 @@ class CheckFixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(scenario.StepFailure, "differs from cut"):
             scenario.check_trips(cut_state, {"end_ref": "cut", "end_max_lead_seconds": 0.5}, "lead-end",
                                  captured_utc={"cut": scenario._parse_iso_utc("2026-12-10T10:00:58+00:00")})
+
+        gap_state = self.state.parent / "scn-gap"
+        gpx_big_gap = (b'<gpx xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>'
+                       b'<trkpt><time>2026-12-10T10:00:00Z</time></trkpt>'
+                       b'<trkpt><time>2026-12-10T10:00:06Z</time></trkpt>'
+                       b'</trkseg></trk></gpx>')
+        gpx_tight = (b'<gpx xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>'
+                     b'<trkpt><time>2026-12-10T10:10:00Z</time></trkpt>'
+                     b'<trkpt><time>2026-12-10T10:10:01Z</time></trkpt>'
+                     b'<trkpt><time>2026-12-10T10:10:03Z</time></trkpt>'
+                     b'</trkseg></trk></gpx>')
+        write_trip_pair(gap_state, "2026-12", "2026-12-10T10-00-00Z", distance_miles=1.0,
+                        gpx_bytes=gpx_big_gap, start_time="2026-12-10T10:00:00+00:00")
+        write_trip_pair(gap_state, "2026-12", "2026-12-10T10-10-00Z", distance_miles=0.5,
+                        gpx_bytes=gpx_tight, start_time="2026-12-10T10:10:00+00:00")
+        mid_ref = {"up": scenario._parse_iso_utc("2026-12-10T10:10:01.500+00:00")}
+        scenario.check_trips(gap_state, {"count": 2, "trip_index": 1, "max_point_gap_seconds": 2.0,
+                                         "crosses_ref": "up"}, "ok-gap", captured_utc=mid_ref)
+        with self.assertRaisesRegex(scenario.StepFailure, "trackpoint gap 2.00s exceeds max 1.5s"):
+            scenario.check_trips(gap_state, {"trip_index": 1, "max_point_gap_seconds": 1.5}, "tight-gap")
+        with self.assertRaisesRegex(scenario.StepFailure, "trackpoint gap 6.00s exceeds max 3s"):
+            scenario.check_trips(gap_state, {"max_point_gap_seconds": 3.0}, "all-gap")
+        with self.assertRaisesRegex(scenario.StepFailure, "trip_index 2 out of range"):
+            scenario.check_trips(gap_state, {"trip_index": 2, "max_point_gap_seconds": 3.0}, "oob-gap")
+        with self.assertRaisesRegex(scenario.StepFailure, "do not cross up"):
+            scenario.check_trips(gap_state, {"trip_index": 0, "crosses_ref": "up"}, "wrong-trip-cross", captured_utc=mid_ref)
+        one_pt_state = self.state.parent / "scn-onept"
+        write_trip_pair(one_pt_state, "2026-12", "2026-12-10T10-00-00Z", distance_miles=0.0,
+                        gpx_bytes=b'<gpx><trk><trkseg><trkpt><time>2026-12-10T10:00:00Z</time></trkpt></trkseg></trk></gpx>')
+        with self.assertRaisesRegex(scenario.StepFailure, "fewer than 2 timed trackpoints"):
+            scenario.check_trips(one_pt_state, {"max_point_gap_seconds": 5.0}, "one-pt")
+
+    def test_point_gap_rejects_empty_malformed_and_nonincreasing_times(self):
+        state = self.state.parent / "scn-gap-invalid"
+        with self.assertRaisesRegex(scenario.StepFailure, "found none"):
+            scenario.check_trips(state, {"max_point_gap_seconds": 3.0}, "empty")
+        for stamps, expected in [
+            (["2026-12-10T10:00:01Z", "2026-12-10T10:00:00Z"], "strictly increasing"),
+            (["2026-12-10T10:00:00Z", "2026-12-10T10:00:00Z"], "strictly increasing"),
+            (["invalid", "2026-12-10T10:00:00Z"], "cannot parse GPX times"),
+        ]:
+            with self.subTest(stamps=stamps):
+                gpx = ("<gpx><trk><trkseg>" + "".join(
+                    f"<trkpt><time>{stamp}</time></trkpt>" for stamp in stamps
+                ) + "</trkseg></trk></gpx>").encode()
+                write_trip_pair(state, "2026-12", "2026-12-10T10-00-00Z", distance_miles=0.1, gpx_bytes=gpx)
+                with self.assertRaisesRegex(scenario.StepFailure, expected):
+                    scenario.check_trips(state, {"max_point_gap_seconds": 3.0}, "invalid")
 
     def test_viewer_parsing_and_evaluation_fixtures(self):
         vsim = scenario.viewer_sim
@@ -570,6 +624,43 @@ class FakeRunnerEngineTests(unittest.TestCase):
                         end_time="2026-12-10T10:01:00+00:00")
         res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner)
         self.assertEqual(res.status, "PASS", scenario.format_result(res))
+
+    def test_do_capture_utc_flows_to_crosses_ref_and_gap_check(self):
+        sc = self.write_sc("do_capture_case", (
+            'name="do_capture_case"\ndescription="Capture UTC from do"\ntimeout=10\n'
+            '[[step]]\nwait="Setup complete"\ntimeout=5\n'
+            '[[step]]\ndo="gps status"\ncapture_utc="up"\n'
+            '[[step]]\ndo="quit"\n'
+            '[[step]]\ncheck="trips"\ncount=1\ntrip_index=0\ncrosses_ref="up"\nmax_point_gap_seconds=2.0\n'
+        ))
+        gpx = (b'<gpx xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>'
+               b'<trkpt><time>2026-12-10T10:00:00Z</time></trkpt>'
+               b'<trkpt><time>2026-12-10T10:00:02Z</time></trkpt>'
+               b'<trkpt><time>2026-12-10T10:00:31Z</time></trkpt>'
+               b'</trkseg></trk></gpx>')
+        write_trip_pair(self.root / "state/scn-do_capture_case", "2026-12", "2026-12-10T10-00-00Z",
+                        distance_miles=0.2, gpx_bytes=gpx, start_time="2026-12-10T10:00:00+00:00")
+        res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner)
+        self.assertEqual(res.status, "FAIL")
+        self.assertIn("trackpoint gap 29.00s exceeds max 2s", res.failure.expected)
+
+        gpx_ok = (b'<gpx xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>'
+                  + b''.join(f'<trkpt><time>2026-12-10T10:00:{s:02d}Z</time></trkpt>'.encode() for s in range(0, 45))
+                  + b'</trkseg></trk></gpx>')
+        write_trip_pair(self.root / "state/scn-do_capture_case", "2026-12", "2026-12-10T10-00-00Z",
+                        distance_miles=0.2, gpx_bytes=gpx_ok, start_time="2026-12-10T10:00:00+00:00")
+        res2 = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner)
+        self.assertEqual(res2.status, "PASS", scenario.format_result(res2))
+
+    def test_do_capture_utc_requires_timestamp_in_reply(self):
+        sc = self.write_sc("missing_do_utc", (
+            'name="missing_do_utc"\ndescription="Missing control UTC"\ntimeout=10\n'
+            '[[step]]\nwait="Setup complete"\ntimeout=5\n'
+            '[[step]]\ndo="sd out"\ncapture_utc="cut"\n'
+        ))
+        res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner)
+        self.assertEqual(res.status, "FAIL")
+        self.assertIn("no ISO-8601 UTC timestamp in control reply", res.failure.expected)
 
     def test_events_within_polls_until_the_clear_is_uploaded(self):
         sc = self.write_sc("poll_case", (

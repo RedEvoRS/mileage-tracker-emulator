@@ -51,7 +51,7 @@ BOARD_COMMANDS = frozenset({"usb", "boot", "battery", "battery-mv", "die", "air"
 # Terminal colour and cursor codes (CSI sequences), e.g. Werkzeug's coloured log lines (#24).
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 SERVER = """
-import json, os, sys
+import json, os, sys, time
 c = json.load(sys.stdin)
 os.environ.update(INGEST_AUTH_TOKEN=c['token'], DISPLAY_TZ=c.get('display_tz', 'UTC'), INGEST_DATA_ROOT=c['data'])
 sys.path.insert(0, c['app'])
@@ -85,6 +85,14 @@ if c.get('upload_gate'):
             super().end_headers()
 
     handler = PacedUploadReply
+delay_s = float(c.get('delay_seconds') or 0)
+if delay_s > 0:
+    from flask import request
+    @app.app.after_request
+    def _fault_delay(response):
+        if request.path == '/upload':
+            time.sleep(delay_s)
+        return response
 # Single-threaded so ingest's SIGALRM-bounded body drain runs on the main thread
 # (matching Gunicorn sync workers) and 401 replies do not reset large uploads.
 app.app.run(host='127.0.0.1', port=c['port'], debug=False, threaded=False, use_reloader=False, request_handler=handler)
@@ -510,11 +518,14 @@ def record_enrollment(config, state, data):
     return True
 
 
-def server_payload(config, data, app_dir, token_ok=True, error_status=0):
-    return dict(token=config["token"] if token_ok else WRONG_TOKEN,
-                data=str(data), port=config["port"], app=str(app_dir),
-                display_tz=config.get("display_tz", "UTC"),
-                error_status=int(error_status))
+def server_payload(config, data, app_dir, token_ok=True, error_status=0, delay_seconds=0.0):
+    payload = dict(token=config["token"] if token_ok else WRONG_TOKEN,
+                   data=str(data), port=config["port"], app=str(app_dir),
+                   display_tz=config.get("display_tz", "UTC"),
+                   error_status=int(error_status))
+    if delay_seconds:
+        payload["delay_seconds"] = float(delay_seconds)
+    return payload
 
 
 def gps_command(args, state, uart, cosim, gps_control, gps_state, *, start_utc=None):
@@ -596,6 +607,7 @@ class Controller:
         self.server_up = True
         self.server_token_ok = True
         self.server_error = False
+        self.server_delay_s = 0.0
         self.gps_state = {"sky": "on", "antenna": "on", "ack": "on"}
         self.quit_requested = False
         # Card swaps: `sd reseat` keeps the card out this many emulated ms (issue #39), and the
@@ -620,6 +632,7 @@ class Controller:
             "server_up": self.server_up,
             "server_token_ok": self.server_token_ok,
             "server_error": self.server_error,
+            "server_delay_s": self.server_delay_s,
             "gps_sky": self.gps_state["sky"],
             "gps_antenna": self.gps_state["antenna"],
             "gps_ack": self.gps_state["ack"],
@@ -631,14 +644,22 @@ class Controller:
             notes.append("token=wrong")
         if self.server_error:
             notes.append("error=503")
+        if self.server_delay_s > 0:
+            notes.append(f"delay={self.server_delay_s:g}s")
         return f" ({', '.join(notes)})" if notes else ""
+
+    def _start_server_with_state(self):
+        if self.server_delay_s > 0:
+            self._start_server(self.server_token_ok, 503 if self.server_error else 0, self.server_delay_s)
+        else:
+            self._start_server(self.server_token_ok, 503 if self.server_error else 0)
 
     def _restart_server(self):
         try:
             self._stop_server()
         finally:
             self.server_up = False
-        self._start_server(self.server_token_ok, 503 if self.server_error else 0)
+        self._start_server_with_state()
         self.server_up = True
 
     def execute(self, raw_line):
@@ -686,7 +707,7 @@ class Controller:
             if len(words) != 1:
                 return "error usage: help"
             board_help = "; board: usb, power short|long, boot, battery, battery-mv, die, air, rtc" if self.has_board else ""
-            return ("ok commands: sd out|in|reseat [ms]|guard, wifi off|on, server down|up|token wrong|right|error on|off, "
+            return ("ok commands: sd out|in|reseat [ms]|guard, wifi off|on, server down|up|token wrong|right|error on|off|delay <s|off>, "
                     f"gps sky on|off|weak|worst, gps antenna|ack off|on, gps status, reset, power cut [hold], power resume, quit{board_help}")
         if head == "inspect" and self._inspect_chip and words[1:] in (["hold"], ["release"]):
             return self._inspect_chip(words[1] == "hold")
@@ -835,7 +856,7 @@ class Controller:
             if words == ["server", "up"]:
                 if self.server_up:
                     return "ok server already up"
-                self._start_server(self.server_token_ok, 503 if self.server_error else 0)
+                self._start_server_with_state()
                 self.server_up = True
                 return f"ok server up{self._server_note()}"
             if len(words) == 3 and words[1] == "token" and words[2] in ("wrong", "right"):
@@ -857,12 +878,32 @@ class Controller:
                     note = "HTTP 503 on uploads/events" if want_err else "normal responses"
                     return f"ok server error {words[2]} ({note}; server restarted)"
                 return f"ok server error {words[2]} (server is down; applies on server up)"
-            return "error usage: server down | server up | server token wrong|right | server error on|off"
+            if len(words) == 3 and words[1] == "delay":
+                if words[2] == "off":
+                    want_delay = 0.0
+                else:
+                    try:
+                        want_delay = float(words[2])
+                    except ValueError:
+                        return "error server delay must be 0..30 seconds (or 'off')"
+                    if not math.isfinite(want_delay) or not 0.0 <= want_delay <= 30.0:
+                        return "error server delay must be 0..30 seconds (or 'off')"
+                label = "off" if want_delay == 0.0 else f"{want_delay:g}s"
+                if self.server_delay_s == want_delay:
+                    return f"ok server delay already {label}"
+                self.server_delay_s = want_delay
+                if self.server_up:
+                    self._restart_server()
+                    note = f"/upload replies delayed {want_delay:g}s" if want_delay > 0 else "normal responses"
+                    return f"ok server delay {label} ({note}; server restarted)"
+                return f"ok server delay {label} (server is down; applies on server up)"
+            return "error usage: server down | server up | server token wrong|right | server error on|off | server delay <seconds|off>"
         if head == "gps":
             if words == ["gps", "status"]:
                 if not self._emu_running():
                     return "error chip is powered off"
-                return self._gps_control("status")
+                reply = self._gps_control("status")
+                return reply if reply.startswith("ok") else f"error {reply or 'no reply from GPS'}"
             if len(words) == 3 and ((words[1] == "sky" and words[2] in ("on", "off", "weak", "worst"))
                                     or (words[1] in ("antenna", "ack") and words[2] in ("on", "off"))):
                 kind, state = words[1], words[2]
@@ -876,7 +917,7 @@ class Controller:
                     return f"ok gps {kind} {state}"
                 self.gps_state[kind] = state
                 return f"ok gps {kind} {state} (saved for next boot)"
-            return "error usage: gps status | gps sky on|off|weak|worst | gps antenna|ack off|on"
+            return "error usage: gps sky on|off|weak|worst | gps antenna|ack off|on | gps status"
         if head in BOARD_COMMANDS:
             if not self.has_board:
                 return f"error {head} requires --board-sim"
@@ -954,12 +995,13 @@ def run(args, state, config, merged, elf, lock_fd=None):
     def clear_running():
         marker.unlink(missing_ok=True)
 
-    def start_server(token_ok=True, error_status=0):
+    def start_server(token_ok=True, error_status=0, delay_seconds=0.0):
         nonlocal server
         proc = session.start("server", [str(args.server_python), "-B", "-u", "-c", SERVER],
                              stdin=subprocess.PIPE, cwd=str(ROOT))
         payload = server_payload(config, data, args.tracker_dir / "server/mileage-ingest",
-                                 token_ok=token_ok, error_status=error_status)
+                                 token_ok=token_ok, error_status=error_status,
+                                 delay_seconds=delay_seconds)
         if args.pace_upload_reply:
             payload["upload_gate"] = str(state / "upload-release.at")
         json.dump(payload, proc.stdin)
@@ -1184,7 +1226,7 @@ def run(args, state, config, merged, elf, lock_fd=None):
                 session.events.put(("input", line.strip()))
 
         threading.Thread(target=keyboard, daemon=True).start()
-        print("Commands: sd out|in, wifi off|on, server down|up|token|error, gps sky|antenna|ack, "
+        print("Commands: sd out|in, wifi off|on, server down|up|token|error|delay, gps sky|antenna|ack|status, "
               "reset, power cut, help, quit" + (", or board commands." if board else "."), flush=True)
         while True:
             try:
