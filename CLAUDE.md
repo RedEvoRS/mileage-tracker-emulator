@@ -65,6 +65,12 @@ file names no issue numbers on purpose. File every finding as its own issue.
   real time. `sim_time_ns` restarts at 0 after an in-process reboot, so clients
   must re-anchor their timers.
 - ESP-EMU's network gateway `10.0.2.1` reaches the host's 127.0.0.1.
+- An I2C co-simulation part that registers after the firmware has set up its I2C
+  pins is accepted but gets no transactions. `board_sim.py` pulses EN once right
+  after registering so every part is attached before the firmware starts; the
+  board process must start before ESP-EMU (see `esp-emu/BOARD_SIM.md`).
+- The control port's `sd eject` rejects the slot or CS argument its own help lists;
+  only plain `sd eject` works. Fine for this one-card board.
 - A card swapped while the firmware is between a write command and its data block
   makes the new, uninitialised card write 512 zero bytes to sector 0 of the image.
   The firmware never asked for it. `sd reseat` holds the card out for a short

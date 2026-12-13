@@ -46,7 +46,8 @@ CYCLE_LABELS = {
     "d": "early_boot", "e": "clean_power_off", "f": "shutdown_race", "g": "server_outage",
     "h": "late_trip_append", "s": "sd_out_in",
 }
-DEFAULT_WEIGHTS = {"a": 22.0, "b": 18.0, "c": 24.0, "d": 20.0, "e": 2.0, "f": 10.0, "g": 8.0}
+# About 1 cycle in 10 is a late-trip cut (h), so mid-trip cluster allocations get hit too.
+DEFAULT_WEIGHTS = {"a": 22.0, "b": 18.0, "c": 24.0, "d": 20.0, "e": 2.0, "f": 10.0, "g": 8.0, "h": 12.0}
 DEFAULT_START_UTC = "2026-01-01T00:00:00Z"
 ZERO_BLOCK = b"\x00" * (1024 * 1024)
 FAILURE_LOCK = threading.Lock()
