@@ -59,6 +59,9 @@ class AXP2101(Regfile):
         self.percent = 85
         self.battery_mv = 4050
         self.die_c = 30.0
+        # True reads the die temperature as raw 0 (385.7 C), what a cold-start ADC returns;
+        # the firmware treats it as unreadable. Like `air fail`, it survives power cuts.
+        self.die_fail = False
         self.off_source = 0  # register 0x21 after the next power-on; kept while off
         self.powered = True
         self.power_on()
@@ -112,7 +115,7 @@ class AXP2101(Regfile):
         self.regs[0xA4] = self.percent
         readings = {0x34: self.battery_mv, 0x38: 5000 if self.usb else 0,
                     0x3A: 5000 if self.usb else self.battery_mv,
-                    0x3C: round(7274 - (self.die_c - 22) * 20)}
+                    0x3C: 0 if self.die_fail else round(7274 - (self.die_c - 22) * 20)}
         for reg, raw in readings.items():
             self.regs[reg:reg + 2] = int(raw).to_bytes(2, "big")
 
@@ -331,6 +334,8 @@ class Board:
             self.rtc.vl = True
         elif command == "air" and value in ("fail", "ok"):
             self.air.fail = value == "fail"
+        elif command == "die" and value in ("fail", "ok"):
+            self.pmu.die_fail = value == "fail"
         elif command in ("battery", "battery-mv", "die", "air"):
             number = float(value)
             bounds = {"battery": (0, 100), "battery-mv": (2500, 4500),

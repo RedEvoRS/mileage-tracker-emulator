@@ -178,6 +178,17 @@ class SensorTests(unittest.TestCase):
         board.command("air ok")
         self.assertFalse(board.air.fail)
 
+    def test_die_fail_reads_raw_zero_and_survives_a_power_cut(self):
+        board = sim.Board()
+        board.command("die 12")
+        board.command("die fail")
+        self.assertEqual(read(board.pmu, 0x3C, 2), b"\x00\x00")  # 22 + 7274 / 20 = 385.7 C: implausible
+        board.command("power cut")
+        self.assertEqual(read(board.pmu, 0x3C, 2), b"\x00\x00")
+        board.command("die ok")
+        raw = int.from_bytes(read(board.pmu, 0x3C, 2), "big")
+        self.assertAlmostEqual(22 + (7274 - raw) / 20, 12)
+
 
 class TransportTests(unittest.TestCase):
     def test_fragmentation_bus_reply_nack_and_reset_retention(self):

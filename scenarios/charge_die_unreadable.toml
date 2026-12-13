@@ -1,0 +1,53 @@
+name = "charge_die_unreadable"
+description = "An unreadable PMU die temperature: recovering inside the 10 s startup grace raises no E2006, failing during a cold pause keeps the pause, and failing past 10 s raises E2006 with charging off."
+route = "routes/parked.route"
+board_sim = true
+timeout = 480
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+
+  # (a) die unreadable at power-on, readable again inside the 10 s grace -> charging on, no E2006
+  { do = "die fail" },
+  { do = "power cut" },
+  { wait = 'PMU power-on source 0x[0-9A-Fa-f]+, power-off source 0x00\.' },
+  { wait = 'Charge guard: board air available, die unreadable\.' },
+  { do = "die ok" },
+  { wait = '"event":"charging","on":true', stream = "board" },
+  { wait = 'Charge guard: die 30\.0 C \(battery ~21 C, board air [0-9.]+ C\), charging on\.' },
+
+  # (c) cold pause, then the die fails: the pause request is kept
+  { do = "die 8" },
+  { wait = '"event":"charging","on":false', stream = "board" },
+  { wait = 'Charging paused: die estimate too cold \(die 8\.0 C, battery ~-1 C' },
+  # E2005 is journaled after anything from (a), so once it reaches the server an E2006 would have too
+  { check = "events", within = 90, raised = [2005], active = [2005], absent = [2006] },
+  { do = "die fail" },
+  { check = "events", within = 90, raised = [2006], active = [2005, 2006] },
+  # Battery ~3 C: above the 0 C cold pause but below the 5 C resume, so only a kept pause stays off
+  { do = "die 12" },
+  { do = "die ok" },
+  { check = "events", within = 90, cleared = [2006], active = [2005] },
+  { check = "forbid", stream = "serial", patterns = ['Charging resumed'] },
+  { do = "die 15" },
+  { wait = '"event":"charging","on":true', stream = "board", timeout = 90 },
+  { wait = 'Charging resumed \(die 15\.0 C, battery ~6 C' },
+  # Let the E2005 clear reach the server before the next power cut throws away unjournaled transitions
+  { check = "events", within = 90, cleared = [2005], no_active = true },
+
+  # (b) die unreadable at power-on and past the 10 s grace -> E2006, charging stays off until it reads again
+  { do = "die fail" },
+  { do = "power cut" },
+  { wait = 'PMU power-on source 0x[0-9A-Fa-f]+, power-off source 0x00\.' },
+  { wait = 'Charge guard: no plausible die temperature in the first 10 s; charging stays off\.' },
+  { check = "events", within = 90, active = [2006] },
+  { do = "die 30" },
+  { do = "die ok" },
+  { wait = '"event":"charging","on":true', stream = "board", timeout = 90 },
+  { wait = 'Charging resumed \(die 30\.0 C, battery ~21 C' },
+
+  { check = "events", within = 90, cleared = [2005, 2006], no_active = true },
+  { do = "quit" },
+  { check = "events", snapshot_accepted = true, raised = [2005, 2006], cleared = [2005, 2006], no_active = true, absent = [2008] },
+]
