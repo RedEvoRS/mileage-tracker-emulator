@@ -5,6 +5,10 @@ firmware on a PC, with no T-Beam Supreme plugged in. Boot it, drive a made-up
 route, watch it record a trip, and see the trip upload to a server. All of it
 runs locally.
 
+For a **[one-page tour](docs/overview.html)**, open the HTML file in a browser.
+On GitHub, choose **Download raw file** first. The tour works offline and
+walks through four example drives without running the emulator.
+
 This is a companion project to the tracker. The tracker repo holds the
 firmware and the server; this repo holds the tools that run that firmware in an
 emulator.
@@ -231,6 +235,7 @@ Configuration for other installations:
 |---|---|
 | `TRACKER_DIR` / `--tracker-dir` | Sibling `esp32-gps-mileage-tracker` checkout |
 | `ARDUINO_CLI` / `--arduino-cli` | `arduino-cli` on `PATH`, or Windows Arduino IDE's bundled CLI in WSL |
+| `EMU_BUILD_ROOT` | Build output root (default `build/`); a WSL ext4 path speeds up Linux toolchain builds |
 | `ESP_EMU` / `--esp-emu` | `~/esp-emu-1.5.0/esp-emu-1.5.0-x86_64-unknown-linux-gnu/esp-emu` |
 | `SERVER_PYTHON` / `--server-python` | `~/venv-mileage/bin/python` with ingest requirements installed |
 | `EMU_TOOLS_PYTHON` / `--tools-python` | `~/venv-emu-tools/bin/python` with `ziglang`; used after `CXX`, `g++`, `clang++` |
@@ -263,6 +268,8 @@ print an error and never stop the run.
 | Command | What it does | What the firmware should show |
 |---|---|---|
 | `sd out` / `sd in` | Ejects or re-inserts the board's microSD image (`cs=47`) | Mid-trip `sd out` fails the write (`E4006`), marks SD unavailable (`E4001`), and switches new trips to LittleFS so they still record and upload. After `sd in`, the next reboot remounts SD, clears `E4001`, and repairs any interrupted SD trip |
+| `sd reseat [ms]` | Takes the card out and puts it back while the firmware keeps running. The card stays out for `ms` emulated milliseconds (default 20, set at start with `--reseat-hold-ms`; `0` is back-to-back, see below). The reply gives the measured gap, e.g. `{"upper_bound_emu_s": 0.031, "hold_ms": 20, "held_emu_ms": 21, "hold_met": true}` | A write in flight fails (`E4006`) and the card is marked unavailable (`E4001`); trips go to LittleFS. The firmware only uses the card again after a reboot |
+| `sd guard` | Reports what the boot-sector guard did since it was last asked, then forgets it: `{"events": []}` when sector 0 was never touched | Nothing: this is an emulator check, not a firmware behaviour |
 | `wifi off` / `wifi on` | With `--gdb-wifi`, hides or restores the emulated home AP (`emu-wifi`) immediately in the same boot; by default, switches `--wifi-ssid` on the next ESP-EMU restart | While off, finished trips stay queued (`home WiFi not found "emu-wifi"`) and each miss increments `E5001`. With `--gdb-wifi`, `wifi on` lets the next scan in the same boot upload queued trips and report the `5001` miss count |
 | `server down` / `server up` | Stops or restarts the throwaway local ingest server on `127.0.0.1` | Uploads fail (`HTTP -1`, `E5003`) and stay queued; after `server up`, retries succeed with `HTTP 200` and clear `E5003` |
 | `server token wrong` / `server token right` | Restarts the local server with a mismatched throwaway token or restores the board's token (the firmware keeps its own) | Uploads fail with `HTTP 401` (`E5004`); after `server token right`, retries upload with `HTTP 200` and clear `E5004`. Diagnostics `/v1/device-events` keeps a 60-minute backoff after a 401 until that time elapses or a `reset` clears it |
@@ -274,6 +281,7 @@ print an error and never stop the run.
 | `gps ack off` / `gps ack on` | Stops or restores `UBX-CFG-VALSET` replies from the GPS receiver | Applies at the next boot or reset: five retries time out (`E3004`, `"GPS not configured after 5 attempts"`), and after a `power cut` the firmware falls back to RMC speed |
 | `reset` | Sends ESP-EMU `reset --soft` inside the running emulator process | Software reset; RAM clears while the external GPS keeps its settings |
 | `power cut` | Stops ESP-EMU abruptly without the firmware's clean shutdown, resets the simulated PMU/OLED (`--board-sim`), and boots again as from power-on | Cold boot (`rst:0x1 (POWERON)`, `power-off source 0x00`). Mid-trip cuts leave the open GPX unclosed so the next boot repairs it (`fsck: repaired ...`, `E4010`) and uploads it without losing earlier trips |
+| `power cut hold` / `power resume` | Same abrupt cut as `power cut`, but leaves ESP-EMU stopped until `power resume` so offline tools can inspect `sd.img` while the chip is off | Same cold boot on `power resume` |
 
 SD presence, WiFi state and GPS fault settings stay active across reboots inside
 the same runner session.
@@ -440,6 +448,224 @@ page assets and `oled.png` with strict CSP and frame/sniff headers, and
 requires a per-run token header plus `Content-Type: application/json` for
 `POST /command`.
 
+## Power-cut soak
+
+`tools/power_cut_soak.py` runs repeated seeded power-cut and reboot cycles on
+one or more `soak-*` boards (`--board-sim --fast`), checking the SD image with
+`tools/fatcheck.py` after every cut while ESP-EMU is held stopped (`power cut
+hold` / `power resume`) and watching the next boot's serial log and local
+`events.db` for `E4011`, `E4008`, `E4006`, `E4007` and crashes (`Guru
+Meditation` / `Backtrace:`).
+
+**What it can and can't find:**
+
+- **Can find:** firmware, FatFs or driver write-ordering bugs, or a write to the
+  wrong SD sector, across hundreds of cuts while driving (`a`), uploading and
+  deleting (`b`), acknowledging diagnostics (`c`), early in boot (`d`), during
+  clean idle power-off (`e`), racing USB return or a cut against shutdown (`f`),
+  and during/after an ingest outage (`g`).
+  Type `h` cuts 1-30 emulated minutes into a trip, sampled logarithmically,
+  including targets just before/after 1 Hz point commits. `gps status` verifies
+  elapsed emulated time rather than assuming a fixed acceleration rate. At
+  normal 1 Hz logging, 30 minutes does not reach the 8 MiB GPX size split.
+- **Can't rule out:** card-internal damage, controller firmware bugs, or torn
+  sector writes. Because ESP-EMU commits every completed SD sector write and
+  never tears a sector, a clean soak does not prove a physical microSD card
+  survives real power loss.
+
+Run a soak from WSL or Linux (with `TRACKER_DIR` set if not a sibling checkout):
+
+```bash
+python3 tools/power_cut_soak.py --cycles 300 --boards 3 --seed 1
+python3 tools/power_cut_soak.py --cycles 50 --board soak-01 --weights a=25,b=20,c=25,d=20,f=10
+python3 tools/fatcheck.py state/soak-01/sd.img            # standalone offline FAT32 check
+python3 tools/power_cut_soak.py --cycles 20 --boards 2 --only-type h
+```
+
+To replay a failing run or an individual cycle seed:
+
+```bash
+python3 tools/power_cut_soak.py --board soak-replay --seed <worker_seed> --cycles <cycle>
+python3 tools/power_cut_soak.py --board soak-replay --cycle-seed <cycle_seed> --only-type <type>
+```
+
+Every run writes a JSON summary to `state/soak-summary-<timestamp>.json` (or
+`--summary-json`), keeping board state and logs under `state/soak-*`. If the
+checker reports `damaged` or the firmware reports `E4011` or a crash, that
+board stops immediately and copies `sd.img`, the pre-cycle `sd_prev.img`, logs,
+`events.db`, serial tail, and FAT0/FAT1 sector 0 hex dumps into
+`state/soak-failures/<timestamp>_<board>_c<cycle>_s<seed>/`.
+
+For multi-run campaigns, `--records-jsonl <path>` appends each completed
+cycle, while `--arm`, `--firmware` and `--run-id` label its provenance.
+Records include the incident signature (`signature_782` in `fatcheck.py`),
+short FAT findings, and watched diagnostic codes from an explicit recovery
+boot after each injected event. This recovery boot is held stopped again
+before the next cycle; that additional cut is part of the harness setup.
+`--failure-root <path>` keeps failure bundles outside the repository, with
+full images limited to 20 bundles; later bundles retain reports and logs.
+An E4008 also preserves a bundle. Harness errors stop that board and appear
+separately from firmware crashes. The default a-g weights remain unchanged;
+include `h=8` in `--weights` to add late-trip cuts to a mixed run.
+`--stagger-start` starts one board at a time while Linux load is below 23;
+create `state/<board>/.soak-stop` to stop that board between cycles.
+Use `--start-load-limit 0` to keep serial startup without the load wait.
+For a clean rollover, `--resume --cycle-offsets <json>` accepts completed
+cycle counts by board, preserving each worker's seed sequence and cycle numbers.
+Shutdown-race cycles wait two measured emulated seconds after USB removal
+before the long-press IRQ, so the VBUS interrupt batch can finish first.
+Set `EMU_BUILD_ROOT` to a WSL ext4 directory to store firmware build objects
+there when using Linux `ARDUINO_CLI`. Board state stays under `state/`.
+
+Use `--only-type s` for mounted-card removal and reinsertion. It chooses a
+GPX append, upload/delete, diagnostics acknowledgment, boot mount window, or
+shutdown seal, then one of five seeded variants: keep running, soft reset,
+power cut after reinsertion, power cut while absent and insert while off, or
+a quick reseat. The requested absence is 0–30 emulated seconds for variants
+i–iv; a reseat ejects, holds the card out for `--reseat-hold-ms` emulated
+milliseconds (default 20) and inserts it again, with a conservative GPS-clock
+bracket around the whole swap. `gps status` measures model elapsed time.
+Control latency can extend the interval, so inspect `injection` in the record
+(`reseat_upper_bound_emu_s`, `reseat_held_emu_ms`, `reseat_hold_met`)
+before treating a reseat as achieved within one second. A PMU shutdown during
+absence is recorded separately. A recovery boot and acknowledgment are checked
+before the cycle record is appended.
+
+For a campaign, pass `--arm C --firmware v1.07 --run-id <run>` together with
+`--records-jsonl <results>/records.jsonl --summary-json <results>/summary-<run>.json
+--failure-root <results>/failures`. Records append after each cycle, including
+driver failures. Failure bundles contain at most 20 full image pairs per
+failure directory; later bundles retain the report, FAT sector dumps and serial
+tail. Each record includes FAT-sector differences and `signature_782()` results:
+the fraction of zero sectors before the data area, invalid matching FAT heads,
+ack CRC checks with original and restored headers, and the `/diag` listing.
+These observations describe the emulator's completed sector writes. They do
+not model connector bounce, torn writes or card controller power-loss behavior.
+`--serial-builds` is another name for `--stagger-start`.
+`--objects-from build/<finished-board>/objects` copies only Arduino intermediate
+objects; each board still performs its own normal build and cache validation
+with its own throwaway settings. Firmware binaries and cache keys are not copied.
+
+Replay aids for type `s`: `--force-phase`, `--force-variant` and `--force-offsets a,b,...`
+pin the plan (offsets cycle by cycle number); `--reseat-on-write n,m,...` makes a
+variant `v` reseat come right after that many card writes follow the phase trigger;
+`--quick` skips the recovery boot and E4008 follow-ups. For a per-write log of the
+card image, pass `--esp-emu` a wrapper that runs ESP-EMU under
+`strace -D -f --seccomp-bpf -ttt -e trace=lseek,write -P <sd.img> -A -o <board>/sd-writes.tr`.
+`tools/sdtrace.py` then adds `injection.card_trace` to each record (writes just
+before and after the reseat) and any write below the first FAT sector other than
+FSInfo (sector 1 or 7) saves a failure bundle, unless the card-swap guard below
+explains it.
+
+### Card swaps and the boot sector
+
+ESP-EMU's card model has a bug that only a swap exposes. If the card is swapped
+between the firmware's write command and its data block, the data block reaches
+the newly inserted card, which is uninitialised and has no write pending. That
+card writes 512 zero bytes to sector 0, the boot sector, and the next mount sees
+an invalid boot sector (`E4011`, or `damaged` in the FAT check). A real card
+ignores a data block it never asked for, and the firmware never writes sector 0,
+so this is not firmware damage. The window is a fraction of a millisecond
+inside a write of a few milliseconds, so a random reseat rarely hits it and a
+reseat timed to follow a card write (`--reseat-on-write`) hits it often.
+
+Two layers keep it out of results:
+
+- `sd reseat` holds the card out for 20 emulated milliseconds, long enough for
+  the in-flight data block to go to an empty bus.
+- A guard copies sector 0 just before every card insertion and watches it for
+  three seconds. If it turns into 512 zero bytes, the guard writes the copy back
+  and prints an `EMULATOR ARTIFACT` line. Any other change to sector 0 is
+  reported as a `WARNING` and left alone. The soak driver asks with `sd guard` at
+  the end of each swap, records `injection.emulator_artifact`, counts it under
+  "Emulator artifacts" in the summary, and does not stop the board for it.
+
+Pass `--reseat-hold-ms 0` to the runner or the soak driver to get the old
+back-to-back swap, for example to reproduce the bug or to check the guard.
+The guard cannot undo a read of the zeroed sector that happens in the first few
+milliseconds after the insertion; none was seen.
+
+To tell an emulator write from a firmware write, `tools/sdwire/` holds a
+diagnostic build kit: a patched SD library that prints every write the
+firmware's driver issues, and a script that compares those lines with the image
+writes in the strace log. See `tools/sdwire/README.md`. Builds made with it are for the
+emulator only and must never be flashed to a board.
+
+### Reset campaign
+
+Run a soft-reset campaign against an explicitly selected tracker checkout. The
+firmware label in the output should match that checkout. Keep each run ID unique.
+
+```bash
+python3 tools/power_cut_soak.py --reset-mode soft --firmware v1.07 \
+  --tracker-dir "$TRACKER_DIR" --board-prefix c782b- --boards 2 --cycles 100 \
+  --seed 42 --run-id soft-42 --results-dir "$RESULTS" \
+  --summary-json "$RESULTS/summary-soft-42.json"
+```
+
+`--reset-mode wdt710` repeats two startup watchdog resets, a loop watchdog
+reset, a normal boot with a diagnostics ack, a trip upload, a long-press
+shutdown and a cut on the same card. `mixed` follows each seven-step sequence
+with 63 soft-reset cycles. These runs prebuild the tracker's two stock bench
+variants and install their application partitions while the chip is off.
+Normal soft-reset cycles use a cold power-on to establish the target phase,
+then send the runner's chip-only `reset`. The trigger line and seeded offset
+identify a timing window around each operation.
+
+`--reset-mode updel` waits for the firmware to upload a trip and delete it from
+the card, then cuts power or soft-resets up to three seconds after the
+delete. `updel-wdt` does the same with a real watchdog reset while a paced
+upload reply is still arriving. Both compare card sectors 0, 1 and 6 with the
+image from before the cycle (only the FSInfo counters may change) and record
+which GPX files grew after the delete.
+
+The driver holds the ESP-EMU process for stable FAT inspection, preserving
+chip and card state across the two consecutive watchdog resets. Every
+completed attempt appends to `records.jsonl`. An `incomplete` attempt includes
+its error. A missed long press can proceed to the next cold boot. Other
+incomplete attempts stop that board. The signature fields independently describe
+zero sectors, invalid mirrored FAT headers, the ack-record CRC and the
+directory entry. A mostly empty healthy card can have a zero fraction near one.
+## Card failure campaign
+
+The soak above only cuts power. Real cards can also lose or garble data inside
+themselves. `tools/card_fault_campaign.py` imitates that by editing the card
+image while the emulated chip is off, then boots the board a few more times and
+records what the firmware does and which sectors it changes.
+
+- **Failures** (applied to what the previous cycle wrote): `torn`, `dropped`,
+  `au_revert`, `au_erase` (allocation unit), `remapped`, and `fat_wipe_782`
+  (both FAT copies read back as zero).
+- **Starting states** aimed at one code path: `fat_first_sector_ack`,
+  `ack_corrupt`, `diag_dir_zero`, `diag_missing`, `fat_wipe_diag_zero`,
+  `ack_alias_fat0`, `ack_alias_used_card`, and `ack_alias_high` / `_all` / `_zero` /
+  `_far`, which first MOVE the queued trips (and, for the variants, the ack and
+  segment files) to other clusters so a later FAT update touches other words of the
+  aliased sector (a test edit, recorded under `relocated`).
+- `--script delete,ack_delete,alloc_delete` makes boot 1 of each sequence upload
+  and delete the queued trips (after a new trip, or an ack write, first) and switch
+  off cleanly; records then carry `sector0` (record CRC and tail in both FAT
+  copies) and `fat0_history` (every write to either copy's first sector, with the
+  changed words and the writes just before it). `--layout 4k` uses 4 KiB clusters
+  in a 512 MiB image so a short trip fits one cluster.
+
+The card uses the layout of the tracker's own 32 GB card (1,170 reserved
+sectors, two 7,607-sector FATs, data at 8 MiB), in a 256 MiB image.
+
+```bash
+python3 tools/card_fault_campaign.py --firmware v1.14 --run-id demo --cycles 11 \
+  --tracker-dir "$TRACKER_DIR" --output state/cardfail \
+  --models torn,dropped,fat_first_sector_ack --followups 3
+python3 tools/card_fault_campaign.py --output state/cardfail --summarize state/cardfail/records-demo.jsonl
+```
+
+`records-<run-id>.jsonl` has one line per boot. Sectors the test wrote are in
+`injected_changed_sectors`; only `firmware_changed_sectors` and the flags in
+`signature` describe the firmware. With `--strace <strace binary>`, every card
+write is also checked in order (`trace_fat_nonfat`: non-FAT data written into
+the FAT area). Emulated failures say how the firmware copes with a failed card,
+not how often real cards fail that way.
+
 ## Checks
 
 These need no emulator and no board. Run them from this repository before
@@ -506,6 +732,10 @@ world/                  GPS receiver model (C++), its C interface, GPS and OLED 
 routes/                 Route files for the GPS model
 tests/                  Tests (run locally), OLED pixel fixtures in tests/fixtures/oled/
 docs/                   The ESP-EMU trial report and how-to
+tools/fatcheck.py       Offline FAT32 consistency checker for SD card images
+tools/power_cut_soak.py Seeded power-cut soak driver across driving, upload, ack, boot and shutdown
+tools/card_faults.py    Card failure models for an emulated SD image
+tools/card_fault_campaign.py  Runs those failures against the firmware and records each boot
 tools/check_pii.py      Personal-information scan, run before every push
 .github/workflows/       pii-scan.yml: the same scan on every pull request (the only CI)
 ```
