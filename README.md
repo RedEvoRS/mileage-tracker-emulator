@@ -464,6 +464,51 @@ page assets and `oled.png` with strict CSP and frame/sniff headers, and
 requires a per-run token header plus `Content-Type: application/json` for
 `POST /command`.
 
+## Mileage accuracy by trip
+
+`tools/mileage_accuracy.py` checks saved year-simulation results, including
+completed days of a run still in progress. It needs the year driver's
+`work/year/<board>/` folder (settings, day records and generated routes)
+and the corresponding `state/<board>/` logs and ingest data. The driver
+itself can be in a separate checkout. No board or running emulator is needed.
+
+```bash
+python3 tools/mileage_accuracy.py --board year       # follow parallel.json
+python3 tools/mileage_accuracy.py --board year-01    # one board
+python3 tools/mileage_accuracy.py --root ../other-checkout --board year
+```
+
+The tool opens a temporary copy of each board's completed trips in the real
+viewer using its local Flask test client. It uses the same `--tracker-dir`
+and `--server-python` defaults as the runner. Use `--no-viewer` to skip
+that check and leave the export columns empty. No viewer account, settings
+or annotations are changed on the board.
+
+Results go under `work/accuracy/<board>/` in the checkout running the tool.
+Rerun it to refresh the two files.
+
+- **trips.csv** compares each drive's route length with the firmware finalization
+  line (rounded to hundredths of a mile), ingest summary and viewer CSV. Signed
+  errors are measured minus route, so a negative value means an undercount.
+  `max_gap_s` is the longest interval between successive timed GPX points.
+- **summary.json** gives counts, signed total error, mean, median, 95th
+  percentile (nearest rank) and worst absolute error in miles. Each source
+  shows its own sample size and route total for comparable drives. The
+  firmware and server measure distance separately.
+
+The reference is the route actually sent to the simulated GPS, including
+turns. Labelled parks separate drives. Traffic lights stay within a drive.
+The tool uses the simulated clock in the logs and the trip start times to
+match uploads, so a missing trip doesn't shift later comparisons. Multiple
+recordings in one drive appear as candidates beside an ambiguous drive.
+They count toward extra recordings and stay out of the mileage statistics.
+The report covers completed local driving days only. It cannot measure
+real-world GPS accuracy.
+
+Exit status is 0 for a complete reconciliation, 1 for missing or extra
+trips or a row with issues, and 2 if the report could not be built.
+The tool reports mileage errors and track gaps without imposing a tolerance.
+
 ## Power-cut soak
 
 `tools/power_cut_soak.py` runs repeated seeded power-cut and reboot cycles on
@@ -748,6 +793,7 @@ world/                  GPS receiver model (C++), its C interface, GPS and OLED 
 routes/                 Route files for the GPS model
 tests/                  Tests (run locally), OLED pixel fixtures in tests/fixtures/oled/
 docs/                   The ESP-EMU trial report and how-to
+tools/mileage_accuracy.py  Compare saved drives with firmware, ingest and viewer mileage
 tools/fatcheck.py       Offline FAT32 consistency checker for SD card images
 tools/power_cut_soak.py Seeded power-cut soak driver across driving, upload, ack, boot and shutdown
 tools/card_faults.py    Card failure models for an emulated SD image
