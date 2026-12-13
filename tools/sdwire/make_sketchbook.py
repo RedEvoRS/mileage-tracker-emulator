@@ -54,6 +54,9 @@ EDITS = (
 )
 
 
+MARKER = ".emu-sdwire-sketchbook"
+
+
 def patch_source(text: str) -> str:
     """Apply the hook edits; fail loudly if the core's source is not the expected one."""
     for old, new in EDITS:
@@ -75,16 +78,20 @@ def find_core_sd(core_version: str | None) -> Path:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("sketchbook", type=Path, help="Folder to create (replaced if it exists)")
+    ap.add_argument("sketchbook", type=Path, help="Folder to create (one this tool made earlier is replaced)")
     ap.add_argument("libraries", type=Path, nargs="?", default=Path.home() / "Arduino/libraries",
                     help="Existing sketchbook libraries to link in (default ~/Arduino/libraries)")
     ap.add_argument("--core-version", default=None, help="esp32 core version (default: newest installed)")
     args = ap.parse_args()
-    sd = find_core_sd(args.core_version)
     target = args.sketchbook.expanduser()
+    # Only replace a sketchbook this tool made; never wipe a real one passed by mistake.
+    if target.exists() and not (target / MARKER).is_file() and (not target.is_dir() or any(target.iterdir())):
+        ap.error(f"{target} exists and was not made by this tool; choose a new folder")
+    sd = find_core_sd(args.core_version)
     if target.exists():
         shutil.rmtree(target)
     (target / "libraries").mkdir(parents=True)
+    (target / MARKER).write_text("Throwaway sketchbook from tools/sdwire/make_sketchbook.py\n", encoding="utf-8")
     libs = args.libraries.expanduser()
     for lib in sorted(libs.iterdir()) if libs.is_dir() else []:
         if lib.is_dir() and lib.name != "SD":

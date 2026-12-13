@@ -63,19 +63,13 @@ class BootSectorGuard:
         self.reference = None
 
     def _read(self):
-        fd = os.open(self.image, os.O_RDONLY)
-        try:
-            return os.pread(fd, SECTOR, 0)
-        finally:
-            os.close(fd)
+        with open(self.image, "rb", buffering=0) as card:
+            return card.read(SECTOR)
 
     def _write(self, data):
-        fd = os.open(self.image, os.O_WRONLY)
-        try:
-            os.pwrite(fd, data, 0)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        with open(self.image, "r+b", buffering=0) as card:
+            card.write(data)
+            os.fsync(card.fileno())
 
     @property
     def armed(self):

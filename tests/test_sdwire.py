@@ -1,8 +1,12 @@
 """Tests for tools/sdwire (SD driver hook helpers); no emulator, compiler or tracker checkout needed."""
 
+import contextlib
+import io
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 for folder in (ROOT / "tools", ROOT / "tools/sdwire"):
@@ -79,6 +83,18 @@ class PatchTests(unittest.TestCase):
             make_sketchbook.patch_source("int main() { return 0; }\n")
         with self.assertRaises(ValueError):
             make_sketchbook.patch_source(self.CORE + self.CORE)  # ambiguous: every edit occurs twice
+
+    def test_a_folder_the_tool_did_not_make_is_never_wiped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            keep = Path(tmp) / "Arduino" / "sketch.ino"
+            keep.parent.mkdir()
+            keep.write_text("mine", encoding="utf-8")
+            argv = ["make_sketchbook.py", str(keep.parent)]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(make_sketchbook, "find_core_sd") as core, \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                make_sketchbook.main()
+            core.assert_not_called()
+            self.assertEqual(keep.read_text(encoding="utf-8"), "mine")
 
 
 if __name__ == "__main__":
