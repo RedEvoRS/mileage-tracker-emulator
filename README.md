@@ -13,6 +13,8 @@ This is a companion project to the tracker. The tracker repo holds the
 firmware and the server; this repo holds the tools that run that firmware in an
 emulator.
 
+![Emulator web page in debug mode](docs/screenshots/debug-mode.png)
+
 ## How it works
 
 The emulator runs the **real firmware binary**, the same file you would flash
