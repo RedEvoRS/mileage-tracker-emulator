@@ -11,6 +11,7 @@ from pathlib import Path
 import select
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -406,12 +407,24 @@ def serve(args):
             if 41 in message and args.fast:
                 clock.grant(int(args.quantum_ms * 1_000_000))
     finally:
-        world.save()
-        model.close()
-        for sock in (uart, cosim, listener, *list(peers)):
-            if sock:
-                sock.close()
-        print(f"GPS stopped: sent={sent} B; world UTC={utc_text(world.utc_ns)}", flush=True)
+        shutdown(world, model, (uart, cosim, listener, *list(peers)), sent)
+
+
+def shutdown(world, model, socks, sent):
+    """Save the world clock, close everything and print the final line.
+
+    The runner stops ESP-EMU first and then sends this process SIGINT. If the
+    loop has already seen the closed socket and started this cleanup, that late
+    SIGINT would interrupt it, skipping the world save and the `GPS stopped`
+    line that scenarios use to time a power cut. Ignore SIGINT from here on.
+    """
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    world.save()
+    model.close()
+    for sock in socks:
+        if sock:
+            sock.close()
+    print(f"GPS stopped: sent={sent} B; world UTC={utc_text(world.utc_ns)}", flush=True)
 
 
 def utc_text(ns):
