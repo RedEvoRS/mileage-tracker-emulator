@@ -1,0 +1,15 @@
+name = "traffic_garage_loop"
+description = "Two complete turns within 20 m of the stop must count as driving."
+route = "routes/traffic_garage_loop.route"
+board_sim = true
+timeout = 750
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'GPS configured on attempt' },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 600 },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.55, max_distance_miles = 0.6 },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]

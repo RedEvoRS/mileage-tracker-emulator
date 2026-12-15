@@ -223,6 +223,12 @@ until changed. The ingest server rejects GPX timestamps more than one day ahead
 of its own clock, so New Year simulations use the past New Year
 (`2025-12-31` → `2026-01-01` local), which exercises the same code path.
 
+To jump an existing board forward in time, as if it had sat powered off,
+pass `--advance-to <ISO-8601 with Z>`. Before booting, it moves the GPS world
+clock and the board's clock forward by the same amount (never backwards), so a
+day's drive can follow the previous evening without emulating the night.
+`tools/year_sim.py` uses it between drives.
+
 To start over, add `--fresh`. It asks before deleting this board's flash, SD,
 token, logs and server data. `--fresh --yes` skips the question. To keep several
 independent runs, use `--board experiment-01`; each has its own state, build
@@ -464,13 +470,81 @@ page assets and `oled.png` with strict CSP and frame/sniff headers, and
 requires a per-run token header plus `Content-Type: application/json` for
 `POST /command`.
 
+## A year of driving
+
+`tools/year_sim.py` drives one board through a year of use: six days a week,
+about 50 miles on each work day and about 20 on the sixth day, with Sundays
+off. It is a long-running check that trips, uploads, counters and storage keep
+working as they pile up.
+
+- **Work days** follow the same commute: about 21.6 miles each way, with
+  residential streets, an arterial road with traffic lights and 14 miles of
+  highway. Each day picks its own departure times, light stops, highway speed
+  and the odd slow stretch. On most days there is also a lunch run and/or an
+  errand stop on the way home, bringing the average to the work-day target.
+- **The short day** (Saturday by default) is one or two errands from home and
+  back.
+- **Ignition is USB power**, as in a car: the board boots as the car starts,
+  the trip ends ten seconds after the ignition goes off, the firmware uploads
+  it and then powers itself off after its ten-minute battery idle. Parks
+  longer than that (the working day, errand stops, overnight) aren't emulated
+  minute by minute: once the board is off, the next drive starts with
+  `run.py --advance-to`.
+
+Every day starts and ends at home, from one whole-degree origin. Each day's
+plan depends only on `--seed` and the date, so a stopped run carries on from
+the next unfinished day when you run the same command again. Make the file
+`work/year/<board>/stop` to stop cleanly between days (for a parallel run, the
+parent board's folder stops every board).
+
+```bash
+python3 tools/year_sim.py --plan-only                      # print the year's plan; no emulator
+python3 tools/year_sim.py --board year-01 --fresh --days 2 # first two days on a new board
+python3 tools/year_sim.py --board year-01                  # carry on to the end of the year
+python3 tools/year_sim.py --board year-01 --report         # totals so far
+```
+
+The defaults are calendar year 2025 in `America/Chicago`; `--start`, `--end`,
+`--display-tz`, `--workday-miles`, `--short-day-miles`, `--short-day` and
+`--rest-day` change them. The year must be in the past, because the local
+ingest rejects trips dated ahead of its own clock. A full year is about 313
+driving days, 975 trips and 14,000 miles.
+
+On one board that takes about three days of wall time, nearly all of it
+driving at the `--fast` speed of about 7x. Two options make it quicker:
+
+- `--parallel N` splits the dates into N back-to-back ranges and runs each on
+  its own board, `<board>-01` to `<board>-NN`, at the same time, then merges
+  the totals into `work/year/<board>/summary.json`. Each board then holds only
+  its own weeks, so this checks a year of driving but not a year of build-up
+  on one device. One board uses about 1.4 CPU cores and each runs slower as
+  more share the machine: 12 boards on a 24-thread PC finish a year in about
+  6 hours at about 4x each. `--stagger` spaces the starts so the firmware
+  builds don't all compile at once.
+- `--park-off button` presses POWER long once each trip has uploaded, instead
+  of waiting for the firmware's ten-minute battery idle power-off. Both take
+  the firmware's normal shutdown path; the idle wait adds about 90 wall
+  seconds per trip.
+
+```bash
+python3 tools/year_sim.py --board year --parallel 12 --park-off button --fresh
+python3 tools/year_sim.py --board year --parallel 12 --report   # merged totals so far
+```
+
+Results go to `work/year/<board>/`: `days.jsonl` has one line per day (planned,
+firmware and server miles, trips started, finalized and uploaded, event codes,
+firmware error lines and anything unexpected), `summary.json` the totals by
+month and day type, and `routes/` each day's generated route. The board itself
+is an ordinary `state/<board>/`, so `run.py --board year-01 --viewer` shows
+the year in the throwaway viewer afterwards.
+
 ## Mileage accuracy by trip
 
-`tools/mileage_accuracy.py` checks saved year-simulation results, including
-completed days of a run still in progress. It needs the year driver's
-`work/year/<board>/` folder (settings, day records and generated routes)
-and the corresponding `state/<board>/` logs and ingest data. The driver
-itself can be in a separate checkout. No board or running emulator is needed.
+`tools/mileage_accuracy.py` checks what `tools/year_sim.py` saves, including
+the completed days of a run still in progress. It reads `work/year/<board>/`
+(settings, day records and generated routes) and the matching
+`state/<board>/` logs and ingest data. No board or running emulator is
+needed, and `--root` reads them from another checkout.
 
 ```bash
 python3 tools/mileage_accuracy.py --board year       # follow parallel.json
@@ -727,6 +801,48 @@ write is also checked in order (`trace_fat_nonfat`: non-FAT data written into
 the FAT area). Emulated failures say how the firmware copes with a failed card,
 not how often real cards fail that way.
 
+## Stop-and-go mileage comparison
+
+Use `tools/traffic_campaign.py` to compare the trip logger in two tracker
+checkouts while ESP-EMU is busy. Run from this repository in Linux or WSL
+with a C++20 compiler and the same TinyGPSPlus library as the GPS tests.
+Both checkouts need the Stage 4 sketch and the tracker's GPS host tests.
+
+```bash
+export TINYGPS_DIR="$HOME/Documents/Arduino/libraries/TinyGPSPlus/src"
+python3 tools/traffic_campaign.py --base ../tracker-base --candidate ../tracker-candidate
+```
+
+The tool stages each sketch in a temporary directory using example settings,
+then checks the version reported by each compiled program. It feeds the
+simulated receiver's bytes through TinyGPSPlus and the sketch's real loop
+using the tracker's host test stubs. Storage is in memory. Both sets of
+recordings go through the base checkout's GPX parser and mileage calculation.
+This checks trip logic without an ESP32 binary, uploads, viewer or real board.
+
+Each of 24 routes starts with an 800 m drive and a stop. The rest covers
+queues, turns, short moves, crawling at 1–5 mph and waits around the five-minute
+timeout. Each runs in clear, urban and worst sky. Reception changes during
+the stop and returns to clear at the end of the route. Four departure times
+spaced 250 ms apart vary where the once-per-second GPS samples land. These
+test sensitivity to sampling time. They cannot estimate how often this happens on the road.
+
+Find the generated routes, `comparison.csv` and `summary.json` under
+`work/traffic/`. Each row compares the same drive on both builds.
+`firmware_m` uses the internal counter at finalization. `server_m` sums
+the server's rounded mileage across all recorded pieces, converted to meters.
+`error_m` is that distance minus the route length. A positive
+`absolute_error_change_m` means the candidate was farther from the route
+length. Check trip counts separately. Gaps are measured within recordings.
+The command reports differences without imposing a pass threshold.
+
+To follow up in ESP-EMU, run the three short scenarios against each checkout
+in turn. They check the stored distance after an actual local upload.
+
+```bash
+python3 esp-emu/scenario.py --tracker-dir ../tracker-candidate scenarios/traffic_*.toml
+```
+
 ## Checks
 
 These need no emulator and no board. Run them from this repository before
@@ -796,8 +912,10 @@ docs/                   The ESP-EMU trial report and how-to
 tools/mileage_accuracy.py  Compare saved drives with firmware, ingest and viewer mileage
 tools/fatcheck.py       Offline FAT32 consistency checker for SD card images
 tools/power_cut_soak.py Seeded power-cut soak driver across driving, upload, ack, boot and shutdown
+tools/year_sim.py       A year of six-day weeks of commuting on one board
 tools/card_faults.py    Card failure models for an emulated SD image
 tools/card_fault_campaign.py  Runs those failures against the firmware and records each boot
+tools/traffic_campaign.py  Compare two tracker checkouts with the GPS host harness
 tools/check_pii.py      Personal-information scan, run before every push
 .github/workflows/       pii-scan.yml: the same scan on every pull request (the only CI)
 ```
