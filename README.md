@@ -843,6 +843,36 @@ in turn. They check the stored distance after an actual local upload.
 python3 esp-emu/scenario.py --tracker-dir ../tracker-candidate scenarios/traffic_*.toml
 ```
 
+### A mixed month
+
+`tools/mixed_month.py` uses the same host harness and build for a longer,
+more ordinary test: a synthetic 30-day month of 98 sessions. It has weekday
+commutes, business and personal drives, Saturday errands and parked sessions.
+Some drives include a traffic jam, a long red-light wait, a garage, a
+drive-through queue, or urban or weak sky. The plan comes from fixed per-day
+seeds, so every run gets the same month.
+
+```bash
+python3 tools/mixed_month.py --candidate ../tracker-candidate      # base defaults to ../esp32-gps-mileage-tracker
+python3 tools/mixed_month.py --candidate ../tracker-candidate --offsets 0 --power running --running-minutes 10
+python3 tools/mixed_month.py --plan-only                            # write the plan only
+```
+
+`--power` sets how the car is switched off, which decides whether parked GPS
+noise can be logged at all. `car` (the default) cuts USB power 20 s after each
+arrival, as in the real install. `running` leaves the engine on for
+`--running-minutes` first. `--offsets` picks which of the four 250 ms departure
+offsets to run (all four by default). The run takes well under a minute per
+offset.
+
+Results go to `work/mixed_month/`: `plan.json`, one `drives_<offset>.csv` per
+offset with each session's trips and server mileage for both builds, then
+`totals.csv` per category, `conditions.csv` per case and `summary.json`. Each
+session's server mileage is what the ingest would store. Group totals are
+summed exactly and rounded only after grouping. `missing` and `extra` count
+trips against the number the plan expects. A parked session expects none, and
+a wait longer than the stop timeout expects two.
+
 ## Checks
 
 These need no emulator and no board. Run them from this repository before
@@ -916,6 +946,8 @@ tools/year_sim.py       A year of six-day weeks of commuting on one board
 tools/card_faults.py    Card failure models for an emulated SD image
 tools/card_fault_campaign.py  Runs those failures against the firmware and records each boot
 tools/traffic_campaign.py  Compare two tracker checkouts with the GPS host harness
+tools/mixed_month.py    The same comparison over a synthetic 30-day month
+tools/traffic_host.cpp  The host harness both use: route, sky window, power cut
 tools/check_pii.py      Personal-information scan, run before every push
 .github/workflows/       pii-scan.yml: the same scan on every pull request (the only CI)
 ```
