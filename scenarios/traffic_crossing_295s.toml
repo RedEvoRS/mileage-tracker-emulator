@@ -1,0 +1,23 @@
+name = "traffic_crossing_295s"
+description = "A 295 s stop followed by urban reception must preserve both legs."
+route = "routes/traffic_crossing_295s.route"
+board_sim = true
+timeout = 750
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'GPS configured on attempt' },
+  { do = "boot hold" },
+  { sleep = 0.2 },
+  { do = "power short" },
+  { wait = 'Debug mode: on' },
+  { do = "boot release" },
+  # The third RF line falls during the stop. Urban fixes pass only the in-trip gate.
+  { wait = 'GPS RF:', count = 3, timeout = 150 },
+  { do = "gps sky urban" },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 600 },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.96, max_distance_miles = 1.03 },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]
