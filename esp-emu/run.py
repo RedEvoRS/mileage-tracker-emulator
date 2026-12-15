@@ -542,6 +542,32 @@ def gps_command(args, state, uart, cosim, gps_control, gps_state, *, start_utc=N
     return command
 
 
+def advance_clocks(state, target_ns, *, wall_ns=time.time_ns):
+    """Move a powered-off board's GPS world clock and backup RTC forward to target_ns.
+
+    It is as if the board had sat unpowered until then: both clocks move by the
+    same amount, so an RTC that was off by some seconds stays off by them.
+    Refuses to move the world clock backwards.
+    """
+    now = wall_ns()
+    world_path = state / "world.json"
+    world = json.loads(world_path.read_text(encoding="utf-8"))
+    current = world["utc_ns"] + max(0, now - world["saved_wall_ns"])
+    if target_ns < current:
+        raise ValueError(f"--advance-to is {(current - target_ns) / 1e9:.1f} s behind this board's world clock")
+    world.update(utc_ns=int(target_ns), saved_wall_ns=now)
+    atomic_json(world_path, world)
+    board_path = state / "board.json"
+    if board_path.exists():
+        board = json.loads(board_path.read_text(encoding="utf-8"))
+        rtc = board["rtc"]
+        if not rtc["registers"][0] & 0x20:  # a stopped RTC (STOP bit) stays where it is
+            elapsed = max(0, round((now / 1e9 - board["saved_wall"]) * 1e9))
+            rtc["utc_ns"] = int(rtc["utc_ns"]) + elapsed + (int(target_ns) - current)
+        board["saved_wall"] = now / 1e9
+        atomic_json(board_path, board)
+
+
 def board_command(state, cosim, board_control, *, start_utc=None):
     command = [sys.executable, "-u", str(ROOT / "esp-emu/board_sim.py"),
                "--cosim", address(cosim), "--control", address(board_control),
@@ -1214,6 +1240,9 @@ def run(args, state, config, merged, elf, lock_fd=None):
             wait_health(viewer, viewer_port, label="Throwaway viewer")
             print(f"Throwaway viewer ready: {viewer_url} (user: {viewer_creds['username']}, "
                   f"password: {viewer_creds['password']}; saved: {viewer_creds_path})", flush=True)
+        if getattr(args, "advance_to", None):
+            advance_clocks(state, viewer_sim.parse_start_utc(args.advance_to))
+            session.write("runner", f"World clock and RTC advanced to {args.advance_to}.")
         if args.board_sim:
             board_start_utc = getattr(args, "start_utc", None) if not (state / "board.json").exists() else None
             board = session.start("board", board_command(state, cosim, board_control, start_utc=board_start_utc))
@@ -1352,6 +1381,9 @@ def main():
                         help="Serve throwaway mileage viewer on 127.0.0.1 (PORT 0 or omitted picks a free port)")
     parser.add_argument("--start-utc", default=None, metavar="ISO8601_Z",
                         help="Start fresh GPS world clock and PCF8563 at this UTC instant (e.g. 2025-12-31T23:45:00Z)")
+    parser.add_argument("--advance-to", default=None, metavar="ISO8601_Z",
+                        help="Before booting, move this board's GPS world clock and RTC forward to this UTC, "
+                             "as if it had sat powered off until then (existing board only)")
     parser.add_argument("--display-tz", default=None, metavar="IANA_ZONE",
                         help="IANA display timezone for local ingest and viewer (default: UTC; remembered per board)")
     parser.add_argument("--until-upload", action="store_true", help="Exit after a new GPX+JSON and diagnostics snapshot")
@@ -1379,6 +1411,13 @@ def main():
             viewer_sim.parse_start_utc(args.start_utc)
         except ValueError as exc:
             parser.error(f"--start-utc: {exc}")
+    if args.advance_to is not None:
+        if args.start_utc is not None or args.fresh:
+            parser.error("--advance-to moves an existing board's clock; it can't be combined with --start-utc or --fresh")
+        try:
+            viewer_sim.parse_start_utc(args.advance_to)
+        except ValueError as exc:
+            parser.error(f"--advance-to: {exc}")
     if args.display_tz is not None:
         try:
             viewer_sim.validate_display_tz(args.display_tz)
@@ -1415,6 +1454,8 @@ def main():
             shutil.rmtree(state)
         if args.start_utc is not None and (state / "world.json").exists():
             parser.error("--start-utc can only be used on a fresh board (world.json already exists); use --fresh or another --board")
+        if args.advance_to is not None and not (state / "world.json").exists():
+            parser.error("--advance-to needs a board that has run before (no world.json yet); use --start-utc on a fresh board")
         (state / "logs").mkdir(parents=True, exist_ok=True)
         os.chmod(state, 0o700)
         path = state / "run.json"
