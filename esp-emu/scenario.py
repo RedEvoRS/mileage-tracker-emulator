@@ -90,6 +90,8 @@ class RunResult:
     tail: list[str] = field(default_factory=list)
     tail_stream: str = "serial"
     log_path: Path | None = None
+    build_error: str | None = None
+    build_log: str | None = None
 
 
 def _check_keys(table: dict, allowed: set[str] | frozenset[str], where: str) -> None:
@@ -440,6 +442,17 @@ def select_scenarios(paths: list[Path], *, run_all: bool, include_slow: bool,
         raise ValidationError(f"No .toml scenario files found in {scenarios_dir}")
     loaded = [load_scenario(p, root=root) for p in candidates]
     return [s for s in loaded if not s.slow] if (run_all and not include_slow) else loaded
+
+
+def build_failure(lines: list[str]) -> tuple[str | None, str | None]:
+    """The first compiler error and saved compile log that run.py prints when a build fails."""
+    error = log = None
+    for line in lines:
+        if line.startswith("Build error: "):
+            error = line.removeprefix("Build error: ")
+        elif line.startswith("Build log: "):
+            log = line.removeprefix("Build log: ")
+    return error, log
 
 
 def latest_run_log(state_dir: Path) -> Path | None:
@@ -1046,8 +1059,10 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
     elapsed, log_path = time.monotonic() - started, latest_run_log(state_dir)
     if failure is not None:
         tail_stream, tail = driver.tail(failure.stream)
+        build_error, build_log = build_failure(getattr(driver, "untagged", []))
         return RunResult(sc, "KNOWN-FAIL" if sc.known_failure else "FAIL", elapsed,
-                         failure=failure, tail=tail, tail_stream=tail_stream, log_path=log_path)
+                         failure=failure, tail=tail, tail_stream=tail_stream, log_path=log_path,
+                         build_error=build_error, build_log=build_log)
     return RunResult(sc, "PASS", elapsed, log_path=log_path)
 
 
@@ -1057,6 +1072,10 @@ def format_result(result: RunResult) -> str:
     lines = [f"{result.status:<10} {result.scenario.name} ({result.elapsed:.1f}s){note}"]
     if result.failure is not None:
         lines += [f"  failing step: {result.failure.step_label}", f"  expected:     {result.failure.expected}"]
+        if result.build_error:
+            lines.append(f"  build error:  {result.build_error}")
+        if result.build_log:
+            lines.append(f"  build log:    {result.build_log}")
         if result.tail:
             lines += [f"  last {result.tail_stream} lines:", *(f"    {item}" for item in result.tail)]
         if result.log_path:

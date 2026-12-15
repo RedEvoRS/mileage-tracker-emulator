@@ -22,6 +22,24 @@ runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
 
 
+# The close of an Arduino CLI compile that failed: the real error sits above the tables.
+COMPILE_FAILURE = """\
+/build/scn-unit/04_trip_logger/04_trip_logger.ino: In function 'void loop()':
+/build/scn-unit/04_trip_logger/04_trip_logger.ino:42:5: error: 'gpsFix' was not declared in this scope
+   42 |     gpsFix();
+      |     ^~~~~~
+exit status 1
+
+Used library Version Path
+Wire         3.0.7   ~/esp32/libraries/Wire
+
+Used platform Version Path
+esp32:esp32   3.0.7   ~/esp32
+
+Error during build: exit status 1
+"""
+
+
 class RunnerTests(unittest.TestCase):
     def test_build_root_override_keeps_default_and_expands_home(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -126,10 +144,11 @@ class RunnerTests(unittest.TestCase):
                 output.mkdir(parents=True, exist_ok=True)
                 for suffix in ("merged.bin", "elf"):
                     (output / f"04_trip_logger.ino.{suffix}").write_bytes(b"fixture")
+                return 0
 
             with patch.object(runner, "ROOT", root), patch.object(runner, "build_root", return_value=root / "alternate-build"), \
                     patch.object(runner.subprocess, "check_output", return_value=b"{}"), \
-                    patch.object(runner.subprocess, "run", side_effect=compile_fixture) as compile_call:
+                    patch.object(runner, "run_logged", side_effect=compile_fixture) as compile_call:
                 runner.build(args, config)
                 runner.build(args, config)
                 self.assertEqual(compile_call.call_count, 1)
@@ -153,6 +172,72 @@ class RunnerTests(unittest.TestCase):
                 args.define = []
                 runner.build(args, config)
                 self.assertEqual(compile_call.call_count, 5)
+
+    def test_failed_build_saves_output_and_names_first_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracker = root / "tracker"
+            source = tracker / "firmware/04_trip_logger"
+            source.mkdir(parents=True)
+            (source / "04_trip_logger.ino").write_text("// fixture")
+            (tracker / "tools").mkdir()
+            (tracker / "tools/stamp_firmware_version.py").write_text("def git_version(root): return 'v1.00'\n")
+            args = argparse.Namespace(tracker_dir=tracker, arduino_cli="compiler", board="scn-unit")
+            config = dict(port=12345, token="fixture-token", enrolled=False)
+
+            def failing_compile(command, log):
+                log.write_text(COMPILE_FAILURE, encoding="utf-8")
+                return 1
+
+            with patch.object(runner, "build_root", return_value=root / "build"), \
+                    patch.object(runner.subprocess, "check_output", return_value=b"{}"), \
+                    patch.object(runner, "run_logged", side_effect=failing_compile):
+                with self.assertRaises(runner.BuildError) as caught:
+                    runner.build(args, config)
+            log = root / "build/scn-unit/compile.log"
+            self.assertEqual(caught.exception.log, log)
+            self.assertEqual(caught.exception.code, 1)
+            self.assertIn("error: 'gpsFix' was not declared in this scope", caught.exception.first_error)
+            message = str(caught.exception).splitlines()
+            self.assertEqual(message[0], "Firmware build failed (compiler exit 1)")
+            self.assertTrue(message[1].startswith("Build error: ") and "gpsFix" in message[1])
+            self.assertEqual(message[2], f"Build log: {log}")
+            self.assertFalse((root / "build/scn-unit/inputs.sha256").exists())
+
+    def test_first_build_error_prefers_compiler_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "compile.log"
+            log.write_text(COMPILE_FAILURE, encoding="utf-8")
+            self.assertTrue(runner.first_build_error(log).endswith(":42:5: error: 'gpsFix' was not declared in this scope"))
+            log.write_text("Used platform Version\nesp32 3.0.7\n\nError during build: exit status 1\n", encoding="utf-8")
+            self.assertEqual(runner.first_build_error(log), "Error during build: exit status 1")
+            log.write_text("Platform esp32:esp32 is not installed\nError during build: exit status 1\n"
+                           "Error: could not lock cache directory\n", encoding="utf-8")
+            self.assertEqual(runner.first_build_error(log), "Error: could not lock cache directory")
+            log.write_text("", encoding="utf-8")
+            self.assertEqual(runner.first_build_error(log), "the compiler printed nothing")
+            self.assertEqual(runner.first_build_error(Path(tmp) / "missing.log"), "compiler output could not be read")
+
+    def test_run_logged_echoes_and_saves_combined_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "sub/compile.log"
+            script = "import sys; print('to stdout', flush=True); print('to stderr', file=sys.stderr, flush=True); sys.exit(3)"
+            out = StringIO()
+            with patch("sys.stdout", out):
+                code = runner.run_logged([sys.executable, "-c", script], log)
+            self.assertEqual(code, 3)
+            saved = log.read_text(encoding="utf-8")
+            for text in ("to stdout", "to stderr"):
+                self.assertIn(text, saved)
+                self.assertIn(text, out.getvalue())
+
+    def test_cli_query_failure_reports_cli_output(self):
+        error = runner.subprocess.CalledProcessError(1, ["arduino-cli", "core", "list"],
+                                                     output=b"Error: could not lock cache directory\n")
+        with patch.object(runner.subprocess, "check_output", side_effect=error):
+            with self.assertRaises(RuntimeError) as caught:
+                runner.cli_output(["/opt/arduino-cli", "core", "list"])
+        self.assertEqual(str(caught.exception), "arduino-cli core list exited 1: Error: could not lock cache directory")
 
     def test_define_pattern_allows_names_and_numbers_only(self):
         for good in ("WATCHDOG_BENCH_HANG", "SD_BENCH_POWER_CUT=2", "A1"):
