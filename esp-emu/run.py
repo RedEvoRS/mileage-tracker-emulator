@@ -50,6 +50,9 @@ DEFAULT_CHECKPOINT_SECONDS = 5.0
 BOARD_COMMANDS = frozenset({"usb", "boot", "battery", "battery-mv", "die", "air", "rtc"})
 # Terminal colour and cursor codes (CSI sequences), e.g. Werkzeug's coloured log lines (#24).
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+COMPILE_LOG_NAME = "compile.log"
+# GCC and linker diagnostics: "file:line[:col]: [fatal ]error: message".
+COMPILER_ERROR = re.compile(r":\d+(?::\d+)?: (?:fatal )?error: ")
 SERVER = """
 import json, os, sys, time
 c = json.load(sys.stdin)
@@ -173,6 +176,53 @@ def tracker_version(tracker):
                 os.environ[name] = value
 
 
+class BuildError(RuntimeError):
+    """A failed firmware compile; the message names its first error and full log."""
+
+    def __init__(self, code, first_error, log):
+        self.code, self.first_error, self.log = code, first_error, log
+        super().__init__(f"Firmware build failed (compiler exit {code})\n"
+                         f"Build error: {first_error}\nBuild log: {log}")
+
+
+def cli_output(command):
+    """Output of an Arduino CLI query; on failure, say what the CLI printed."""
+    try:
+        return subprocess.check_output(command, stderr=subprocess.STDOUT)
+    except subprocess.CalledProcessError as exc:
+        text = exc.output.decode("utf-8", "replace").strip().splitlines()[-5:] if exc.output else []
+        detail = "; ".join(line.strip() for line in text if line.strip()) or "no output"
+        raise RuntimeError(f"{Path(command[0]).name} {' '.join(command[1:])} exited {exc.returncode}: {detail}") from None
+
+
+def run_logged(command, log):
+    """Run command, echoing its combined output live and saving all of it to log."""
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("wb") as saved, subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        for raw in process.stdout:
+            saved.write(raw)
+            saved.flush()
+            sys.stdout.write(raw.decode("utf-8", "replace"))
+            sys.stdout.flush()
+        return process.wait()
+
+
+def first_build_error(log):
+    """The most useful single line of a failed compile's saved output."""
+    try:
+        lines = [ANSI_ESCAPE.sub("", line).strip() for line in log.read_text("utf-8", "replace").splitlines()]
+    except OSError:
+        return "compiler output could not be read"
+    lines = [line for line in lines if line]
+    for found in (lambda line: COMPILER_ERROR.search(line),
+                  lambda line: re.search(r"\berror\b", line, re.IGNORECASE) and not line.startswith("Error during build"),
+                  lambda line: line.startswith("Error during build")):
+        match = next((line for line in lines if found(line)), None)
+        if match:
+            return match
+    return lines[-1] if lines else "the compiler printed nothing"
+
+
 def build_root():
     """Firmware build output; a Linux disk in WSL builds much faster."""
     return Path(os.environ.get("EMU_BUILD_ROOT", ROOT / "build")).expanduser().resolve()
@@ -189,9 +239,9 @@ def build(args, config, *, variant=None):
     sources[Path("firmware_version.h")] = header.encode("ascii")
     sources[Path("secrets.h")] = settings(config, not config["enrolled"]).encode("ascii")
     cli = args.arduino_cli
-    toolchain = [subprocess.check_output([cli, "version"], stderr=subprocess.STDOUT)]
+    toolchain = [cli_output([cli, "version"])]
     for kind in ("core", "lib"):
-        report = subprocess.check_output([cli, kind, "list", "--format", "json"], stderr=subprocess.STDOUT)
+        report = cli_output([cli, kind, "list", "--format", "json"])
         toolchain.append(json.dumps(stable_report(json.loads(report)), sort_keys=True).encode())
     digest = hashlib.sha256(FQBN.encode())
     for item in toolchain:
@@ -228,9 +278,12 @@ def build(args, config, *, variant=None):
     print(f"Building {version}; diagnostics {'enrollment' if not config['enrolled'] else 'normal'}{bench}.", flush=True)
     # Same switch as the tracker's documented bench builds (firmware/README.md).
     extra = ["--build-property", "compiler.cpp.extra_flags=" + " ".join(f"-D{d}" for d in defines)] if defines else []
-    subprocess.run([cli, "compile", "--fqbn", FQBN, "--export-binaries", *extra,
-                    "--output-dir", native(output), "--build-path", native(folder / "objects"),
-                    native(sketch)], check=True)
+    log = folder / COMPILE_LOG_NAME
+    code = run_logged([cli, "compile", "--fqbn", FQBN, "--export-binaries", *extra,
+                       "--output-dir", native(output), "--build-path", native(folder / "objects"),
+                       native(sketch)], log)
+    if code != 0:
+        raise BuildError(code, first_build_error(log), log)
     if not merged.is_file() or not elf.is_file():
         raise RuntimeError("Arduino CLI did not produce the merged binary and ELF")
     cache.write_text(key)

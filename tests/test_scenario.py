@@ -89,6 +89,14 @@ import os, signal, sys, time
 from pathlib import Path
 mode = os.environ.get("FAKE_MODE", "normal")
 board = sys.argv[sys.argv.index("--board") + 1]
+if mode == "build_fail":
+    print("Building v1.00; diagnostics enrollment.", flush=True)
+    print("Used platform Version Path", flush=True)
+    print("Error during build: exit status 1", flush=True)
+    print("Runner: Firmware build failed (compiler exit 1)", file=sys.stderr, flush=True)
+    print("Build error: sketch.ino:42:5: error: 'gpsFix' was not declared in this scope", file=sys.stderr, flush=True)
+    print("Build log: build/" + board + "/compile.log", file=sys.stderr, flush=True)
+    sys.exit(1)
 state = Path(os.getcwd()) / "state" / board
 (state / "logs").mkdir(parents=True, exist_ok=True)
 log = (state / "logs/20261210T000000.000000Z.log").open("w", encoding="utf-8")
@@ -542,6 +550,16 @@ class FakeRunnerEngineTests(unittest.TestCase):
             res2 = scenario.run_scenario(sc2, root=self.root, runner_script=self.fake_runner)
         self.assertEqual(res2.status, "FAIL")
         self.assertIn("runner exited 2", res2.failure.expected)
+
+    def test_failed_build_reports_first_error_and_compile_log(self):
+        sc = self.write_sc("build_case", 'name="build_case"\ndescription="b"\ntimeout=5\n[[step]]\nwait="Setup complete"\ntimeout=3\n')
+        with patch.dict("os.environ", {"FAKE_MODE": "build_fail"}):
+            res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner)
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.failure.step_label, "startup")
+        text = scenario.format_result(res)
+        self.assertIn("  build error:  sketch.ino:42:5: error: 'gpsFix' was not declared in this scope", text)
+        self.assertIn("  build log:    build/scn-build_case/compile.log", text)
 
     def test_command_timeout_and_signal_fallback_stop(self):
         sc = self.write_sc("hang_quit", 'name="hang_quit"\ndescription="h"\ntimeout=5\n[[step]]\nwait="Setup complete"\ntimeout=3\n[[step]]\ndo="slow cmd"\ntimeout=0.2\n')
