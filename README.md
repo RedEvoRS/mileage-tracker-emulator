@@ -756,6 +756,48 @@ write is also checked in order (`trace_fat_nonfat`: non-FAT data written into
 the FAT area). Emulated failures say how the firmware copes with a failed card,
 not how often real cards fail that way.
 
+## Stop-and-go mileage comparison
+
+Use `tools/traffic_campaign.py` to compare the trip logger in two tracker
+checkouts while ESP-EMU is busy. Run from this repository in Linux or WSL
+with a C++20 compiler and the same TinyGPSPlus library as the GPS tests.
+Both checkouts need the Stage 4 sketch and the tracker's GPS host tests.
+
+```bash
+export TINYGPS_DIR="$HOME/Documents/Arduino/libraries/TinyGPSPlus/src"
+python3 tools/traffic_campaign.py --base ../tracker-base --candidate ../tracker-candidate
+```
+
+The tool stages each sketch in a temporary directory using example settings,
+then checks the version reported by each compiled program. It feeds the
+simulated receiver's bytes through TinyGPSPlus and the sketch's real loop
+using the tracker's host test stubs. Storage is in memory. Both sets of
+recordings go through the base checkout's GPX parser and mileage calculation.
+This checks trip logic without an ESP32 binary, uploads, viewer or real board.
+
+Each of 24 routes starts with an 800 m drive and a stop. The rest covers
+queues, turns, short moves, crawling at 1–5 mph and waits around the five-minute
+timeout. Each runs in clear, urban and worst sky. Reception changes during
+the stop and returns to clear at the end of the route. Four departure times
+spaced 250 ms apart vary where the once-per-second GPS samples land. These
+test sensitivity to sampling time. They cannot estimate how often this happens on the road.
+
+Find the generated routes, `comparison.csv` and `summary.json` under
+`work/traffic/`. Each row compares the same drive on both builds.
+`firmware_m` uses the internal counter at finalization. `server_m` sums
+the server's rounded mileage across all recorded pieces, converted to meters.
+`error_m` is that distance minus the route length. A positive
+`absolute_error_change_m` means the candidate was farther from the route
+length. Check trip counts separately. Gaps are measured within recordings.
+The command reports differences without imposing a pass threshold.
+
+To follow up in ESP-EMU, run the three short scenarios against each checkout
+in turn. They check the stored distance after an actual local upload.
+
+```bash
+python3 esp-emu/scenario.py --tracker-dir ../tracker-candidate scenarios/traffic_*.toml
+```
+
 ## Checks
 
 These need no emulator and no board. Run them from this repository before
@@ -827,6 +869,7 @@ tools/power_cut_soak.py Seeded power-cut soak driver across driving, upload, ack
 tools/year_sim.py       A year of six-day weeks of commuting on one board
 tools/card_faults.py    Card failure models for an emulated SD image
 tools/card_fault_campaign.py  Runs those failures against the firmware and records each boot
+tools/traffic_campaign.py  Compare two tracker checkouts with the GPS host harness
 tools/check_pii.py      Personal-information scan, run before every push
 .github/workflows/       pii-scan.yml: the same scan on every pull request (the only CI)
 ```

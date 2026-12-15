@@ -131,6 +131,9 @@ step = [
 
 | Scenario | Route | What it checks |
 |---|---|---|
+| `traffic_drive_through` | `routes/traffic_drive_through.route` | An 800 m approach followed by fifteen 6 m advances. Check that one uploaded trip includes the queue. |
+| `traffic_garage_loop` | `routes/traffic_garage_loop.route` | After stopping, drive two circles of radius 10 m. The route adds about 126 m while staying within 20 m of the stop. |
+| `traffic_crossing_295s` | `routes/traffic_crossing_295s.route` | Resume after 295 s with urban reception and keep both 800 m legs in one trip. |
 | `stop_go_clear` | `routes/stop_and_go.route` | Two 800 m legs, 60 s stop; one trip within 0.96-1.03 mi of the 0.994 mi route. |
 | `stop_go_urban` | `routes/stop_and_go.route` | Urban sky from the stop through leg 2; in-trip-only accuracy must preserve both legs in one 0.96-1.03 mi trip. |
 | `stop_go_worst` | `routes/stop_and_go.route` | Worst sky from the stop through leg 2; 0.96-1.06 mi permits noise around v1.14's approximately 1.008 mi result without allowing a lost leg. |
