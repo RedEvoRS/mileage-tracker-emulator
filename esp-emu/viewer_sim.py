@@ -20,6 +20,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 START_UTC_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z")
+ISO_OFFSET_RE = re.compile(r"[+-]\d{2}:\d{2}$")
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 NEW_YEAR_HEADING_RE = re.compile(r'<h2\s+id="new-year-heading">\s*Drives crossing New Year \((\d+)\)\s*</h2>')
 REQUIRED_CSV_COLUMNS = frozenset({"trip_id", "distance_miles", "row_type", "trip_distance_miles", "gpx_file"})
 
@@ -193,11 +195,17 @@ def parse_year_csv(csv_text: str) -> dict[str, object]:
         kind = (row.get("row_type") or "").strip()
         if kind == "trip":
             raw_total = (row.get("trip_distance_miles") or "").strip()
+            raw_dur = (row.get("duration_minutes") or "").strip()
             trips.append({
                 "trip_id": (row.get("trip_id") or "").strip(),
                 "gpx_file": (row.get("gpx_file") or "").strip(),
                 "distance_miles": _decimal(row.get("distance_miles", ""), "distance_miles"),
                 "trip_distance_miles": _decimal(raw_total, "trip_distance_miles") if raw_total else None,
+                "date": (row.get("date") or "").strip(),
+                "start_time": (row.get("start_time") or "").strip(),
+                "end_time": (row.get("end_time") or "").strip(),
+                "duration_minutes": _decimal(raw_dur, "duration_minutes") if raw_dur else None,
+                "timing_status": (row.get("timing_status") or "").strip(),
             })
         elif kind == "total" and (row.get("category") or "").strip() == "all":
             total_all = _decimal(row.get("distance_miles", ""), "total all distance_miles")
@@ -283,3 +291,33 @@ def evaluate_viewer_report(report: dict[str, object], step: dict[str, object]) -
         for year_str, expected in sorted(targets.items()):
             if splits_by_year.get(year_str) != expected:
                 raise ValueError(f"year {year_str} review shows {splits_by_year.get(year_str)} New Year split(s), expected {expected}")
+    for rule in step.get("trip_rows") or ():
+        year_str = str(rule["year"])
+        if year_str not in trips_by_year:
+            raise ValueError(f"trip_rows year {year_str} not present in viewer report")
+        rows = sorted(trips_by_year[year_str].values(), key=lambda r: (str(r.get("start_time") or ""), str(r.get("trip_id") or "")))
+        idx = int(rule.get("index", 0))
+        if idx >= len(rows):
+            raise ValueError(f"year {year_str} trip_rows index {idx} out of range (found {len(rows)} trip(s))")
+        row = rows[idx]
+        for field, date_key, off_key in (("start_time", "start_date", "start_offset"),
+                                         ("end_time", "end_date", "end_offset")):
+            raw_ts = str(row.get(field) or "")
+            if date_key in rule:
+                got_date = raw_ts[:10]
+                if got_date != rule[date_key]:
+                    raise ValueError(f"year {year_str} trip[{idx}] {field} date {got_date!r} != {rule[date_key]!r} ({raw_ts!r})")
+            if off_key in rule:
+                m = ISO_OFFSET_RE.search(raw_ts)
+                got_off = m.group(0) if m else ""
+                if got_off != rule[off_key]:
+                    raise ValueError(f"year {year_str} trip[{idx}] {field} offset {got_off!r} != {rule[off_key]!r} ({raw_ts!r})")
+        if "duration_minutes" in rule:
+            lo, hi = rule["duration_minutes"]
+            got_dur = row.get("duration_minutes")
+            if got_dur is None or not (Decimal(str(lo)) <= got_dur <= Decimal(str(hi))):
+                raise ValueError(f"year {year_str} trip[{idx}] duration_minutes {got_dur!r} outside [{lo}, {hi}]")
+        if "timing_status" in rule and row.get("timing_status") != rule["timing_status"]:
+            raise ValueError(f"year {year_str} trip[{idx}] timing_status {row.get('timing_status')!r} != {rule['timing_status']!r}")
+        if "date_contains" in rule and rule["date_contains"] not in str(row.get("date") or ""):
+            raise ValueError(f"year {year_str} trip[{idx}] date {row.get('date')!r} does not contain {rule['date_contains']!r}")

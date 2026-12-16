@@ -72,7 +72,7 @@ def make_events_db(state_dir: Path, *, status_seq: int = 1,
 
 def write_trip_pair(state_dir: Path, month: str, name: str, *, distance_miles: float,
                     gpx_bytes: bytes = b"<gpx/>", start_time: str | None = None,
-                    end_time: str | None = None) -> None:
+                    end_time: str | None = None, duration_seconds: float | None = None) -> None:
     folder = state_dir / "data" / month
     folder.mkdir(parents=True, exist_ok=True)
     (folder / f"{name}.gpx").write_bytes(gpx_bytes)
@@ -81,6 +81,8 @@ def write_trip_pair(state_dir: Path, month: str, name: str, *, distance_miles: f
         summary["start_time"] = start_time
     if end_time is not None:
         summary["end_time"] = end_time
+    if duration_seconds is not None:
+        summary["duration_seconds"] = duration_seconds
     (folder / f"{name}.json").write_text(json.dumps(summary), encoding="utf-8")
 
 
@@ -200,6 +202,11 @@ class ValidationAndSelectionTests(unittest.TestCase):
             ("viewer_one_year_shared", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2025"=[0,1]}\nshared_trips=1\n', "at least two years"),
             ("viewer_bad_bounds", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2025"=[2,1]}\n', "min .* <= max"),
             ("viewer_split_extra_yr", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2025"=[0,1]}\nnew_year_splits={"2026"=1}\n', "listed in 'year_miles'"),
+            ("viewer_row_extra_yr", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2026"=[0,3]}\ntrip_rows=[{year="2025",start_offset="-05:00"}]\n', "listed in 'year_miles'"),
+            ("viewer_row_bad_off", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2026"=[0,3]}\ntrip_rows=[{year="2026",start_offset="EST"}]\n', "must match \\+-HH:MM"),
+            ("viewer_row_empty", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2026"=[0,3]}\ntrip_rows=[{year="2026"}]\n', "at least one row assertion"),
+            ("trips_bad_month", 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\nmonth_folders=["2026-3"]\n', "YYYY-MM"),
+            ("trips_bad_dur", 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\nduration_seconds=[300,200]\n', "min .* <= max"),
         ]
         for label, body, err_re in bad_cases:
             with self.subTest(case=label):
@@ -343,10 +350,15 @@ class CheckFixtureTests(unittest.TestCase):
                 scenario.check_events(self.state, step, "fail")
 
     def test_check_trips_fixtures(self):
-        write_trip_pair(self.state, "2026-12", "2026-12-10T10-00-00Z", distance_miles=1.25, gpx_bytes=b"x" * 500)
-        write_trip_pair(self.state, "2026-12", "2026-12-10T11-00-00Z", distance_miles=0.75, gpx_bytes=b"y" * 700)
+        write_trip_pair(self.state, "2026-12", "2026-12-10T10-00-00Z", distance_miles=1.25, gpx_bytes=b"x" * 500, duration_seconds=240)
+        write_trip_pair(self.state, "2026-12", "2026-12-10T11-00-00Z", distance_miles=0.75, gpx_bytes=b"y" * 700, duration_seconds=250)
         scenario.check_trips(self.state, {"count": 2, "min_count": 2, "min_distance_miles": 0.5, "max_distance_miles": 2.0,
-                                          "min_total_distance_miles": 1.9, "max_gpx_bytes": 1000}, "ok")
+                                          "min_total_distance_miles": 1.9, "max_gpx_bytes": 1000,
+                                          "month_folders": ["2026-12"], "duration_seconds": (200.0, 260.0)}, "ok")
+        with self.assertRaisesRegex(scenario.StepFailure, "expected month_folders"):
+            scenario.check_trips(self.state, {"month_folders": ["2026-11"]}, "bad-month")
+        with self.assertRaisesRegex(scenario.StepFailure, "duration_seconds 250 outside"):
+            scenario.check_trips(self.state, {"duration_seconds": (200.0, 245.0)}, "bad-dur")
         with self.assertRaisesRegex(scenario.StepFailure, "exceeds max"):
             scenario.check_trips(self.state, {"max_gpx_bytes": 600}, "big")
         with self.assertRaisesRegex(scenario.StepFailure, "expected 1"):
@@ -470,6 +482,33 @@ class CheckFixtureTests(unittest.TestCase):
             with self.subTest(case=label):
                 with self.assertRaisesRegex(ValueError, err_re):
                     vsim.evaluate_viewer_report(report, step)
+
+        dst_csv = (
+            "date,trip_id,device_id,distance_miles,duration_minutes,category,start_time,end_time,gpx_file,timing_status,row_type,received_after_close,trip_distance_miles\n"
+            "2026-03-08 01:58 EST,t-dst,emu-01,2.00,4.1,,2026-03-08T01:58:00-05:00,2026-03-08T03:02:06-04:00,2026-03/t-dst.gpx,complete,trip,,\n"
+            ",,,2.00,,all,,,,,total,,\n"
+        )
+        dst_report = {"display_tz": "America/New_York", "years": {"2026": {"csv": dst_csv, "review_html": "<main/>"}}}
+        vsim.evaluate_viewer_report(dst_report, {
+            "year_miles": {"2026": (1.8, 2.2)},
+            "new_year_splits": 0,
+            "trip_rows": [{
+                "year": "2026", "start_date": "2026-03-08", "end_date": "2026-03-08",
+                "start_offset": "-05:00", "end_offset": "-04:00",
+                "duration_minutes": (3.5, 4.8), "timing_status": "complete", "date_contains": "EST",
+            }],
+        })
+        for bad_rule, err_re in [
+            ({"year": "2026", "start_offset": "-04:00"}, "start_time offset"),
+            ({"year": "2026", "end_offset": "-05:00"}, "end_time offset"),
+            ({"year": "2026", "end_date": "2026-03-09"}, "end_time date"),
+            ({"year": "2026", "duration_minutes": (50.0, 70.0)}, "duration_minutes"),
+            ({"year": "2026", "timing_status": "partial"}, "timing_status"),
+            ({"year": "2026", "date_contains": "EDT"}, "does not contain"),
+        ]:
+            with self.subTest(bad_rule=bad_rule):
+                with self.assertRaisesRegex(ValueError, err_re):
+                    vsim.evaluate_viewer_report(dst_report, {"year_miles": {"2026": (1.8, 2.2)}, "trip_rows": [bad_rule]})
 
     def test_check_sd_fat32_fixture(self):
         sd_img = self.state / "sd.img"

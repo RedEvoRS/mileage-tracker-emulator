@@ -78,6 +78,8 @@ sets exactly one action:
     firmware journals it first, so a fixed wait can quit before it reaches the server.
   - `trips`: stored GPX+JSON pairs (`count`, `min_count`, `min_distance_miles`,
     `max_distance_miles`, `min_total_distance_miles`, `max_gpx_bytes`,
+    `month_folders` matching the exact sorted list of ingest `YYYY-MM` folder names,
+    `duration_seconds` `[min, max]` bounds on summary duration,
     `crosses_utc` verifying trackpoint timestamps span a UTC instant, and
     `end_ref` with optional `end_max_lag_seconds` [default `5`], `end_max_lead_seconds`
     [default `1`] and `trip_index` [default `0`] comparing the summary `end_time`
@@ -94,8 +96,10 @@ sets exactly one action:
     `/admin/year/<year>`) in a subprocess under `--server-python`, using the
     board's remembered `display_tz`, `MAP_TILE_URL=none`, no geocoder, and
     state under `state/<board>/viewer/`. Keys: `year_miles` (`{ "YYYY" = [min, max] }`),
-    `shared_trips`, `shares_match_total`, `new_year_splits`. Works after
-    `do = "quit"` without a live server.
+    `shared_trips`, `shares_match_total`, `new_year_splits`, and `trip_rows` (a list of
+    per-row checks `{ year, index?, start_date?, end_date?, start_offset?, end_offset?,
+    duration_minutes?, timing_status?, date_contains? }` against `/export.csv`). Works
+    after `do = "quit"` without a live server.
   - `sd`: FAT32 check via `Fat32Reader` (`present`, `absent`, or `file` + `contains`/`regex`);
     use only when the firmware is idle or after `do = "quit"`.
   - `oled`: `oled.txt` check (`exists`, `blank`, `contains`, `not_contains`, `regex`).
@@ -149,6 +153,11 @@ step = [
 | `new_year_west` | `routes/new_year_drive.route` | Same 2 mi drive across local midnight in `America/New_York` (UTC date is already 1 Jan throughout); viewer splits ~1 mi into 2025 and 2026. |
 | `new_year_east` | `routes/new_year_drive.route` | Same 2 mi drive across local midnight in `Europe/Berlin` (UTC date is still 31 Dec throughout); viewer splits ~1 mi into 2025 and 2026. |
 | `new_year_parked` | `routes/new_year_parked.route` | Drive 0.75 mi, park 3 min across midnight (under 5 min cooldown so it stays one trip), then drive 1.25 mi; viewer splits ~0.75 mi to 2025 and ~1.25 mi to 2026. |
+| `dst_spring_forward` | `routes/new_year_drive.route` | Single 2 mi drive across US DST spring-forward (`01:59 EST` → `03:00 EDT`) in `America/New_York`; checks monotonic UTC GPX, `2026-03/` ingest folder, `-05:00` → `-04:00` viewer offsets and true ~4.1 min duration. |
+| `dst_fall_back` | `routes/new_year_drive.route` | Single 2 mi drive across US DST fall-back (`01:59 EDT` → `01:00 EST`) in `America/New_York`; checks monotonic UTC GPX across the repeated hour, `2026-11/` ingest folder, `-04:00` → `-05:00` viewer offsets and positive ~4.1 min duration. |
+| `month_end_midnight` | `routes/new_year_drive.route` | Single 2 mi drive across `2026-03-31` → `2026-04-01` local midnight in `America/New_York` (UTC already April 1); checks `2026-04/` local-end-time bucketing and `2026-03-31` → `2026-04-01` viewer dates with 0 New Year splits. |
+| `leap_day` | `routes/new_year_drive.route` | Single 2 mi drive across `2024-02-28` → `2024-02-29` UTC midnight; checks leap-day handling across GPS RMC calendar validation, ingest (`2024-02/`), and viewer (`2024-02-28` → `2024-02-29`). |
+| `rtc_lost_recovery` | `routes/rtc_lost_drive.route` | `rtc lose-backup` + `gps sky off` + `power cut` raises `E3008` (`reason = "stopped"`) and `E3006`; `gps sky on` restores GPS UTC and PCF8563, records/uploads a 1 mi trip, clears both faults, and boots `RTC: valid` across soft reset. |
 | `cut_trip_sd` | `routes/cut_trip.route` | `power cut` mid-drive on microSD repairs the open GPX in place at next boot (`E4010`, `backend = "sd"`, no `E4007`), uploads once, and preserves points up to the cut. |
 | `cut_trip_littlefs` | `routes/cut_trip.route` | Same mid-drive `power cut` with no card from power-on (`sd = false`), repairing in place on internal flash (`E4010`, `backend = "littlefs"`, `E4001` active, no `E4007`). |
 | `cut_during_repair` | `routes/cut_trip.route` | Mid-drive `power cut` followed by repeated cuts at fixed delays spanning before, around/during, and after `fsck` repair; the trip still uploads once with all points up to the first cut and no `E4007`. |

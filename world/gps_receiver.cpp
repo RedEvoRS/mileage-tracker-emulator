@@ -567,7 +567,8 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
     }
     if (due(config_.rateRmc)) {
         if (hasFix) std::snprintf(buf, sizeof(buf), "GNRMC,%s,A,%s,%.3f,%.2f,%s,,,A,V", hms, ll.c_str(), spd * kKnotsPerMps, course, dmy);
-        else std::snprintf(buf, sizeof(buf), "GNRMC,%s,V,,,,,,,%s,,,N,V", hms, dmy);
+        else if (everHadFix_) std::snprintf(buf, sizeof(buf), "GNRMC,%s,V,,,,,,,%s,,,N,V", hms, dmy);
+        else std::snprintf(buf, sizeof(buf), "GNRMC,,V,,,,,,,,,,N,V");
         out += makeNmea(buf);
     }
     if (due(config_.rateVtg)) {
@@ -577,7 +578,8 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
     }
     if (due(config_.rateGga)) {
         if (hasFix) std::snprintf(buf, sizeof(buf), "GNGGA,%s,%s,1,%02u,%.2f,%.1f,M,%.1f,M,,", hms, ll.c_str(), unsigned(numSv), hdop, alt, kGeoidSepM);
-        else std::snprintf(buf, sizeof(buf), "GNGGA,%s,,,,,0,00,99.99,,,,,,", hms);
+        else if (everHadFix_) std::snprintf(buf, sizeof(buf), "GNGGA,%s,,,,,0,00,99.99,,,,,,", hms);
+        else std::snprintf(buf, sizeof(buf), "GNGGA,,,,,,0,00,99.99,,,,,,");
         out += makeNmea(buf);
     }
     if (due(config_.rateGsa)) {
@@ -622,7 +624,8 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
     }
     if (due(config_.rateGll)) {
         if (hasFix) std::snprintf(buf, sizeof(buf), "GNGLL,%s,%s,A,A", ll.c_str(), hms);
-        else std::snprintf(buf, sizeof(buf), "GNGLL,,,,,%s,V,N", hms);
+        else if (everHadFix_) std::snprintf(buf, sizeof(buf), "GNGLL,,,,,%s,V,N", hms);
+        else std::snprintf(buf, sizeof(buf), "GNGLL,,,,,,V,N");
         out += makeNmea(buf);
     }
     enqueueTx(std::move(out), epochMonoMs);

@@ -46,6 +46,9 @@ Route files are plain UTF-8 text (LF or CRLF). Blank lines and `#` comments
   incoming UART bytes, and clears RAM configuration. On power-on, it resets to
   MAX-M10S defaults, emits four `$GNTXT` boot lines, and outputs no-fix epochs
   until `timeToFixMs` has elapsed since power-on (hot start ~2 s, cold ~33 s).
+  Before the first fix, `NAV-PVT` leaves its time/date valid flags cleared and
+  NMEA `GNRMC`/`GNGGA`/`GNGLL` omit time and date fields; once a fix has been
+  acquired, later no-fix epochs retain coasted UTC time.
 - **Default output (unconfigured):** 1 Hz UTC-aligned NMEA 4.11 (`GNRMC`,
   `GNVTG`, `GNGGA`, four `GNGSA`, `GPGSV`/`GLGSV`/`GAGSV`/`GBGSV`, `GNGLL`), no
   `NAV-PVT`.

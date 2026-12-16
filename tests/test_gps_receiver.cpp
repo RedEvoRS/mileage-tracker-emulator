@@ -241,7 +241,7 @@ void testDefaultsBootAndTimeToFix() {
     assert(sv.nmeaCounts["GBGSV"] == 5);
     assert(sv.ubxPackets.empty());
 
-    // First 2 epochs (monoMs 1000, 2000 < 3000) have no fix ('V'); epochs 3..5 have fix ('A')
+    // First 2 epochs (monoMs 1000, 2000 < 3000) have no fix ('V') and no UTC yet; epochs 3..5 have fix ('A')
     int rmcIdx = 0;
     for (const auto& line : sv.nmeaLines) {
         if (line.rfind("$GNRMC,", 0) != 0) continue;
@@ -249,6 +249,8 @@ void testDefaultsBootAndTimeToFix() {
         assert(c1 != std::string::npos && c1 + 1 < line.size());
         const char status = line[c1 + 1];
         assert(status == (rmcIdx < 2 ? 'V' : 'A'));
+        if (rmcIdx < 2) assert(line.rfind("$GNRMC,,V,,,,,,,,,,N,V*", 0) == 0);
+        else assert(c1 > 7);
         ++rmcIdx;
     }
     assert(rmcIdx == 5);
@@ -543,6 +545,13 @@ void testMonRfSkyVisibleAndAntennaCheck() {
     stepTo(ms, ms + 6000, sv);
     assert(sv.nmeaLines.size() > nmeaBefore + 8);
     assert(lastRmcStatus == 'V' && lastFixType == 0);
+    // After an earlier fix, losing sky keeps coasted UTC time in void RMC sentences.
+    bool sawCoastedRmc = false;
+    for (size_t i = nmeaBefore; i < sv.nmeaLines.size(); ++i) {
+        const std::string& l = sv.nmeaLines[i];
+        if (l.rfind("$GNRMC,", 0) == 0 && l.find(",V,") == 16) sawCoastedRmc = true;
+    }
+    assert(sawCoastedRmc);
     lastRf = DebugRf{};
     rx.fromFirmware(pollRf.data(), pollRf.size(), {ms, kBaseUtcMs + static_cast<int64_t>(ms)});
     stepTo(ms, ms + 1000, sv);

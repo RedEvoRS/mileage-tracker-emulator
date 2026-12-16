@@ -1,0 +1,40 @@
+name = "rtc_lost_recovery"
+description = "RTC backup loss with no GPS sky raises E3008 and E3006; sky return sets RTC, records a timed trip, and persists across reset."
+route = "routes/rtc_lost_drive.route"
+board_sim = true
+start_utc = "2026-06-15T12:00:00Z"
+display_tz = "America/New_York"
+timeout = 360
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:", "Trip split at"]
+
+# Boot 1 sets the PCF8563 from GPS so the board starts like a deployed unit.
+# Then simulate total backup loss under no sky (`gps sky off` + `rtc lose-backup`
+# + `power cut`): Boot 2 logs invalid RTC, raises E3008 (stopped) and E3006
+# (after 120 s without UTC), then recovers on `gps sky on`, drives 1 mile,
+# uploads a cleanly timed trip, clears both faults, and boots with a valid RTC
+# after a soft reset.
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'RTC: set from gps, verified' },
+  { do = "gps sky off" },
+  { do = "rtc lose-backup" },
+  { do = "power cut" },
+  { wait = 'RTC: invalid \(stopped/VL\), will set from GPS/SNTP' },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { check = "events", raised = [3006, 3008], active = [3006, 3008], match = [{ code = 3008, transition = "raise", context = { reason = "stopped" } }], within = 60 },
+  { do = "gps sky on" },
+  { wait = 'System clock set from GPS UTC\.' },
+  { wait = 'RTC: set from gps, verified' },
+  { wait = 'Trip started: /trips/t\d+\.gpx', timeout = 90 },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 240 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)' },
+  { check = "events", cleared = [3006, 3008], no_active = true, within = 45 },
+  { do = "reset" },
+  { wait = 'RTC: valid 2026-06-15T' },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.85, max_distance_miles = 1.15, max_point_gap_seconds = 3, month_folders = ["2026-06"], duration_seconds = [100, 160] },
+  { check = "viewer", year_miles = { "2026" = [0.85, 1.15] }, new_year_splits = 0, trip_rows = [{ year = "2026", start_date = "2026-06-15", end_date = "2026-06-15", start_offset = "-04:00", end_offset = "-04:00", duration_minutes = [1.6, 2.7], timing_status = "complete", date_contains = "EDT" }] },
+  { check = "events", snapshot_accepted = true, raised = [3006, 3008], cleared = [3006, 3008], no_active = true },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]
