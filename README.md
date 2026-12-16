@@ -287,6 +287,7 @@ print an error and never stop the run.
 | `gps sky on` / `off` / `weak` / `worst` / `urban` | Switches GPS sky visibility while keeping the antenna healthy (`urban` gives 6-9 m position / 0.6-0.9 m/s speed accuracy and mild noise, passing the in-trip gate but failing the start gate): clear sky (`on`), complete fix loss (`off`), or seeded degraded-sky multipath under concrete (`weak` = typical garage where >90% of fixes fail the in-trip trust gate; `worst` = worst-plausible garage where a fraction pass with speed jitter sometimes exceeding 2 mph) | `off` prevents trips from starting (`E3002` after 2 minutes idle) or ends an active trip after 5 minutes without a fix (`E3005`, `"No GPS fix for 5 min during trip -- finalizing."`). `weak` and `worst` keep valid 3D fixes with correlated 4–15 m position walk, elevated `hAcc`/`sAcc` and speed jitter to exercise the firmware's NAV-PVT trust gate and 5-minute cooldown |
 | `gps antenna off` / `gps antenna on` | Simulates an unplugged GPS antenna (high AGC and weak satellite signals) | After the firmware's 2-minute check window, raises `E3009` (`GPS_ANTENNA_SUSPECT`); `gps antenna on` clears it on the next RF check |
 | `gps ack off` / `gps ack on` | Stops or restores `UBX-CFG-VALSET` replies from the GPS receiver | Applies at the next boot or reset: five retries time out (`E3004`, `"GPS not configured after 5 attempts"`), and after a `power cut` the firmware falls back to RMC speed |
+| `gps backup lose` | Takes away the GPS receiver's backup supply, as when the battery is disconnected too. Works with the chip running or off, and lasts across power cuts until the receiver gets a fix | At the next GPS power-on (`power cut`) the receiver outputs no UTC until its first fix. With `gps sky off` the firmware can't set its clock, raising `E3006` after 2 minutes |
 | `reset` | Sends ESP-EMU `reset --soft` inside the running emulator process | Software reset; RAM clears while the external GPS keeps its settings |
 | `power cut` | Stops ESP-EMU abruptly without the firmware's clean shutdown, resets the simulated PMU/OLED (`--board-sim`), and boots again as from power-on | Cold boot (`rst:0x1 (POWERON)`, `power-off source 0x00`). Mid-trip cuts leave the open GPX unclosed so the next boot repairs it (`fsck: repaired ...`, `E4010`) and uploads it without losing earlier trips |
 | `power cut hold` / `power resume` | Same abrupt cut as `power cut`, but leaves ESP-EMU stopped until `power resume` so offline tools can inspect `sd.img` while the chip is off | Same cold boot on `power resume` |
@@ -343,7 +344,9 @@ the same runner session.
   boots with a valid clock. A real cut of all power (battery disconnected and
   USB gone) may stop the clock too. To model that, type `rtc lose-backup`
   before `power cut`: the firmware then boots with an invalid clock and waits
-  for GPS or network time.
+  for GPS or network time. The GPS receiver also keeps UTC through a cut by
+  default, so it sends time before its first fix; add `gps backup lose` to
+  take that away as well.
 
 ### Bench builds
 

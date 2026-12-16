@@ -4,7 +4,7 @@
 import argparse
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import fnmatch
 import json
 import math
@@ -282,9 +282,33 @@ def _bounds(v: object, where: str, *, allow_zero: bool = True) -> tuple[float, f
 def _month_folders(v: object, where: str) -> list[str]:
     items = _str_list(v, where, non_empty=True)
     for i, item in enumerate(items):
-        if not MONTH_RE.fullmatch(item):
-            raise ValidationError(f"{where}[{i}]: month folder {item!r} must match YYYY-MM")
+        if not MONTH_RE.fullmatch(item) or int(item[:4]) == 0 or not 1 <= int(item[5:]) <= 12:
+            raise ValidationError(f"{where}[{i}]: month folder {item!r} must be YYYY-MM with month 01-12")
+    if len(set(items)) != len(items):
+        raise ValidationError(f"{where}: month folders must not repeat")
     return sorted(items)
+
+
+def _calendar_date(v: object, where: str) -> str:
+    text = _str(v, where).strip()
+    try:
+        if not viewer_sim.DATE_RE.fullmatch(text):
+            raise ValueError
+        date.fromisoformat(text)
+    except ValueError:
+        raise ValidationError(f"{where}: date {text!r} must be a real YYYY-MM-DD date") from None
+    return text
+
+
+def _utc_offset(v: object, where: str) -> str:
+    """+-HH:MM no further out than 14:00, the largest offset any zone uses."""
+    text = _str(v, where).strip()
+    if not viewer_sim.ISO_OFFSET_RE.fullmatch(text):
+        raise ValidationError(f"{where}: offset {text!r} must match +-HH:MM")
+    minutes = int(text[1:3]) * 60 + int(text[4:6])
+    if int(text[4:6]) > 59 or minutes > 14 * 60:
+        raise ValidationError(f"{where}: offset {text!r} must be within +-14:00 with minutes 00-59")
+    return text
 
 
 def _trip_rows(v: object, where: str) -> list[dict[str, object]]:
@@ -305,16 +329,10 @@ def _trip_rows(v: object, where: str) -> list[dict[str, object]]:
             rule["index"] = _int(item["index"], 0, f"{loc}.index")
         for key in ("start_date", "end_date"):
             if key in item:
-                text = _str(item[key], f"{loc}.{key}").strip()
-                if not viewer_sim.DATE_RE.fullmatch(text):
-                    raise ValidationError(f"{loc}.{key}: date {text!r} must match YYYY-MM-DD")
-                rule[key] = text
+                rule[key] = _calendar_date(item[key], f"{loc}.{key}")
         for key in ("start_offset", "end_offset"):
             if key in item:
-                text = _str(item[key], f"{loc}.{key}").strip()
-                if not viewer_sim.ISO_OFFSET_RE.fullmatch(text):
-                    raise ValidationError(f"{loc}.{key}: offset {text!r} must match +-HH:MM")
-                rule[key] = text
+                rule[key] = _utc_offset(item[key], f"{loc}.{key}")
         if "duration_minutes" in item:
             rule["duration_minutes"] = _bounds(item["duration_minutes"], f"{loc}.duration_minutes")
         if "timing_status" in item:
@@ -335,6 +353,7 @@ CHECK_FIELDS = {
         "snapshot_accepted": _bool, "no_active": _bool,
         "raised": _codes, "cleared": _codes, "active": _codes, "absent": _codes,
         "match": _event_matches,
+        "latest_boot": _bool,
         "within": lambda v, w: _num(v, w),
     },
     "trips": {
@@ -425,6 +444,8 @@ def _validate_step(raw: object, index: int, quit_seen: bool) -> tuple[dict[str, 
             raise ValidationError(f"{where} (events): 'within' polls the running board, so it must come before do = \"quit\"")
         if len(raw) == 2:
             raise ValidationError(f"{where} (events): 'within' needs at least one assertion")
+    if kind == "events" and out.get("latest_boot") and not any(k in out for k in ("raised", "cleared", "absent", "match")):
+        raise ValidationError(f"{where} (events): 'latest_boot' scopes 'raised', 'cleared', 'absent' or 'match'; set one")
     if kind == "trips":
         if any(k in out for k in ("end_max_lag_seconds", "end_max_lead_seconds")) and "end_ref" not in out:
             raise ValidationError(f"{where} (trips): 'end_max_lag_seconds'/'end_max_lead_seconds' require 'end_ref'")
@@ -534,23 +555,48 @@ def _parse_iso_utc(raw: str) -> datetime:
     return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def _snapshot_boot(snapshot_json: object) -> str | None:
+    try:
+        snapshot = json.loads(snapshot_json) if isinstance(snapshot_json, str) else None
+    except ValueError:
+        return None
+    boot = snapshot.get("boot_id") if isinstance(snapshot, dict) else None
+    return boot if isinstance(boot, str) and boot else None
+
+
 def check_events(state_dir: Path, step: dict[str, object], label: str) -> None:
+    """Check the ingest's diagnostics DB.
+
+    `latest_boot` limits the event-history assertions (raised, cleared, absent,
+    match) to the boot named by the newest accepted check-in, so records an
+    earlier boot left behind can't satisfy them. Conditions (active, no_active,
+    and the state half of cleared/absent) always come from that check-in.
+    """
     db_path = state_dir / "data/diagnostics/events.db"
     if not db_path.is_file():
-        if step.get("snapshot_accepted") is True or any(step.get(k) for k in ("raised", "cleared", "active", "match")):
+        if step.get("snapshot_accepted") is True or any(step.get(k) for k in ("raised", "cleared", "active", "match", "latest_boot")):
             raise StepFailure(label, f"diagnostics database missing at {db_path}")
         return
+    latest_boot = None
     try:
         with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
             row = db.execute("SELECT status_sequence FROM devices WHERE device_id=?", (DEVICE_ID,)).fetchone()
             status_seq = row[0] if row and row[0] is not None else 0
-            ev_rows = db.execute("SELECT code, canonical_json FROM events WHERE device_id=?", (DEVICE_ID,)).fetchall()
+            if step.get("latest_boot"):
+                snap = db.execute("SELECT snapshot_json FROM devices WHERE device_id=?", (DEVICE_ID,)).fetchone()
+                latest_boot = _snapshot_boot(snap[0] if snap else None)
+            ev_rows = db.execute("SELECT code, boot_id, canonical_json FROM events WHERE device_id=?", (DEVICE_ID,)).fetchall()
             cond_rows = db.execute("SELECT code, state FROM device_conditions WHERE device_id=?", (DEVICE_ID,)).fetchall()
     except sqlite3.Error as exc:
         raise StepFailure(label, f"cannot read diagnostics db: {exc}") from None
+    if step.get("latest_boot") and latest_boot is None:
+        raise StepFailure(label, "an accepted check-in naming the latest boot (none yet)")
+    scope = f" in latest boot {latest_boot[:8]}" if latest_boot else ""
     transitions: dict[int, set[str]] = {}
     parsed_events: dict[int, list[dict[str, object]]] = {}
-    for code, raw_json in ev_rows:
+    for code, boot_id, raw_json in ev_rows:
+        if latest_boot is not None and boot_id != latest_boot:
+            continue
         try:
             payload = json.loads(raw_json)
             if not isinstance(payload, dict):
@@ -565,16 +611,16 @@ def check_events(state_dir: Path, step: dict[str, object], label: str) -> None:
         raise StepFailure(label, f"snapshot_accepted={step['snapshot_accepted']} (status_sequence={status_seq})")
     for code in step.get("raised", ()):
         if not (transitions.get(code, set()) & {"raise", "notice"}):
-            raise StepFailure(label, f"E{code} raised/notice (seen: {sorted(transitions.get(code, ()))})")
+            raise StepFailure(label, f"E{code} raised/notice{scope} (seen: {sorted(transitions.get(code, ()))})")
     for code in step.get("cleared", ()):
         if "clear" not in transitions.get(code, set()) or conditions.get(code) == "active":
-            raise StepFailure(label, f"E{code} cleared (transitions={sorted(transitions.get(code, ()))}, state={conditions.get(code)!r})")
+            raise StepFailure(label, f"E{code} cleared{scope} (transitions={sorted(transitions.get(code, ()))}, state={conditions.get(code)!r})")
     for code in step.get("active", ()):
         if conditions.get(code) != "active":
             raise StepFailure(label, f"E{code} active (state={conditions.get(code)!r}, active={active})")
     for code in step.get("absent", ()):
         if (transitions.get(code, set()) & {"raise", "repeat", "notice"}) or conditions.get(code) == "active":
-            raise StepFailure(label, f"E{code} absent (transitions={sorted(transitions.get(code, ()))}, state={conditions.get(code)!r})")
+            raise StepFailure(label, f"E{code} absent{scope} (transitions={sorted(transitions.get(code, ()))}, state={conditions.get(code)!r})")
     for rule in step.get("match", ()):
         code = int(rule["code"])
         want_trans = rule.get("transition")
@@ -589,7 +635,7 @@ def check_events(state_dir: Path, step: dict[str, object], label: str) -> None:
         )
         if not matched:
             seen = [(ev.get("transition"), ev.get("context")) for ev in candidates]
-            raise StepFailure(label, f"E{code} matching transition={want_trans!r} context={want_ctx!r} (seen: {seen})")
+            raise StepFailure(label, f"E{code} matching transition={want_trans!r} context={want_ctx!r}{scope} (seen: {seen})")
     if step.get("no_active") is True and active:
         raise StepFailure(label, f"no active fault conditions (found active: {active})")
 
@@ -666,7 +712,7 @@ def check_trips(state_dir: Path, step: dict[str, object], label: str, *,
         lo, hi = step["duration_seconds"]
         if "trip_index" in step:
             trip_idx = int(step["trip_index"])
-            if trip_idx >= len(pairs):
+            if not 0 <= trip_idx < len(pairs):
                 raise StepFailure(label, f"trip_index {trip_idx} out of range (found {len(pairs)} trip(s))")
             dur_targets = [pairs[trip_idx]]
         else:

@@ -24,6 +24,27 @@ import viewer_sim
 
 ROOT = Path(__file__).resolve().parents[1]
 SKY_MODES = {"off": 0, "on": 1, "weak": 2, "worst": 3, "urban": 4}
+COMMAND_HELP = "expected: sky on|off|weak|worst|urban | antenna|ack on|off | backup lose"
+BACKUP_STATE_VERSION = 1
+
+
+def load_backup_lost(path):
+    """Whether the receiver's backup domain has lost its UTC; no file means it kept it."""
+    path = Path(path)
+    if not path.exists():
+        return False
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or state.get("version") != BACKUP_STATE_VERSION or not isinstance(state.get("lost"), bool):
+        raise ValueError(f"Unsupported GPS backup state in {path}")
+    return state["lost"]
+
+
+def save_backup_lost(path, lost):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(dict(version=BACKUP_STATE_VERSION, lost=bool(lost))) + "\n", encoding="utf-8")
+    temporary.replace(path)
 
 
 def compiler(tools_python=None):
@@ -61,8 +82,13 @@ def build_library(tools_python=None):
 
 
 class GpsModel:
-    """Receiver settings live here so a later control socket can call apply()."""
-    def __init__(self, library, route, route_start_ms):
+    """Receiver settings live here so a later control socket can call apply().
+
+    `backup_path` keeps the receiver's backup-domain state between processes:
+    the runner starts a new gps_sim after every power cut, and a receiver whose
+    backup was lost must come up without UTC until it gets a fix.
+    """
+    def __init__(self, library, route, route_start_ms, backup_path=None):
         self.lib = ct.CDLL(str(library))
         definitions = {
             "create": ([], ct.c_void_p), "destroy": ([ct.c_void_p], None),
@@ -70,6 +96,7 @@ class GpsModel:
             "load_route": ([ct.c_void_p, ct.c_char_p, ct.c_int64], ct.c_int),
             "apply": ([ct.c_void_p, *([ct.c_int] * 4), ct.c_uint32, ct.c_uint64, ct.c_int64], ct.c_int),
             "rebase": ([ct.c_void_p, ct.c_uint64, ct.c_int64], ct.c_int),
+            "lose_backup": ([ct.c_void_p], ct.c_int), "backup_lost": ([ct.c_void_p], ct.c_int),
             "from_firmware": ([ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_uint64, ct.c_int64], ct.c_int),
             "to_firmware": ([ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_uint64, ct.c_int64], ct.c_int),
             "next_byte_ms": ([ct.c_void_p], ct.c_uint64),
@@ -83,8 +110,13 @@ class GpsModel:
             raise RuntimeError("Cannot allocate GPS model")
         self.settings = dict(powered=True, antenna=True, sky=True, ack=0, fix_ms=2000)
         self.buffer = ct.create_string_buffer(4096)
+        self.backup_path = Path(backup_path) if backup_path else None
+        self.backup_saved = False
         try:
             self.check(self.lib.gps_load_route(self.handle, os.fsencode(route), route_start_ms))
+            if self.backup_path is not None and load_backup_lost(self.backup_path):
+                self.check(self.lib.gps_lose_backup(self.handle))  # before the first power-on
+                self.backup_saved = True
         except Exception:
             self.close()
             raise
@@ -99,6 +131,23 @@ class GpsModel:
 
     def rebase(self, mono_ms, utc_ms):
         self.check(self.lib.gps_rebase(self.handle, mono_ms, utc_ms))
+
+    def lose_backup(self):
+        """The backup supply goes too: the next receiver power-on has no UTC until a fix."""
+        self.check(self.lib.gps_lose_backup(self.handle))
+        self.sync_backup()
+
+    def backup_lost(self):
+        return bool(self.lib.gps_backup_lost(self.handle))
+
+    def sync_backup(self):
+        """Save the backup state when it changes (a lose, or the first fix after one)."""
+        if not self.handle or self.backup_path is None:
+            return
+        lost = self.backup_lost()
+        if lost != self.backup_saved:
+            save_backup_lost(self.backup_path, lost)
+            self.backup_saved = lost
 
     def from_firmware(self, data, mono_ms, utc_ms):
         self.check(self.lib.gps_from_firmware(self.handle, data, len(data), mono_ms, utc_ms))
@@ -262,8 +311,11 @@ class CosimClock:
 def apply_command(model, line, now):
     words = line.strip().lower().split()
     if len(words) != 2:
-        raise ValueError("expected: sky on|off|weak|worst|urban | antenna|ack on|off")
+        raise ValueError(COMMAND_HELP)
     name, value = words
+    if name == "backup" and value == "lose":
+        model.lose_backup()  # takes effect at the receiver's next power-on
+        return
     if name == "sky" and value in SKY_MODES:
         model.settings["sky"] = SKY_MODES[value]
     elif name == "antenna" and value in ("on", "off"):
@@ -271,7 +323,7 @@ def apply_command(model, line, now):
     elif name == "ack" and value in ("on", "off"):
         model.settings["ack"] = 0 if value == "on" else 2
     else:
-        raise ValueError("expected: sky on|off|weak|worst|urban | antenna|ack on|off")
+        raise ValueError(COMMAND_HELP)
     model.apply(*now)
 
 
@@ -346,7 +398,9 @@ def serve(args):
     start_utc = getattr(args, "start_utc", None)
     start_utc_ns = viewer_sim.parse_start_utc(start_utc) if isinstance(start_utc, str) and start_utc else None
     world = WorldClock(args.world_state, args.route, start_utc_ns=start_utc_ns)
-    model = GpsModel(args.library, args.route, world.route_start_ns // 1_000_000)
+    backup_state = getattr(args, "backup_state", None)
+    backup_path = backup_state if isinstance(backup_state, (str, Path)) and str(backup_state) else None
+    model = GpsModel(args.library, args.route, world.route_start_ns // 1_000_000, backup_path)
     sky_arg = getattr(args, "sky", None)
     if sky_arg in SKY_MODES:
         model.settings["sky"] = SKY_MODES[sky_arg]
@@ -408,6 +462,7 @@ def serve(args):
                 print(f"Parked GPS continues: sim={sim_ns/1e9:.1f}s, UART sent={sent} B, world UTC={utc_text(world.utc_ns)}; clock {'held' if args.fast else 'observed'}", flush=True)
             if time.monotonic() - saved_at >= 1:
                 world.save()
+                model.sync_backup()
                 saved_at = time.monotonic()
             if 41 in message and args.fast:
                 clock.grant(int(args.quantum_ms * 1_000_000))
@@ -425,6 +480,7 @@ def shutdown(world, model, socks, sent):
     """
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     world.save()
+    model.sync_backup()
     model.close()
     for sock in socks:
         if sock:
@@ -452,6 +508,8 @@ def main():
     parser.add_argument("--antenna", choices=("on", "off"), default="on")
     parser.add_argument("--ack", choices=("on", "off"), default="on")
     parser.add_argument("--start-utc", help="Initial world UTC (ISO-8601 with Z; fresh board only)")
+    parser.add_argument("--backup-state", type=Path,
+                        help="JSON file that keeps GPS backup loss across power cuts (default: backup always kept)")
     args = parser.parse_args()
     if args.start_utc:
         try:

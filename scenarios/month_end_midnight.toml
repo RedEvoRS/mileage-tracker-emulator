@@ -8,8 +8,10 @@ timeout = 300
 forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:", "Trip split at"]
 
 # EDT is UTC-4, so 2026-04-01 00:00:00 local is 2026-04-01T04:00:00Z.
-# Ingest buckets by local end time (2026-04/), while the viewer preserves the
-# 2026-03-31 start date and 2026-04-01 end date with zero New Year splits.
+# Ingest files the trip by its end time (2026-04/), not its 2026-03-31 start
+# date. UTC is already April for the whole trip, so this can't tell local from
+# UTC bucketing; new_year_east covers that. The viewer keeps the 2026-03-31
+# start date and 2026-04-01 end date with zero New Year splits.
 step = [
   { wait = 'Setup complete\. Logging trips\.' },
   { wait = 'GPS configured on attempt' },

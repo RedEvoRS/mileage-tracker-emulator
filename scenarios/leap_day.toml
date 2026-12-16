@@ -10,9 +10,10 @@ forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:", "Trip split at"]
 # ingest (2024-02/) and viewer export all prove Feb 29 is not skipped to Mar 1.
 # PCF8563's supported calendar starts at 2026-01-01 (kFirstUtc), so E3008 stays
 # active while GPS UTC (E3006 absent) keeps the system clock synced.
+# The clock-set line can come before or after "GPS configured", so this waits
+# only for it; loop() prints it, and loop() starts after "Setup complete".
 step = [
   { wait = 'Setup complete\. Logging trips\.' },
-  { wait = 'GPS configured on attempt' },
   { wait = 'System clock set from GPS UTC\.' },
   { wait = 'Trip started: /trips/t\d+\.gpx' },
   { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 240 },
@@ -21,6 +22,6 @@ step = [
   { do = "quit" },
   { check = "trips", count = 1, min_distance_miles = 1.8, max_distance_miles = 2.2, crosses_utc = "2024-02-29T00:00:00Z", max_point_gap_seconds = 3, month_folders = ["2024-02"], duration_seconds = [210, 290] },
   { check = "viewer", year_miles = { "2024" = [1.8, 2.2] }, new_year_splits = 0, trip_rows = [{ year = "2024", start_date = "2024-02-28", end_date = "2024-02-29", start_offset = "+00:00", end_offset = "+00:00", duration_minutes = [3.3, 4.9], timing_status = "complete", date_contains = "2024-02-28" }] },
-  { check = "events", snapshot_accepted = true, active = [3008], absent = [3006] },
+  { check = "events", snapshot_accepted = true, active = [3008], absent = [3006, 4001, 4006, 5003, 5004] },
   { check = "sd", absent = ["/trips/*.gpx"] },
 ]

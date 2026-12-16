@@ -50,6 +50,10 @@ private:
     std::vector<Leg> legs_;
 };
 
+// UTC is modelled apart from position. The board feeds the receiver's backup
+// domain (V_BCKP) from the battery, so by default its RTC keeps UTC across a
+// power cut and NMEA/NAV-PVT carry time before the first fix. loseBackup()
+// models that supply also going: the next power-on has no UTC until a fix.
 class GpsReceiver {
 public:
     GpsReceiver();
@@ -60,6 +64,9 @@ public:
     size_t toFirmware(uint8_t* out, size_t max, const WorldClock& now);          // bytes due by `now`, paced at 960 B/s
     uint64_t nextByteMonoMs() const;     // earliest monoMs when more bytes are due (UINT64_MAX if none)
     uint8_t dynamicModel() const { return config_.dynModel; }
+    void loseBackup();                   // backup domain loses its RTC: the next power-on has no UTC until a fix
+    bool backupLost() const { return backupLossPending_ || !backupUtc_; } // until a fix after a later power-on
+    bool utcValid() const { return utcValid_; } // NMEA time/date and NAV-PVT validDate/validTime this epoch
 
 private:
     struct Config { uint8_t rateRmc = 1, rateGga = 1, rateGsv = 1, rateGsa = 1, rateVtg = 1, rateGll = 1, rateNavPvt = 0, dynModel = 0; };
@@ -85,7 +92,10 @@ private:
     Config config_;
     const GpsRoute* route_ = nullptr;
     int64_t routeStartUtcMs_ = 0, lastUtcMs_ = 0, nextEpochUtcMs_ = 0;
-    bool clockSynced_ = false, everHadFix_ = false;
+    bool clockSynced_ = false;
+    bool utcValid_ = false;          // receiver knows UTC: from backup at power-on, or from a fix
+    bool backupUtc_ = true;          // backup RTC holds UTC (retained by default, as on the board)
+    bool backupLossPending_ = false; // loseBackup() takes effect at the next power-on
     uint64_t powerOnMonoMs_ = 0, powerAgeMs_ = 0, lastMonoMs_ = 0, epochIndex_ = 0, txWireFreeUnits_ = 0;
     size_t txQueuedBytes_ = 0;
     std::deque<TxBurst> txQueue_;

@@ -8,27 +8,32 @@ timeout = 360
 forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:", "Trip split at"]
 
 # Boot 1 sets the PCF8563 from GPS so the board starts like a deployed unit.
-# Then simulate total backup loss under no sky (`gps sky off` + `rtc lose-backup`
-# + `power cut`): Boot 2 logs invalid RTC, raises E3008 (stopped) and E3006
-# (after 120 s without UTC), then recovers on `gps sky on`, drives 1 mile,
-# uploads a cleanly timed trip, clears both faults, and boots with a valid RTC
-# after a soft reset.
+# Then simulate a cut of all power, backup supplies included, under no sky
+# (`gps sky off` + `gps backup lose` + `rtc lose-backup` + `power cut`). The
+# GPS then has no UTC until a fix, so Boot 2 logs invalid RTC, raises E3008
+# (stopped) and E3006 (after 120 s without UTC), then recovers on
+# `gps sky on`, drives 1 mile, uploads a cleanly timed trip, clears both
+# faults, and boots with a valid RTC after a soft reset.
+# A fresh simulated PCF8563 starts with VL set, so Boot 1 also raises and
+# clears E3008. The two checks on the running board use `latest_boot` so only
+# Boot 2's own records count.
 step = [
   { wait = 'Setup complete\. Logging trips\.' },
   { wait = 'RTC: set from gps, verified' },
   { do = "gps sky off" },
+  { do = "gps backup lose" },
   { do = "rtc lose-backup" },
   { do = "power cut" },
   { wait = 'RTC: invalid \(stopped/VL\), will set from GPS/SNTP' },
   { wait = 'Setup complete\. Logging trips\.' },
-  { check = "events", raised = [3006, 3008], active = [3006, 3008], match = [{ code = 3008, transition = "raise", context = { reason = "stopped" } }], within = 60 },
+  { check = "events", latest_boot = true, raised = [3006, 3008], active = [3006, 3008], match = [{ code = 3008, transition = "raise", context = { reason = "stopped" } }], within = 120 },
   { do = "gps sky on" },
   { wait = 'System clock set from GPS UTC\.' },
   { wait = 'RTC: set from gps, verified' },
   { wait = 'Trip started: /trips/t\d+\.gpx', timeout = 90 },
   { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 240 },
   { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)' },
-  { check = "events", cleared = [3006, 3008], no_active = true, within = 45 },
+  { check = "events", latest_boot = true, cleared = [3006, 3008], no_active = true, within = 45 },
   { do = "reset" },
   { wait = 'RTC: valid 2026-06-15T' },
   { wait = 'Setup complete\. Logging trips\.' },

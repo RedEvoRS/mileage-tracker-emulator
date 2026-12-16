@@ -1,8 +1,9 @@
 # Synthetic 1-mile drive preceded by a park long enough for an initial RTC set,
-# a cold boot with backup loss and no GPS sky (>120 s for E3006), and GPS recovery.
+# a cold boot with backup loss and no GPS sky (>120 s for E3006, plus up to
+# 30 s for the upload that reports it), and GPS recovery before the drive.
 # Whole-degree origin only; no real coordinates.
 origin 45 -93 260
 
-park 230
+park 270
 drive 0 1mi 30
 park 1

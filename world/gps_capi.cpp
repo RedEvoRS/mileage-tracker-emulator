@@ -50,6 +50,10 @@ GPS_API int gps_apply(Model* model, int powered, int antenna, int sky, int ack,
         model->receiver.apply(settings, {monoMs, utcMs});
     });
 }
+GPS_API int gps_lose_backup(Model* model) noexcept {
+    return guarded(model, [&] { model->receiver.loseBackup(); });
+}
+GPS_API int gps_backup_lost(Model* model) noexcept { return model && model->receiver.backupLost() ? 1 : 0; }
 GPS_API int gps_rebase(Model* model, uint64_t monoMs, int64_t utcMs) noexcept {
     return guarded(model, [&] { model->receiver.rebaseClock({monoMs, utcMs}); });
 }

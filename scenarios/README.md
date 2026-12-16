@@ -61,6 +61,11 @@ sets exactly one action:
   run with the firmware idle. Optional `capture_utc = "<name>"` saves the first
   ISO-8601 UTC timestamp in the control reply (for example `do = "gps status"`
   returns the GPS world clock); it cannot be used with `quit`.
+  The GPS receiver keeps UTC across a `power cut` by default, as its backup supply
+  does on the board, so the firmware gets time from void RMC sentences before the
+  first fix. `do = "gps backup lose"` makes the next GPS power-on start with no
+  UTC until a fix, like `rtc lose-backup` does for the PCF8563; it lasts across
+  power cuts until the receiver gets a fix.
 - `wait = "<regex>"` — wait for `count` (default `1`) matches on `stream` (`serial`,
   `board`, `server`, `control`, `runner`, `gps`; default `serial`) within `timeout`
   (default `60` s). Matching advances the cursor so earlier lines never re-match.
@@ -76,10 +81,16 @@ sets exactly one action:
     about once a second while the board keeps running, until the assertions hold or
     the time runs out. Use it to wait for a condition change to be uploaded: the
     firmware journals it first, so a fixed wait can quit before it reaches the server.
+    By default `raised`, `cleared`, `absent` and `match` look at every boot's records.
+    `latest_boot = true` limits them to the boot named by the newest accepted
+    check-in, so a record an earlier boot left behind can't satisfy them; the
+    check keeps failing until that boot has checked in. `active`, `no_active` and
+    the condition half of `cleared`/`absent` always come from the newest check-in.
   - `trips`: stored GPX+JSON pairs (`count`, `min_count`, `min_distance_miles`,
     `max_distance_miles`, `min_total_distance_miles`, `max_gpx_bytes`,
     `month_folders` matching the exact sorted list of ingest `YYYY-MM` folder names,
-    `duration_seconds` `[min, max]` bounds on summary duration,
+    `duration_seconds` `[min, max]` bounds on summary duration (every trip, or
+    only the one `trip_index` selects),
     `crosses_utc` verifying trackpoint timestamps span a UTC instant, and
     `end_ref` with optional `end_max_lag_seconds` [default `5`], `end_max_lead_seconds`
     [default `1`] and `trip_index` [default `0`] comparing the summary `end_time`
@@ -98,7 +109,11 @@ sets exactly one action:
     state under `state/<board>/viewer/`. Keys: `year_miles` (`{ "YYYY" = [min, max] }`),
     `shared_trips`, `shares_match_total`, `new_year_splits`, and `trip_rows` (a list of
     per-row checks `{ year, index?, start_date?, end_date?, start_offset?, end_offset?,
-    duration_minutes?, timing_status?, date_contains? }` against `/export.csv`). Works
+    duration_minutes?, timing_status?, date_contains? }` against `/export.csv`).
+    `index` (default `0`) counts that year's trips in ascending order of their start
+    instant in UTC, so the order holds across a DST change; trips without a start
+    time come last and `trip_id` breaks ties. Dates and offsets are read from the
+    complete exported timestamp, and a malformed one fails the check. Works
     after `do = "quit"` without a live server.
   - `sd`: FAT32 check via `Fat32Reader` (`present`, `absent`, or `file` + `contains`/`regex`);
     use only when the firmware is idle or after `do = "quit"`.
@@ -151,13 +166,13 @@ step = [
 | `loop_hang` | `routes/quick_trip.route` | Bench build with `WATCHDOG_BENCH_HANG`: the main loop stops feeding the 60 s watchdog, the chip resets, and that boot reports `E1003` and carries on. Then a restart on normal firmware. |
 | `new_year_utc` | `routes/new_year_drive.route` | Single 2 mi drive across 2025-12-31 → 2026-01-01 in `UTC` with `--board-sim`; GPX crosses midnight and viewer splits ~1 mi into each year (1 New Year split). |
 | `new_year_west` | `routes/new_year_drive.route` | Same 2 mi drive across local midnight in `America/New_York` (UTC date is already 1 Jan throughout); viewer splits ~1 mi into 2025 and 2026. |
-| `new_year_east` | `routes/new_year_drive.route` | Same 2 mi drive across local midnight in `Europe/Berlin` (UTC date is still 31 Dec throughout); viewer splits ~1 mi into 2025 and 2026. |
+| `new_year_east` | `routes/new_year_drive.route` | Same 2 mi drive across local midnight in `Europe/Berlin` (UTC date is still 31 Dec throughout); ingest files it by local end time under `2026-01/` (UTC would give `2025-12/`); viewer splits ~1 mi into 2025 and 2026. |
 | `new_year_parked` | `routes/new_year_parked.route` | Drive 0.75 mi, park 3 min across midnight (under 5 min cooldown so it stays one trip), then drive 1.25 mi; viewer splits ~0.75 mi to 2025 and ~1.25 mi to 2026. |
 | `dst_spring_forward` | `routes/new_year_drive.route` | Single 2 mi drive across US DST spring-forward (`01:59 EST` → `03:00 EDT`) in `America/New_York`; checks monotonic UTC GPX, `2026-03/` ingest folder, `-05:00` → `-04:00` viewer offsets and true ~4.1 min duration. |
 | `dst_fall_back` | `routes/new_year_drive.route` | Single 2 mi drive across US DST fall-back (`01:59 EDT` → `01:00 EST`) in `America/New_York`; checks monotonic UTC GPX across the repeated hour, `2026-11/` ingest folder, `-04:00` → `-05:00` viewer offsets and positive ~4.1 min duration. |
-| `month_end_midnight` | `routes/new_year_drive.route` | Single 2 mi drive across `2026-03-31` → `2026-04-01` local midnight in `America/New_York` (UTC already April 1); checks `2026-04/` local-end-time bucketing and `2026-03-31` → `2026-04-01` viewer dates with 0 New Year splits. |
+| `month_end_midnight` | `routes/new_year_drive.route` | Single 2 mi drive across `2026-03-31` → `2026-04-01` local midnight in `America/New_York` (UTC already April 1); checks ingest files it by end time (`2026-04/`), not start date; UTC is April too, so `new_year_east` covers local against UTC. Viewer dates `2026-03-31` → `2026-04-01` with 0 New Year splits. |
 | `leap_day` | `routes/new_year_drive.route` | Single 2 mi drive across `2024-02-28` → `2024-02-29` UTC midnight; checks leap-day handling across GPS RMC calendar validation, ingest (`2024-02/`), and viewer (`2024-02-28` → `2024-02-29`). |
-| `rtc_lost_recovery` | `routes/rtc_lost_drive.route` | `rtc lose-backup` + `gps sky off` + `power cut` raises `E3008` (`reason = "stopped"`) and `E3006`; `gps sky on` restores GPS UTC and PCF8563, records/uploads a 1 mi trip, clears both faults, and boots `RTC: valid` across soft reset. |
+| `rtc_lost_recovery` | `routes/rtc_lost_drive.route` | `gps sky off` + `gps backup lose` + `rtc lose-backup` + `power cut` raises `E3008` (`reason = "stopped"`) and `E3006` in the second boot (`latest_boot`); `gps sky on` restores GPS UTC and PCF8563, records/uploads a 1 mi trip, clears both faults in that boot, and boots `RTC: valid` across soft reset. |
 | `cut_trip_sd` | `routes/cut_trip.route` | `power cut` mid-drive on microSD repairs the open GPX in place at next boot (`E4010`, `backend = "sd"`, no `E4007`), uploads once, and preserves points up to the cut. |
 | `cut_trip_littlefs` | `routes/cut_trip.route` | Same mid-drive `power cut` with no card from power-on (`sd = false`), repairing in place on internal flash (`E4010`, `backend = "littlefs"`, `E4001` active, no `E4007`). |
 | `cut_during_repair` | `routes/cut_trip.route` | Mid-drive `power cut` followed by repeated cuts at fixed delays spanning before, around/during, and after `fsck` repair; the trip still uploads once with all points up to the first cut and no `E4007`. |

@@ -29,6 +29,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import card_swap
 import gdb_wifi
+import gps_sim
 import viewer_sim
 import web_ui
 
@@ -45,6 +46,7 @@ CHECKPOINT_TMP_NAME = "flash.ckpt.tmp"
 # Compile-time defines from --define: a plain name, optionally =<decimal number>.
 DEFINE_PATTERN = re.compile(r"[A-Z][A-Z0-9_]{0,63}(=[0-9]{1,10})?")
 FLASH_BACKUP_NAME = "flash.bin.bak"
+GPS_BACKUP_NAME = "gps_backup.json"
 RUNNING_MARKER_NAME = "flash.running"
 DEFAULT_CHECKPOINT_SECONDS = 5.0
 BOARD_COMMANDS = frozenset({"usb", "boot", "battery", "battery-mv", "die", "air", "rtc"})
@@ -587,7 +589,7 @@ def gps_command(args, state, uart, cosim, gps_control, gps_state, *, start_utc=N
                "--control", address(gps_control),
                "--sky", gps_state["sky"], "--antenna", gps_state["antenna"], "--ack", gps_state["ack"],
                "--route", str(args.route), "--library", str(args.gps_library),
-               "--world-state", str(state / "world.json")]
+               "--world-state", str(state / "world.json"), "--backup-state", str(state / GPS_BACKUP_NAME)]
     if args.fast:
         command += ["--fast"]
     if start_utc:
@@ -656,8 +658,9 @@ class Controller:
                  power_cut_hold=None, power_resume=None, inspect_chip=None, select_firmware=None,
                  wifi_control=None, wifi_fallback_reason=None, usb_on=True, sd_inserted=True,
                  reseat_hold_ms=card_swap.RESEAT_HOLD_MS, card_guard=None, notify=print,
-                 sleep=time.sleep, clock=time.monotonic):
+                 sleep=time.sleep, clock=time.monotonic, gps_backup_path=None):
         self.sd_path = Path(sd_path)
+        self.gps_backup_path = Path(gps_backup_path) if gps_backup_path else None
         self.has_board = bool(has_board)
         self._emu_running = emu_running
         self._emu_control = emu_control
@@ -787,7 +790,7 @@ class Controller:
                 return "error usage: help"
             board_help = "; board: usb, power short|long, boot, battery, battery-mv, die, air, rtc" if self.has_board else ""
             return ("ok commands: sd out|in|reseat [ms]|guard, wifi off|on, server down|up|token wrong|right|error on|off|delay <s|off>, "
-                    f"gps sky on|off|weak|worst|urban, gps antenna|ack off|on, gps status, reset, power cut [hold], power resume, quit{board_help}")
+                    f"gps sky on|off|weak|worst|urban, gps antenna|ack off|on, gps backup lose, gps status, reset, power cut [hold], power resume, quit{board_help}")
         if head == "inspect" and self._inspect_chip and words[1:] in (["hold"], ["release"]):
             return self._inspect_chip(words[1] == "hold")
         if head == "firmware" and self._select_firmware and len(words) == 2:
@@ -996,7 +999,19 @@ class Controller:
                     return f"ok gps {kind} {state}"
                 self.gps_state[kind] = state
                 return f"ok gps {kind} {state} (saved for next boot)"
-            return "error usage: gps sky on|off|weak|worst|urban | gps antenna|ack off|on | gps status"
+            if words == ["gps", "backup", "lose"]:
+                # Like `rtc lose-backup`: it lasts across power cuts until the receiver gets a fix.
+                note = "the next GPS power-on has no UTC until a fix"
+                if self._emu_running():
+                    reply = self._gps_control("backup lose")
+                    if not reply.startswith("ok"):
+                        return f"error {reply or 'no reply from GPS'}"
+                    return f"ok gps backup lose ({note})"
+                if self.gps_backup_path is None:
+                    return "error gps backup lose is unavailable"
+                gps_sim.save_backup_lost(self.gps_backup_path, True)
+                return f"ok gps backup lose (saved for next boot; {note})"
+            return "error usage: gps sky on|off|weak|worst|urban | gps antenna|ack off|on | gps backup lose | gps status"
         if head in BOARD_COMMANDS:
             if not self.has_board:
                 return f"error {head} requires --board-sim"
@@ -1210,6 +1225,7 @@ def run(args, state, config, merged, elf, lock_fd=None):
         reseat_hold_ms=args.reseat_hold_ms,
         notify=lambda message: print(message, flush=True),
         sd_inserted=not getattr(args, "no_sd", False),
+        gps_backup_path=state / GPS_BACKUP_NAME,
     )
     web_server = None
     route_schedule = None
@@ -1308,7 +1324,7 @@ def run(args, state, config, merged, elf, lock_fd=None):
                 session.events.put(("input", line.strip()))
 
         threading.Thread(target=keyboard, daemon=True).start()
-        print("Commands: sd out|in, wifi off|on, server down|up|token|error|delay, gps sky|antenna|ack|status, "
+        print("Commands: sd out|in, wifi off|on, server down|up|token|error|delay, gps sky|antenna|ack|backup|status, "
               "reset, power cut, help, quit" + (", or board commands." if board else "."), flush=True)
         while True:
             try:
