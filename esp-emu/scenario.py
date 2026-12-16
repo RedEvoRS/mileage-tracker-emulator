@@ -4,7 +4,7 @@
 import argparse
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import fnmatch
 import json
 import math
@@ -269,11 +269,91 @@ def _new_year_splits(v: object, where: str) -> int | dict[str, int]:
     return _int(v, 0, where)
 
 
+def _bounds(v: object, where: str, *, allow_zero: bool = True) -> tuple[float, float]:
+    if not isinstance(v, list) or len(v) != 2:
+        raise ValidationError(f"{where}: must be a 2-element [min, max] list")
+    lo = _num(v[0], f"{where}[0]", allow_zero=allow_zero)
+    hi = _num(v[1], f"{where}[1]", allow_zero=allow_zero)
+    if lo > hi:
+        raise ValidationError(f"{where}: min ({lo}) must be <= max ({hi})")
+    return (lo, hi)
+
+
+def _month_folders(v: object, where: str) -> list[str]:
+    items = _str_list(v, where, non_empty=True)
+    for i, item in enumerate(items):
+        if not MONTH_RE.fullmatch(item) or int(item[:4]) == 0 or not 1 <= int(item[5:]) <= 12:
+            raise ValidationError(f"{where}[{i}]: month folder {item!r} must be YYYY-MM with month 01-12")
+    if len(set(items)) != len(items):
+        raise ValidationError(f"{where}: month folders must not repeat")
+    return sorted(items)
+
+
+def _calendar_date(v: object, where: str) -> str:
+    text = _str(v, where).strip()
+    try:
+        if not viewer_sim.DATE_RE.fullmatch(text):
+            raise ValueError
+        date.fromisoformat(text)
+    except ValueError:
+        raise ValidationError(f"{where}: date {text!r} must be a real YYYY-MM-DD date") from None
+    return text
+
+
+def _utc_offset(v: object, where: str) -> str:
+    """+-HH:MM no further out than 14:00, the largest offset any zone uses."""
+    text = _str(v, where).strip()
+    if not viewer_sim.ISO_OFFSET_RE.fullmatch(text):
+        raise ValidationError(f"{where}: offset {text!r} must match +-HH:MM")
+    minutes = int(text[1:3]) * 60 + int(text[4:6])
+    if int(text[4:6]) > 59 or minutes > 14 * 60:
+        raise ValidationError(f"{where}: offset {text!r} must be within +-14:00 with minutes 00-59")
+    return text
+
+
+def _trip_rows(v: object, where: str) -> list[dict[str, object]]:
+    if not isinstance(v, list) or not v:
+        raise ValidationError(f"{where}: must be a non-empty list of trip row tables")
+    allowed = {"year", "index", "start_date", "end_date", "start_offset", "end_offset",
+               "duration_minutes", "timing_status", "date_contains"}
+    out: list[dict[str, object]] = []
+    for i, item in enumerate(v):
+        loc = f"{where}[{i}]"
+        if not isinstance(item, dict):
+            raise ValidationError(f"{loc}: must be a table")
+        _check_keys(item, allowed, loc)
+        if "year" not in item:
+            raise ValidationError(f"{loc}: missing required key 'year'")
+        rule: dict[str, object] = {"year": _year_key(item["year"], f"{loc}.year")}
+        if "index" in item:
+            rule["index"] = _int(item["index"], 0, f"{loc}.index")
+        for key in ("start_date", "end_date"):
+            if key in item:
+                rule[key] = _calendar_date(item[key], f"{loc}.{key}")
+        for key in ("start_offset", "end_offset"):
+            if key in item:
+                rule[key] = _utc_offset(item[key], f"{loc}.{key}")
+        if "duration_minutes" in item:
+            rule["duration_minutes"] = _bounds(item["duration_minutes"], f"{loc}.duration_minutes")
+        if "timing_status" in item:
+            status = _str(item["timing_status"], f"{loc}.timing_status").strip()
+            if status not in ("complete", "partial", "untimed"):
+                raise ValidationError(f"{loc}.timing_status: must be complete, partial or untimed")
+            rule["timing_status"] = status
+        if "date_contains" in item:
+            rule["date_contains"] = _str(item["date_contains"], f"{loc}.date_contains")
+        if len(rule) == 1 or (len(rule) == 2 and "index" in rule):
+            raise ValidationError(f"{loc}: must specify at least one row assertion")
+        out.append(rule)
+    return out
+
+
 CHECK_FIELDS = {
     "events": {
         "snapshot_accepted": _bool, "no_active": _bool,
         "raised": _codes, "cleared": _codes, "active": _codes, "absent": _codes,
         "match": _event_matches,
+        "latest_boot": _bool,
         "within": lambda v, w: _num(v, w),
     },
     "trips": {
@@ -282,6 +362,8 @@ CHECK_FIELDS = {
         "min_distance_miles": lambda v, w: _num(v, w, True),
         "max_distance_miles": lambda v, w: _num(v, w, True),
         "min_total_distance_miles": lambda v, w: _num(v, w, True),
+        "month_folders": _month_folders,
+        "duration_seconds": _bounds,
         "crosses_utc": _start_utc,
         "crosses_ref": _ref_name,
         "end_ref": _ref_name,
@@ -301,6 +383,7 @@ CHECK_FIELDS = {
         "shared_trips": lambda v, w: _int(v, 0, w),
         "shares_match_total": _bool,
         "new_year_splits": _new_year_splits,
+        "trip_rows": _trip_rows,
     },
 }
 
@@ -361,11 +444,13 @@ def _validate_step(raw: object, index: int, quit_seen: bool) -> tuple[dict[str, 
             raise ValidationError(f"{where} (events): 'within' polls the running board, so it must come before do = \"quit\"")
         if len(raw) == 2:
             raise ValidationError(f"{where} (events): 'within' needs at least one assertion")
+    if kind == "events" and out.get("latest_boot") and not any(k in out for k in ("raised", "cleared", "absent", "match")):
+        raise ValidationError(f"{where} (events): 'latest_boot' scopes 'raised', 'cleared', 'absent' or 'match'; set one")
     if kind == "trips":
         if any(k in out for k in ("end_max_lag_seconds", "end_max_lead_seconds")) and "end_ref" not in out:
             raise ValidationError(f"{where} (trips): 'end_max_lag_seconds'/'end_max_lead_seconds' require 'end_ref'")
-        if "trip_index" in out and not any(k in out for k in ("end_ref", "crosses_ref", "max_point_gap_seconds")):
-            raise ValidationError(f"{where} (trips): 'trip_index' requires 'end_ref', 'crosses_ref' or 'max_point_gap_seconds'")
+        if "trip_index" in out and not any(k in out for k in ("end_ref", "crosses_ref", "max_point_gap_seconds", "duration_seconds")):
+            raise ValidationError(f"{where} (trips): 'trip_index' requires 'end_ref', 'crosses_ref', 'max_point_gap_seconds' or 'duration_seconds'")
     if kind == "sd" and ("file" in out) != ("contains" in out or "regex" in out):
         raise ValidationError(f"{where} (sd): 'file' must be paired with 'contains' and/or 'regex'")
     if kind == "forbid":
@@ -380,6 +465,10 @@ def _validate_step(raw: object, index: int, quit_seen: bool) -> tuple[dict[str, 
             raise ValidationError(f"{where} (viewer): 'shared_trips'/'shares_match_total' require at least two years")
         if isinstance(out.get("new_year_splits"), dict) and not set(out["new_year_splits"]).issubset(years):
             raise ValidationError(f"{where} (viewer): 'new_year_splits' years must be listed in 'year_miles'")
+        if "trip_rows" in out:
+            row_years = {str(r["year"]) for r in out["trip_rows"]}
+            if not row_years.issubset(years):
+                raise ValidationError(f"{where} (viewer): 'trip_rows' years must be listed in 'year_miles'")
     return out, quit_seen
 
 
@@ -466,23 +555,48 @@ def _parse_iso_utc(raw: str) -> datetime:
     return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def _snapshot_boot(snapshot_json: object) -> str | None:
+    try:
+        snapshot = json.loads(snapshot_json) if isinstance(snapshot_json, str) else None
+    except ValueError:
+        return None
+    boot = snapshot.get("boot_id") if isinstance(snapshot, dict) else None
+    return boot if isinstance(boot, str) and boot else None
+
+
 def check_events(state_dir: Path, step: dict[str, object], label: str) -> None:
+    """Check the ingest's diagnostics DB.
+
+    `latest_boot` limits the event-history assertions (raised, cleared, absent,
+    match) to the boot named by the newest accepted check-in, so records an
+    earlier boot left behind can't satisfy them. Conditions (active, no_active,
+    and the state half of cleared/absent) always come from that check-in.
+    """
     db_path = state_dir / "data/diagnostics/events.db"
     if not db_path.is_file():
-        if step.get("snapshot_accepted") is True or any(step.get(k) for k in ("raised", "cleared", "active", "match")):
+        if step.get("snapshot_accepted") is True or any(step.get(k) for k in ("raised", "cleared", "active", "match", "latest_boot")):
             raise StepFailure(label, f"diagnostics database missing at {db_path}")
         return
+    latest_boot = None
     try:
         with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
             row = db.execute("SELECT status_sequence FROM devices WHERE device_id=?", (DEVICE_ID,)).fetchone()
             status_seq = row[0] if row and row[0] is not None else 0
-            ev_rows = db.execute("SELECT code, canonical_json FROM events WHERE device_id=?", (DEVICE_ID,)).fetchall()
+            if step.get("latest_boot"):
+                snap = db.execute("SELECT snapshot_json FROM devices WHERE device_id=?", (DEVICE_ID,)).fetchone()
+                latest_boot = _snapshot_boot(snap[0] if snap else None)
+            ev_rows = db.execute("SELECT code, boot_id, canonical_json FROM events WHERE device_id=?", (DEVICE_ID,)).fetchall()
             cond_rows = db.execute("SELECT code, state FROM device_conditions WHERE device_id=?", (DEVICE_ID,)).fetchall()
     except sqlite3.Error as exc:
         raise StepFailure(label, f"cannot read diagnostics db: {exc}") from None
+    if step.get("latest_boot") and latest_boot is None:
+        raise StepFailure(label, "an accepted check-in naming the latest boot (none yet)")
+    scope = f" in latest boot {latest_boot[:8]}" if latest_boot else ""
     transitions: dict[int, set[str]] = {}
     parsed_events: dict[int, list[dict[str, object]]] = {}
-    for code, raw_json in ev_rows:
+    for code, boot_id, raw_json in ev_rows:
+        if latest_boot is not None and boot_id != latest_boot:
+            continue
         try:
             payload = json.loads(raw_json)
             if not isinstance(payload, dict):
@@ -497,16 +611,16 @@ def check_events(state_dir: Path, step: dict[str, object], label: str) -> None:
         raise StepFailure(label, f"snapshot_accepted={step['snapshot_accepted']} (status_sequence={status_seq})")
     for code in step.get("raised", ()):
         if not (transitions.get(code, set()) & {"raise", "notice"}):
-            raise StepFailure(label, f"E{code} raised/notice (seen: {sorted(transitions.get(code, ()))})")
+            raise StepFailure(label, f"E{code} raised/notice{scope} (seen: {sorted(transitions.get(code, ()))})")
     for code in step.get("cleared", ()):
         if "clear" not in transitions.get(code, set()) or conditions.get(code) == "active":
-            raise StepFailure(label, f"E{code} cleared (transitions={sorted(transitions.get(code, ()))}, state={conditions.get(code)!r})")
+            raise StepFailure(label, f"E{code} cleared{scope} (transitions={sorted(transitions.get(code, ()))}, state={conditions.get(code)!r})")
     for code in step.get("active", ()):
         if conditions.get(code) != "active":
             raise StepFailure(label, f"E{code} active (state={conditions.get(code)!r}, active={active})")
     for code in step.get("absent", ()):
         if (transitions.get(code, set()) & {"raise", "repeat", "notice"}) or conditions.get(code) == "active":
-            raise StepFailure(label, f"E{code} absent (transitions={sorted(transitions.get(code, ()))}, state={conditions.get(code)!r})")
+            raise StepFailure(label, f"E{code} absent{scope} (transitions={sorted(transitions.get(code, ()))}, state={conditions.get(code)!r})")
     for rule in step.get("match", ()):
         code = int(rule["code"])
         want_trans = rule.get("transition")
@@ -521,7 +635,7 @@ def check_events(state_dir: Path, step: dict[str, object], label: str) -> None:
         )
         if not matched:
             seen = [(ev.get("transition"), ev.get("context")) for ev in candidates]
-            raise StepFailure(label, f"E{code} matching transition={want_trans!r} context={want_ctx!r} (seen: {seen})")
+            raise StepFailure(label, f"E{code} matching transition={want_trans!r} context={want_ctx!r}{scope} (seen: {seen})")
     if step.get("no_active") is True and active:
         raise StepFailure(label, f"no active fault conditions (found active: {active})")
 
@@ -590,6 +704,25 @@ def check_trips(state_dir: Path, step: dict[str, object], label: str, *,
         raise StepFailure(label, f"each trip distance_miles <= {step['max_distance_miles']} (found {dists})")
     if "min_total_distance_miles" in step and sum(dists) < step["min_total_distance_miles"]:
         raise StepFailure(label, f"total distance_miles >= {step['min_total_distance_miles']} (found {sum(dists):.3f})")
+    if "month_folders" in step:
+        got_folders = sorted({gpx.parent.name for gpx, _, _, _ in pairs})
+        if got_folders != step["month_folders"]:
+            raise StepFailure(label, f"expected month_folders {step['month_folders']}, found {got_folders}")
+    if "duration_seconds" in step:
+        lo, hi = step["duration_seconds"]
+        if "trip_index" in step:
+            trip_idx = int(step["trip_index"])
+            if not 0 <= trip_idx < len(pairs):
+                raise StepFailure(label, f"trip_index {trip_idx} out of range (found {len(pairs)} trip(s))")
+            dur_targets = [pairs[trip_idx]]
+        else:
+            if not pairs:
+                raise StepFailure(label, "expected stored trip(s) for duration_seconds check, found none")
+            dur_targets = pairs
+        for gpx, _, _, summary in dur_targets:
+            dur = summary.get("duration_seconds")
+            if isinstance(dur, bool) or not isinstance(dur, (int, float)) or not math.isfinite(dur) or not (lo <= dur <= hi):
+                raise StepFailure(label, f"{gpx.name} duration_seconds {dur!r} outside [{lo:g}, {hi:g}]")
     if "crosses_utc" in step:
         if not pairs:
             raise StepFailure(label, f"expected stored trip crossing {step['crosses_utc']}, found none")

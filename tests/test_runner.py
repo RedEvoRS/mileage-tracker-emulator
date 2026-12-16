@@ -513,6 +513,29 @@ class FaultControlTests(unittest.TestCase):
         self.assertFalse(no_sd.sd_inserted)
         self.assertEqual(no_sd.execute("sd out"), "ok sd already out")
 
+    def test_gps_backup_lose_forwards_live_or_saves_for_next_boot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backup = Path(tmp) / runner.GPS_BACKUP_NAME
+            ctl = self.make_controller(gps_backup_path=backup)
+            self.assertIn("no UTC until a fix", ctl.execute("gps backup lose"))
+            self.assertEqual(self.calls, [("gps", "backup lose")])
+            self.assertFalse(backup.exists())  # the running gps_sim owns the file while it runs
+
+            self.gps_replies["backup lose"] = "error GPS model failed"
+            self.assertEqual(ctl.execute("gps backup lose"), "error error GPS model failed")
+
+            self.running = False
+            self.assertIn("saved for next boot", ctl.execute("gps backup lose"))
+            self.assertEqual(len(self.calls), 2)
+            self.assertTrue(runner.gps_sim.load_backup_lost(backup))
+            self.assertEqual(json.loads(backup.read_text(encoding="utf-8")), {"version": 1, "lost": True})
+
+            for bad in ("gps backup", "gps backup keep", "gps backup lose now"):
+                self.assertTrue(ctl.execute(bad).startswith("error usage:"), bad)
+        no_path = self.make_controller(running=False)
+        self.assertEqual(no_path.execute("gps backup lose"), "error gps backup lose is unavailable")
+        self.assertIn("gps backup lose", no_path.execute("help"))
+
     def test_inspection_and_firmware_selection(self):
         actions = []
         ctl = self.make_controller(inspect_chip=lambda value: actions.append(value) or "ok",
@@ -694,6 +717,7 @@ class FaultControlTests(unittest.TestCase):
         self.assertEqual(gps_cmd[gps_cmd.index("--antenna") + 1], "off")
         self.assertEqual(gps_cmd[gps_cmd.index("--ack") + 1], "off")
         self.assertEqual(gps_cmd[gps_cmd.index("--start-utc") + 1], "2025-12-31T23:57:27Z")
+        self.assertEqual(Path(gps_cmd[gps_cmd.index("--backup-state") + 1]), Path("/tmp/st") / runner.GPS_BACKUP_NAME)
 
         board_cmd = runner.board_command(Path("/tmp/st"), 3, 4, start_utc="2025-12-31T23:57:27Z")
         self.assertEqual(board_cmd[board_cmd.index("--start-utc") + 1], "2025-12-31T23:57:27Z")

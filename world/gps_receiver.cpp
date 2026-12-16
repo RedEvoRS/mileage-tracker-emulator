@@ -300,7 +300,9 @@ GpsReceiver::GpsReceiver() = default;
 void GpsReceiver::setRoute(const GpsRoute* route, int64_t routeStartUtcMs) { route_ = route; routeStartUtcMs_ = routeStartUtcMs; }
 
 void GpsReceiver::initPowerOn(const WorldClock& now) {
-    clockSynced_ = true; everHadFix_ = false;
+    clockSynced_ = true;
+    if (backupLossPending_) { backupUtc_ = false; backupLossPending_ = false; }
+    utcValid_ = backupUtc_; // hot start with backup: UTC before the first fix; lost backup: none until a fix
     powerOnMonoMs_ = lastMonoMs_ = now.monoMs; lastUtcMs_ = now.utcMs; powerAgeMs_ = 0;
     nextEpochUtcMs_ = (floorDiv(now.utcMs, 1000) + 1) * 1000;
     epochIndex_ = 0; txWireFreeUnits_ = now.monoMs * kUnitsPerMs;
@@ -312,7 +314,7 @@ void GpsReceiver::initPowerOn(const WorldClock& now) {
 }
 
 void GpsReceiver::resetOnPowerOff() {
-    config_ = Config{}; clockSynced_ = everHadFix_ = false;
+    config_ = Config{}; clockSynced_ = utcValid_ = false;
     epochIndex_ = txWireFreeUnits_ = 0;
     txQueue_.clear(); txQueuedBytes_ = 0; rx_ = UbxRx{};
     driftNorthM_ = driftEastM_ = skyNoise_ = weakSpeedMps_ = 0.0;
@@ -326,6 +328,8 @@ void GpsReceiver::apply(const GpsSettings& settings, const WorldClock& now) {
     if (!settings_.powered) resetOnPowerOff();
     else if (!wasPowered || !clockSynced_) initPowerOn(now);
 }
+
+void GpsReceiver::loseBackup() { backupLossPending_ = true; }
 
 void GpsReceiver::rebaseClock(const WorldClock& now) {
     // Pending UART bytes keep their remaining wire delay; UTC epochs and RAM
@@ -460,7 +464,7 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
 
     const bool hasFix = settings_.antennaConnected && settings_.skyVisible &&
                         (powerAgeMs_ + epochMonoMs - powerOnMonoMs_ >= settings_.timeToFixMs);
-    if (hasFix) everHadFix_ = true;
+    if (hasFix) utcValid_ = backupUtc_ = true;
 
     GpsRoute::Sample s{kDefaultLat, kDefaultLon, 0.0, 0.0, kDefaultAltM};
     if (route_) s = route_->at(epochUtcMs > routeStartUtcMs_ ? uint64_t(epochUtcMs - routeStartUtcMs_) : 0ULL);
@@ -550,7 +554,7 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
         putLe16(p + 4, uint16_t(cal.year));
         p[6] = uint8_t(cal.month); p[7] = uint8_t(cal.day);
         p[8] = uint8_t(cal.hour); p[9] = uint8_t(cal.min); p[10] = uint8_t(cal.sec);
-        p[11] = hasFix ? 0x07 : (everHadFix_ ? 0x03 : 0x00);
+        p[11] = hasFix ? 0x07 : (utcValid_ ? 0x03 : 0x00);
         putLe32(p + 12, hasFix ? 25U : 999999999U);
         p[20] = hasFix ? 3 : 0; p[21] = hasFix ? 1 : 0; p[22] = hasFix ? 0xEA : 0; p[23] = numSv;
         if (hasFix) {
@@ -567,7 +571,8 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
     }
     if (due(config_.rateRmc)) {
         if (hasFix) std::snprintf(buf, sizeof(buf), "GNRMC,%s,A,%s,%.3f,%.2f,%s,,,A,V", hms, ll.c_str(), spd * kKnotsPerMps, course, dmy);
-        else std::snprintf(buf, sizeof(buf), "GNRMC,%s,V,,,,,,,%s,,,N,V", hms, dmy);
+        else if (utcValid_) std::snprintf(buf, sizeof(buf), "GNRMC,%s,V,,,,,,,%s,,,N,V", hms, dmy);
+        else std::snprintf(buf, sizeof(buf), "GNRMC,,V,,,,,,,,,,N,V");
         out += makeNmea(buf);
     }
     if (due(config_.rateVtg)) {
@@ -577,7 +582,8 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
     }
     if (due(config_.rateGga)) {
         if (hasFix) std::snprintf(buf, sizeof(buf), "GNGGA,%s,%s,1,%02u,%.2f,%.1f,M,%.1f,M,,", hms, ll.c_str(), unsigned(numSv), hdop, alt, kGeoidSepM);
-        else std::snprintf(buf, sizeof(buf), "GNGGA,%s,,,,,0,00,99.99,,,,,,", hms);
+        else if (utcValid_) std::snprintf(buf, sizeof(buf), "GNGGA,%s,,,,,0,00,99.99,,,,,,", hms);
+        else std::snprintf(buf, sizeof(buf), "GNGGA,,,,,,0,00,99.99,,,,,,");
         out += makeNmea(buf);
     }
     if (due(config_.rateGsa)) {
@@ -622,7 +628,8 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
     }
     if (due(config_.rateGll)) {
         if (hasFix) std::snprintf(buf, sizeof(buf), "GNGLL,%s,%s,A,A", ll.c_str(), hms);
-        else std::snprintf(buf, sizeof(buf), "GNGLL,,,,,%s,V,N", hms);
+        else if (utcValid_) std::snprintf(buf, sizeof(buf), "GNGLL,,,,,%s,V,N", hms);
+        else std::snprintf(buf, sizeof(buf), "GNGLL,,,,,,V,N");
         out += makeNmea(buf);
     }
     enqueueTx(std::move(out), epochMonoMs);

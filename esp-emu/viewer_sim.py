@@ -20,6 +20,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 START_UTC_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z")
+ISO_OFFSET_RE = re.compile(r"[+-]\d{2}:\d{2}")
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+EXPORT_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})")
 NEW_YEAR_HEADING_RE = re.compile(r'<h2\s+id="new-year-heading">\s*Drives crossing New Year \((\d+)\)\s*</h2>')
 REQUIRED_CSV_COLUMNS = frozenset({"trip_id", "distance_miles", "row_type", "trip_distance_miles", "gpx_file"})
 
@@ -193,11 +196,17 @@ def parse_year_csv(csv_text: str) -> dict[str, object]:
         kind = (row.get("row_type") or "").strip()
         if kind == "trip":
             raw_total = (row.get("trip_distance_miles") or "").strip()
+            raw_dur = (row.get("duration_minutes") or "").strip()
             trips.append({
                 "trip_id": (row.get("trip_id") or "").strip(),
                 "gpx_file": (row.get("gpx_file") or "").strip(),
                 "distance_miles": _decimal(row.get("distance_miles", ""), "distance_miles"),
                 "trip_distance_miles": _decimal(raw_total, "trip_distance_miles") if raw_total else None,
+                "date": (row.get("date") or "").strip(),
+                "start_time": (row.get("start_time") or "").strip(),
+                "end_time": (row.get("end_time") or "").strip(),
+                "duration_minutes": _decimal(raw_dur, "duration_minutes") if raw_dur else None,
+                "timing_status": (row.get("timing_status") or "").strip(),
             })
         elif kind == "total" and (row.get("category") or "").strip() == "all":
             total_all = _decimal(row.get("distance_miles", ""), "total all distance_miles")
@@ -230,6 +239,32 @@ def run_viewer_query(state_dir: Path, tracker_dir: Path, server_python: Path,
         return json.loads(proc.stdout)
     except ValueError as exc:
         raise RuntimeError(f"viewer check returned invalid JSON: {exc}") from None
+
+
+def parse_export_time(raw: object) -> datetime | None:
+    """A complete, offset-carrying export timestamp (viewer `start_time`/`end_time`), else None."""
+    text = str(raw or "").strip()
+    if not EXPORT_TIME_RE.fullmatch(text):
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.utcoffset() is not None else None
+
+
+def format_offset(dt: datetime) -> str:
+    minutes = int(dt.utcoffset().total_seconds() // 60)
+    sign = "-" if minutes < 0 else "+"
+    return f"{sign}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
+
+
+def trip_order_key(row: dict[str, object]) -> tuple:
+    """Ascending start instant in UTC (not the local text); untimed rows last; trip_id breaks ties."""
+    start = parse_export_time(row.get("start_time"))
+    if start is None:
+        return (1, EPOCH, str(row.get("trip_id") or ""))
+    return (0, start.astimezone(timezone.utc), str(row.get("trip_id") or ""))
 
 
 def evaluate_viewer_report(report: dict[str, object], step: dict[str, object]) -> None:
@@ -283,3 +318,33 @@ def evaluate_viewer_report(report: dict[str, object], step: dict[str, object]) -
         for year_str, expected in sorted(targets.items()):
             if splits_by_year.get(year_str) != expected:
                 raise ValueError(f"year {year_str} review shows {splits_by_year.get(year_str)} New Year split(s), expected {expected}")
+    for rule in step.get("trip_rows") or ():
+        year_str = str(rule["year"])
+        if year_str not in trips_by_year:
+            raise ValueError(f"trip_rows year {year_str} not present in viewer report")
+        rows = sorted(trips_by_year[year_str].values(), key=trip_order_key)
+        idx = int(rule.get("index", 0))
+        if not 0 <= idx < len(rows):
+            raise ValueError(f"year {year_str} trip_rows index {idx} out of range (found {len(rows)} trip(s))")
+        row = rows[idx]
+        for field, date_key, off_key in (("start_time", "start_date", "start_offset"),
+                                         ("end_time", "end_date", "end_offset")):
+            if date_key not in rule and off_key not in rule:
+                continue
+            raw_ts = str(row.get(field) or "")
+            local = parse_export_time(raw_ts)
+            if local is None:
+                raise ValueError(f"year {year_str} trip[{idx}] {field} {raw_ts!r} is not a complete timestamp with a UTC offset")
+            if date_key in rule and local.date().isoformat() != rule[date_key]:
+                raise ValueError(f"year {year_str} trip[{idx}] {field} date {local.date().isoformat()!r} != {rule[date_key]!r} ({raw_ts!r})")
+            if off_key in rule and format_offset(local) != rule[off_key]:
+                raise ValueError(f"year {year_str} trip[{idx}] {field} offset {format_offset(local)!r} != {rule[off_key]!r} ({raw_ts!r})")
+        if "duration_minutes" in rule:
+            lo, hi = rule["duration_minutes"]
+            got_dur = row.get("duration_minutes")
+            if got_dur is None or not (Decimal(str(lo)) <= got_dur <= Decimal(str(hi))):
+                raise ValueError(f"year {year_str} trip[{idx}] duration_minutes {got_dur!r} outside [{lo}, {hi}]")
+        if "timing_status" in rule and row.get("timing_status") != rule["timing_status"]:
+            raise ValueError(f"year {year_str} trip[{idx}] timing_status {row.get('timing_status')!r} != {rule['timing_status']!r}")
+        if "date_contains" in rule and rule["date_contains"] not in str(row.get("date") or ""):
+            raise ValueError(f"year {year_str} trip[{idx}] date {row.get('date')!r} does not contain {rule['date_contains']!r}")

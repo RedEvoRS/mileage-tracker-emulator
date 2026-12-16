@@ -1,0 +1,27 @@
+name = "month_end_midnight"
+description = "2-mile drive crossing 2026-03-31 -> 2026-04-01 local midnight in America/New_York (UTC already April 1)."
+route = "routes/new_year_drive.route"
+board_sim = true
+start_utc = "2026-04-01T03:57:27Z"
+display_tz = "America/New_York"
+timeout = 300
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:", "Trip split at"]
+
+# EDT is UTC-4, so 2026-04-01 00:00:00 local is 2026-04-01T04:00:00Z.
+# Ingest files the trip by its end time (2026-04/), not its 2026-03-31 start
+# date. UTC is already April for the whole trip, so this can't tell local from
+# UTC bucketing; new_year_east covers that. The viewer keeps the 2026-03-31
+# start date and 2026-04-01 end date with zero New Year splits.
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'GPS configured on attempt' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 240 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)' },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server" },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 1.8, max_distance_miles = 2.2, crosses_utc = "2026-04-01T04:00:00Z", max_point_gap_seconds = 3, month_folders = ["2026-04"], duration_seconds = [210, 290] },
+  { check = "viewer", year_miles = { "2026" = [1.8, 2.2] }, new_year_splits = 0, trip_rows = [{ year = "2026", start_date = "2026-03-31", end_date = "2026-04-01", start_offset = "-04:00", end_offset = "-04:00", duration_minutes = [3.3, 4.9], timing_status = "complete", date_contains = "2026-03-31" }] },
+  { check = "events", snapshot_accepted = true, no_active = true },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]

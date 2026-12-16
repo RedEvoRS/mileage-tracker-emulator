@@ -154,6 +154,31 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(model.settings["ack"], 2)
 
 
+class BackupStateFileTests(unittest.TestCase):
+    def test_round_trip_missing_and_bad_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "board" / "gps_backup.json"
+            self.assertFalse(gps.load_backup_lost(path))  # no file: the backup kept its time
+            gps.save_backup_lost(path, True)
+            self.assertTrue(gps.load_backup_lost(path))
+            gps.save_backup_lost(path, False)
+            self.assertFalse(gps.load_backup_lost(path))
+            self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["gps_backup.json"])
+            for bad in ('{"version": 2, "lost": true}', '{"version": 1, "lost": "yes"}', '{"version": 1}', "[]"):
+                path.write_text(bad, encoding="utf-8")
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "Unsupported GPS backup state"):
+                    gps.load_backup_lost(path)
+
+    def test_backup_lose_command_reaches_the_model(self):
+        model = Mock(settings=dict(powered=True, antenna=True, sky=True, ack=0, fix_ms=2000))
+        gps.apply_command(model, "backup lose", (1000, BASE))
+        model.lose_backup.assert_called_once_with()
+        model.apply.assert_not_called()  # takes effect at the next receiver power-on
+        for bad in ("backup keep", "backup", "backup lose now"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "backup lose"):
+                gps.apply_command(model, bad, (1000, BASE))
+
+
 @unittest.skipUnless(LIBRARY and Path(LIBRARY).is_file(), "Build the native GPS shared library first")
 class BridgeTests(unittest.TestCase):
     def setUp(self):
@@ -205,6 +230,59 @@ class BridgeTests(unittest.TestCase):
         stream = self.drain(end + 2025, end + 330000)
         self.assertGreater(stream.count(b"$GNRMC"), 300)
         self.assertIn(b",A,", stream)
+
+    def rmc_times(self, stream):
+        # Whole sentences only: pacing can cut the last one off at the end of a drain.
+        times = [line.split(b",")[1] for line in stream.split(b"\r\n")[:-1] if line.startswith(b"$GNRMC,")]
+        self.assertTrue(times)
+        return times
+
+    def test_backup_loss_survives_a_new_process_until_a_fix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gps_backup.json"
+            first = gps.GpsModel(LIBRARY, ROOT / "routes/short_hop.route", BASE, path)
+            self.addCleanup(first.close)
+            first.settings["sky"] = 0
+            first.apply(0, BASE)
+            self.assertTrue(all(self.rmc_times(self.drain_model(first, 0, 3000))))  # backup kept: UTC, no fix
+            self.assertFalse(path.exists())
+            gps.apply_command(first, "backup lose", (3000, BASE + 3000))
+            self.assertTrue(gps.load_backup_lost(path))
+            self.assertTrue(all(self.rmc_times(self.drain_model(first, 3025, 6000))))  # still powered: still UTC
+            first.close()
+
+            # The runner starts a new gps_sim after `power cut`: no UTC with no sky, however long.
+            second = gps.GpsModel(LIBRARY, ROOT / "routes/short_hop.route", BASE, path)
+            self.addCleanup(second.close)
+            self.assertTrue(second.backup_lost())
+            second.settings["sky"] = 0
+            second.apply(0, BASE + 10000)
+            times = self.rmc_times(self.drain_model(second, 0, 6000, BASE + 10000))
+            self.assertGreaterEqual(len(times), 5)
+            self.assertEqual(set(times), {b""})
+            second.sync_backup()
+            self.assertTrue(gps.load_backup_lost(path))
+            second.settings["sky"] = 1
+            second.apply(6000, BASE + 16000)
+            stream = self.drain_model(second, 6025, 9000, BASE + 10000)
+            self.assertIn(b",A,", stream)
+            self.assertFalse(second.backup_lost())
+            second.sync_backup()
+            self.assertFalse(gps.load_backup_lost(path))
+            second.close()
+
+            third = gps.GpsModel(LIBRARY, ROOT / "routes/short_hop.route", BASE, path)
+            self.addCleanup(third.close)
+            third.settings["sky"] = 0
+            third.apply(0, BASE + 20000)
+            self.assertTrue(all(self.rmc_times(self.drain_model(third, 0, 3000, BASE + 20000))))
+
+    def drain_model(self, model, start, end, utc_offset=BASE):
+        stream = bytearray()
+        for ms in range(start, end + 1, 25):
+            while chunk := model.to_firmware(ms, utc_offset + ms):
+                stream.extend(chunk)
+        return bytes(stream)
 
     def test_route_parse_error_is_an_exception_not_a_crash(self):
         with tempfile.TemporaryDirectory() as tmp:

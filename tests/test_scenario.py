@@ -52,27 +52,34 @@ def write_fat32_trip(image_path: Path, filename_83: bytes, payload: bytes) -> No
 
 
 def make_events_db(state_dir: Path, *, status_seq: int = 1,
-                   events: list[tuple] = (), conditions: list[tuple[int, str]] = ()) -> None:
+                   events: list[tuple] = (), conditions: list[tuple[int, str]] = (),
+                   snapshot_boot: str | None = "b1") -> None:
+    """events: (code, transition[, context[, boot_id]]); boot_id defaults to b1.
+
+    snapshot_boot is the boot named by the newest accepted check-in (None: no check-in yet).
+    """
     db_path = state_dir / "data/diagnostics/events.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(db_path)) as db, db:
-        db.execute("CREATE TABLE devices (device_id TEXT PRIMARY KEY, status_sequence INTEGER)")
+        db.execute("CREATE TABLE devices (device_id TEXT PRIMARY KEY, status_sequence INTEGER, snapshot_json TEXT)")
         db.execute("CREATE TABLE events (device_id TEXT, boot_id TEXT, sequence INTEGER, code INTEGER, canonical_json TEXT)")
         db.execute("CREATE TABLE device_conditions (device_id TEXT, code INTEGER, state TEXT)")
-        db.execute("INSERT INTO devices VALUES ('emu-01', ?)", (status_seq,))
+        snapshot = json.dumps({"boot_id": snapshot_boot, "status_sequence": status_seq}) if snapshot_boot else None
+        db.execute("INSERT INTO devices VALUES ('emu-01', ?, ?)", (status_seq, snapshot))
         for seq, item in enumerate(events, 1):
             code, trans = item[0], item[1]
             payload = {"code": code, "transition": trans}
             if len(item) > 2 and item[2] is not None:
                 payload["context"] = item[2]
-            db.execute("INSERT INTO events VALUES ('emu-01', 'b1', ?, ?, ?)", (seq, code, json.dumps(payload)))
+            boot = item[3] if len(item) > 3 else "b1"
+            db.execute("INSERT INTO events VALUES ('emu-01', ?, ?, ?, ?)", (boot, seq, code, json.dumps(payload)))
         for code, state in conditions:
             db.execute("INSERT INTO device_conditions VALUES ('emu-01', ?, ?)", (code, state))
 
 
 def write_trip_pair(state_dir: Path, month: str, name: str, *, distance_miles: float,
                     gpx_bytes: bytes = b"<gpx/>", start_time: str | None = None,
-                    end_time: str | None = None) -> None:
+                    end_time: str | None = None, duration_seconds: float | None = None) -> None:
     folder = state_dir / "data" / month
     folder.mkdir(parents=True, exist_ok=True)
     (folder / f"{name}.gpx").write_bytes(gpx_bytes)
@@ -81,6 +88,8 @@ def write_trip_pair(state_dir: Path, month: str, name: str, *, distance_miles: f
         summary["start_time"] = start_time
     if end_time is not None:
         summary["end_time"] = end_time
+    if duration_seconds is not None:
+        summary["duration_seconds"] = duration_seconds
     (folder / f"{name}.json").write_text(json.dumps(summary), encoding="utf-8")
 
 
@@ -200,11 +209,57 @@ class ValidationAndSelectionTests(unittest.TestCase):
             ("viewer_one_year_shared", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2025"=[0,1]}\nshared_trips=1\n', "at least two years"),
             ("viewer_bad_bounds", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2025"=[2,1]}\n', "min .* <= max"),
             ("viewer_split_extra_yr", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2025"=[0,1]}\nnew_year_splits={"2026"=1}\n', "listed in 'year_miles'"),
+            ("viewer_row_extra_yr", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2026"=[0,3]}\ntrip_rows=[{year="2025",start_offset="-05:00"}]\n', "listed in 'year_miles'"),
+            ("viewer_row_bad_off", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2026"=[0,3]}\ntrip_rows=[{year="2026",start_offset="EST"}]\n', "must match \\+-HH:MM"),
+            ("viewer_row_empty", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2026"=[0,3]}\ntrip_rows=[{year="2026"}]\n', "at least one row assertion"),
+            ("trips_bad_month", 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\nmonth_folders=["2026-3"]\n', "YYYY-MM"),
+            ("trips_bad_dur", 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\nduration_seconds=[300,200]\n', "min .* <= max"),
+        ]
+        trips = 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\n'
+        viewer = 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2026"=[0,3]}\ntrip_rows=[{'
+        bad_cases += [
+            ("trips_month_13", trips + 'month_folders=["2026-13"]\n', "month 01-12"),
+            ("trips_month_00", trips + 'month_folders=["2026-00"]\n', "month 01-12"),
+            ("trips_year_0", trips + 'month_folders=["0000-05"]\n', "month 01-12"),
+            ("trips_month_dup", trips + 'month_folders=["2026-03", "2026-04", "2026-03"]\n', "must not repeat"),
+            ("trips_dur_bool", trips + 'duration_seconds=[true, 300]\n', "finite number"),
+            ("trips_dur_len", trips + 'duration_seconds=[300]\n', "2-element"),
+            ("trips_index_alone", trips + 'count=1\ntrip_index=0\n', "'trip_index' requires"),
+            ("trips_index_neg", trips + 'trip_index=-1\nduration_seconds=[1,2]\n', "integer >= 0"),
+            ("row_no_year", viewer + 'start_offset="-05:00"}]\n', "missing required key 'year'"),
+            ("row_index_only", viewer + 'year="2026",index=1}]\n', "at least one row assertion"),
+            ("row_neg_index", viewer + 'year="2026",index=-1,timing_status="complete"}]\n', "integer >= 0"),
+            ("row_feb_30", viewer + 'year="2026",start_date="2026-02-30"}]\n', "real YYYY-MM-DD"),
+            ("row_not_leap", viewer + 'year="2026",end_date="2026-02-29"}]\n', "real YYYY-MM-DD"),
+            ("row_basic_date", viewer + 'year="2026",start_date="20260308"}]\n', "real YYYY-MM-DD"),
+            ("row_month_13", viewer + 'year="2026",start_date="2026-13-01"}]\n', "real YYYY-MM-DD"),
+            ("row_off_77_99", viewer + 'year="2026",start_offset="+77:99"}]\n', "within \\+-14:00"),
+            ("row_off_15h", viewer + 'year="2026",end_offset="+15:00"}]\n', "within \\+-14:00"),
+            ("row_off_60m", viewer + 'year="2026",start_offset="-05:60"}]\n', "minutes 00-59"),
+            ("row_off_14_30", viewer + 'year="2026",start_offset="+14:30"}]\n', "within \\+-14:00"),
+            ("row_dur_order", viewer + 'year="2026",duration_minutes=[5,1]}]\n', "min .* <= max"),
+            ("row_dur_len", viewer + 'year="2026",duration_minutes=[5]}]\n', "2-element"),
+            ("row_dur_neg", viewer + 'year="2026",duration_minutes=[-1,5]}]\n', ">= 0"),
+            ("row_status", viewer + 'year="2026",timing_status="done"}]\n', "complete, partial or untimed"),
+            ("row_contains_empty", viewer + 'year="2026",date_contains=""}]\n', "non-empty string"),
+            ("row_unknown_key", viewer + 'year="2026",offset="-05:00"}]\n', "unknown key"),
+            ("rows_empty", 'name="a"\ndescription="d"\n[[step]]\ncheck="viewer"\nyear_miles={"2026"=[0,3]}\ntrip_rows=[]\n', "non-empty list"),
         ]
         for label, body, err_re in bad_cases:
             with self.subTest(case=label):
                 with self.assertRaisesRegex(scenario.ValidationError, err_re):
                     scenario.load_scenario(self.write_toml(f"{label}.toml", body), root=self.root)
+
+        ok = self.write_toml("rows_ok.toml", (
+            'name="rows_ok"\ndescription="d"\n[[step]]\ncheck="trips"\nmonth_folders=["2024-02", "2026-12"]\n'
+            '[[step]]\ncheck="viewer"\nyear_miles={"2024"=[0,3]}\ntrip_rows=['
+            '{year="2024",start_date="2024-02-29",start_offset="+14:00",end_offset="-12:00"},'
+            '{year="2024",index=2,end_offset="+05:45",duration_minutes=[0,5]}]\n'
+        ))
+        rows_ok = scenario.load_scenario(ok, root=self.root)
+        self.assertEqual(rows_ok.steps[0]["month_folders"], ["2024-02", "2026-12"])
+        self.assertEqual(rows_ok.steps[1]["trip_rows"][1], {"year": "2024", "index": 2, "end_offset": "+05:45",
+                                                           "duration_minutes": (0.0, 5.0)})
 
         # Every committed scenario in scenarios/ must validate cleanly.
         real = scenario.select_scenarios([], run_all=True, include_slow=True,
@@ -298,6 +353,10 @@ class ValidationAndSelectionTests(unittest.TestCase):
             ("zero", head + '[[step]]\ncheck="events"\nwithin=0\nno_active=true\n', "must be > 0"),
             ("not_a_number", head + '[[step]]\ncheck="events"\nwithin="soon"\nno_active=true\n', "finite number"),
             ("other_check", head + '[[step]]\ncheck="trips"\nwithin=5\ncount=1\n', "unknown key"),
+            ("latest_boot_alone", head + '[[step]]\ncheck="events"\nlatest_boot=true\n', "'latest_boot' scopes"),
+            ("latest_boot_state_only", head + '[[step]]\ncheck="events"\nlatest_boot=true\nactive=[3008]\nwithin=5\n',
+             "'latest_boot' scopes"),
+            ("latest_boot_not_bool", head + '[[step]]\ncheck="events"\nlatest_boot="yes"\nraised=[3008]\n', "boolean"),
         ]
         for label, body, err_re in bad_cases:
             with self.subTest(case=label):
@@ -342,11 +401,100 @@ class CheckFixtureTests(unittest.TestCase):
             with self.assertRaisesRegex(scenario.StepFailure, msg):
                 scenario.check_events(self.state, step, "fail")
 
+    def test_check_events_latest_boot_ignores_earlier_boots(self):
+        # rtc_lost_recovery: a fresh simulated PCF8563 starts with VL set, so boot 1 already
+        # raises and clears E3008 (stopped). Boot 2's own records must decide the checks.
+        boot1 = [(3008, "raise", {"reason": "stopped"}, "b1"), (3008, "clear", None, "b1")]
+        raised = {"raised": [3006, 3008], "active": [3006, 3008],
+                  "match": [{"code": 3008, "transition": "raise", "context": {"reason": "stopped"}}]}
+        cleared = {"cleared": [3006, 3008], "no_active": True}
+
+        def state(name, events, conditions, boot="b2"):
+            path = self.state.parent / f"scn-{name}"
+            make_events_db(path, events=boot1 + events, conditions=conditions, snapshot_boot=boot)
+            return path
+
+        good = state("good", [(3008, "raise", {"reason": "stopped"}, "b2"), (3006, "raise", None, "b2")],
+                     [(3006, "active"), (3008, "active")])
+        scenario.check_events(good, {**raised, "latest_boot": True}, "good")
+
+        wrong_reason = state("wrong-reason", [(3008, "raise", {"reason": "invalid_date"}, "b2"), (3006, "raise", None, "b2")],
+                             [(3006, "active"), (3008, "active")])
+        scenario.check_events(wrong_reason, raised, "pooled")  # the false pass: boot 1's record matches
+        with self.assertRaisesRegex(scenario.StepFailure, r"E3008 matching .* in latest boot b2 .*invalid_date"):
+            scenario.check_events(wrong_reason, {**raised, "latest_boot": True}, "scoped")
+
+        not_raised = state("not-raised", [(3006, "raise", None, "b2")], [(3006, "active"), (3008, "active")])
+        scenario.check_events(not_raised, {"raised": [3008]}, "pooled")
+        with self.assertRaisesRegex(scenario.StepFailure, "E3008 raised/notice in latest boot b2"):
+            scenario.check_events(not_raised, {"raised": [3008], "latest_boot": True}, "scoped")
+
+        never_cleared = state("never-cleared", [(3008, "raise", {"reason": "stopped"}, "b2"), (3006, "raise", None, "b2"),
+                                                (3006, "clear", None, "b2")], [(3006, "clear"), (3008, "clear")])
+        scenario.check_events(never_cleared, cleared, "pooled")  # boot 1's clear stands in for boot 2's
+        with self.assertRaisesRegex(scenario.StepFailure, "E3008 cleared in latest boot b2"):
+            scenario.check_events(never_cleared, {**cleared, "latest_boot": True}, "scoped")
+
+        recovered = state("recovered", [(3008, "raise", {"reason": "stopped"}, "b2"), (3006, "raise", None, "b2"),
+                                        (3006, "clear", None, "b2"), (3008, "clear", None, "b2")],
+                          [(3006, "clear"), (3008, "clear")])
+        scenario.check_events(recovered, {**cleared, "latest_boot": True}, "scoped")
+
+        # absent works both ways: boot 1's E3008 no longer counts against a quiet boot 2.
+        quiet = state("quiet", [], [(3008, "clear")])
+        with self.assertRaisesRegex(scenario.StepFailure, "E3008 absent"):
+            scenario.check_events(quiet, {"absent": [3008]}, "pooled")
+        scenario.check_events(quiet, {"absent": [3008], "latest_boot": True}, "scoped")
+
+        # Until boot 2 has checked in, the newest check-in names boot 1.
+        stale = state("stale", [(3008, "raise", {"reason": "stopped"}, "b2")], [(3008, "clear")], boot="b1")
+        with self.assertRaisesRegex(scenario.StepFailure, "E3006 raised/notice in latest boot b1"):
+            scenario.check_events(stale, {"raised": [3006, 3008], "latest_boot": True}, "stale")
+
+        no_checkin = state("no-checkin", [], [], boot=None)
+        with self.assertRaisesRegex(scenario.StepFailure, "accepted check-in naming the latest boot"):
+            scenario.check_events(no_checkin, {"raised": [3008], "latest_boot": True}, "none")
+        with self.assertRaisesRegex(scenario.StepFailure, "diagnostics database missing"):
+            scenario.check_events(self.state.parent / "scn-no-db", {"absent": [3008], "latest_boot": True}, "no-db")
+
+    def test_check_trips_duration_seconds(self):
+        write_trip_pair(self.state, "2026-12", "2026-12-10T10-00-00Z", distance_miles=1.0, duration_seconds=240)
+        write_trip_pair(self.state, "2026-12", "2026-12-10T11-00-00Z", distance_miles=1.0, duration_seconds=250)
+        scenario.check_trips(self.state, {"duration_seconds": (230.0, 260.0)}, "all")
+        with self.assertRaisesRegex(scenario.StepFailure, "2026-12-10T11-00-00Z.gpx duration_seconds 250 outside"):
+            scenario.check_trips(self.state, {"duration_seconds": (230.0, 245.0)}, "all-second-fails")
+        scenario.check_trips(self.state, {"trip_index": 0, "duration_seconds": (230.0, 245.0)}, "first-only")
+        scenario.check_trips(self.state, {"trip_index": 1, "duration_seconds": (245.0, 255.0)}, "second-only")
+        with self.assertRaisesRegex(scenario.StepFailure, "10-00-00Z.gpx duration_seconds 240 outside"):
+            scenario.check_trips(self.state, {"trip_index": 0, "duration_seconds": (245.0, 255.0)}, "first-fails")
+        with self.assertRaisesRegex(scenario.StepFailure, "trip_index 2 out of range \\(found 2 trip"):
+            scenario.check_trips(self.state, {"trip_index": 2, "duration_seconds": (0.0, 999.0)}, "oob")
+        with self.assertRaisesRegex(scenario.StepFailure, "trip_index -1 out of range"):
+            scenario.check_trips(self.state, {"trip_index": -1, "duration_seconds": (0.0, 999.0)}, "negative")
+
+        empty = self.state.parent / "scn-dur-empty"
+        with self.assertRaisesRegex(scenario.StepFailure, "duration_seconds check, found none"):
+            scenario.check_trips(empty, {"duration_seconds": (0.0, 999.0)}, "none")
+        with self.assertRaisesRegex(scenario.StepFailure, "trip_index 0 out of range \\(found 0 trip"):
+            scenario.check_trips(empty, {"trip_index": 0, "duration_seconds": (0.0, 999.0)}, "none-indexed")
+
+        for label, value, shown in (("missing", None, "None"), ("bool", True, "True"), ("text", "240", "'240'")):
+            folder = self.state.parent / f"scn-dur-{label}"
+            write_trip_pair(folder, "2026-12", "2026-12-10T10-00-00Z", distance_miles=1.0, duration_seconds=value)
+            with self.subTest(duration=value):
+                with self.assertRaisesRegex(scenario.StepFailure, f"duration_seconds {shown} outside"):
+                    scenario.check_trips(folder, {"duration_seconds": (0.0, 999.0)}, label)
+
     def test_check_trips_fixtures(self):
-        write_trip_pair(self.state, "2026-12", "2026-12-10T10-00-00Z", distance_miles=1.25, gpx_bytes=b"x" * 500)
-        write_trip_pair(self.state, "2026-12", "2026-12-10T11-00-00Z", distance_miles=0.75, gpx_bytes=b"y" * 700)
+        write_trip_pair(self.state, "2026-12", "2026-12-10T10-00-00Z", distance_miles=1.25, gpx_bytes=b"x" * 500, duration_seconds=240)
+        write_trip_pair(self.state, "2026-12", "2026-12-10T11-00-00Z", distance_miles=0.75, gpx_bytes=b"y" * 700, duration_seconds=250)
         scenario.check_trips(self.state, {"count": 2, "min_count": 2, "min_distance_miles": 0.5, "max_distance_miles": 2.0,
-                                          "min_total_distance_miles": 1.9, "max_gpx_bytes": 1000}, "ok")
+                                          "min_total_distance_miles": 1.9, "max_gpx_bytes": 1000,
+                                          "month_folders": ["2026-12"], "duration_seconds": (200.0, 260.0)}, "ok")
+        with self.assertRaisesRegex(scenario.StepFailure, "expected month_folders"):
+            scenario.check_trips(self.state, {"month_folders": ["2026-11"]}, "bad-month")
+        with self.assertRaisesRegex(scenario.StepFailure, "duration_seconds 250 outside"):
+            scenario.check_trips(self.state, {"duration_seconds": (200.0, 245.0)}, "bad-dur")
         with self.assertRaisesRegex(scenario.StepFailure, "exceeds max"):
             scenario.check_trips(self.state, {"max_gpx_bytes": 600}, "big")
         with self.assertRaisesRegex(scenario.StepFailure, "expected 1"):
@@ -470,6 +618,109 @@ class CheckFixtureTests(unittest.TestCase):
             with self.subTest(case=label):
                 with self.assertRaisesRegex(ValueError, err_re):
                     vsim.evaluate_viewer_report(report, step)
+
+        dst_csv = (
+            "date,trip_id,device_id,distance_miles,duration_minutes,category,start_time,end_time,gpx_file,timing_status,row_type,received_after_close,trip_distance_miles\n"
+            "2026-03-08 01:58 EST,t-dst,emu-01,2.00,4.1,,2026-03-08T01:58:00-05:00,2026-03-08T03:02:06-04:00,2026-03/t-dst.gpx,complete,trip,,\n"
+            ",,,2.00,,all,,,,,total,,\n"
+        )
+        dst_report = {"display_tz": "America/New_York", "years": {"2026": {"csv": dst_csv, "review_html": "<main/>"}}}
+        vsim.evaluate_viewer_report(dst_report, {
+            "year_miles": {"2026": (1.8, 2.2)},
+            "new_year_splits": 0,
+            "trip_rows": [{
+                "year": "2026", "start_date": "2026-03-08", "end_date": "2026-03-08",
+                "start_offset": "-05:00", "end_offset": "-04:00",
+                "duration_minutes": (3.5, 4.8), "timing_status": "complete", "date_contains": "EST",
+            }],
+        })
+        for bad_rule, err_re in [
+            ({"year": "2026", "start_offset": "-04:00"}, "start_time offset"),
+            ({"year": "2026", "end_offset": "-05:00"}, "end_time offset"),
+            ({"year": "2026", "end_date": "2026-03-09"}, "end_time date"),
+            ({"year": "2026", "duration_minutes": (50.0, 70.0)}, "duration_minutes"),
+            ({"year": "2026", "timing_status": "partial"}, "timing_status"),
+            ({"year": "2026", "date_contains": "EDT"}, "does not contain"),
+        ]:
+            with self.subTest(bad_rule=bad_rule):
+                with self.assertRaisesRegex(ValueError, err_re):
+                    vsim.evaluate_viewer_report(dst_report, {"year_miles": {"2026": (1.8, 2.2)}, "trip_rows": [bad_rule]})
+
+    def test_viewer_trip_rows_order_and_errors(self):
+        vsim = scenario.viewer_sim
+        header = ("date,trip_id,device_id,distance_miles,duration_minutes,category,start_time,end_time,"
+                  "gpx_file,timing_status,row_type,received_after_close,trip_distance_miles\n")
+
+        def report(year, rows, tz="America/New_York"):
+            body = "".join(f"{date},{tid},emu-01,{miles},{dur},,{start},{end},{year}-11/{tid}.gpx,{status},trip,,\n"
+                           for date, tid, miles, dur, start, end, status in rows)
+            total = sum(float(r[2]) for r in rows)
+            return {"display_tz": tz, "years": {year: {"csv": header + body + f",,,{total:.2f},,all,,,,,total,,\n",
+                                                       "review_html": "<main/>"}}}
+
+        def check(rep, *rules, year="2026"):
+            vsim.evaluate_viewer_report(rep, {"year_miles": {year: (0.0, 10.0)}, "trip_rows": list(rules)})
+
+        # US fall-back: 01:50 EDT (05:50Z) is earlier than 01:10 EST (06:10Z), although "01:10" sorts
+        # first as text. The export lists newest first; an untimed row goes last whatever its id.
+        ny = report("2026", [
+            ("2026-11-01 01:10 EST", "t-a-est", "1.00", "4.0", "2026-11-01T01:10:00-05:00", "2026-11-01T01:14:00-05:00", "complete"),
+            ("2026-11-01 01:50 EDT", "t-b-edt", "1.00", "4.0", "2026-11-01T01:50:00-04:00", "2026-11-01T01:54:00-04:00", "complete"),
+            ("2026-11-01", "t-0-untimed", "0.50", "", "", "", "untimed"),
+        ])
+        check(ny, {"year": "2026", "start_offset": "-04:00", "date_contains": "EDT"},
+              {"year": "2026", "index": 1, "start_offset": "-05:00", "end_offset": "-05:00", "date_contains": "EST"},
+              {"year": "2026", "index": 2, "timing_status": "untimed", "date_contains": "2026-11-01"})
+        with self.assertRaisesRegex(ValueError, "trip\\[0\\] start_time offset '-04:00' != '-05:00'"):
+            check(ny, {"year": "2026", "index": 0, "start_offset": "-05:00"})
+
+        # Berlin fall-back: the same 02:30 local reads +02:00 (00:30Z) then +01:00 (01:30Z).
+        # As text the later "+01:00" trip would come first.
+        berlin = report("2026", [
+            ("2026-10-25 02:30 CET", "t-1", "1.00", "4.0", "2026-10-25T02:30:00+01:00", "2026-10-25T02:34:00+01:00", "complete"),
+            ("2026-10-25 02:30 CEST", "t-2", "1.00", "4.0", "2026-10-25T02:30:00+02:00", "2026-10-25T02:34:00+02:00", "complete"),
+        ], tz="Europe/Berlin")
+        check(berlin, {"year": "2026", "index": 0, "start_offset": "+02:00", "date_contains": "CEST"},
+              {"year": "2026", "index": 1, "end_offset": "+01:00", "date_contains": "CET"})
+
+        # The same instant written in two offsets is one moment: trip_id breaks the tie.
+        tie = report("2026", [
+            ("2026-11-01", "t-z", "1.00", "4.0", "2026-11-01T01:00:00-05:00", "2026-11-01T01:04:00-05:00", "complete"),
+            ("2026-11-01", "t-a", "1.00", "4.0", "2026-11-01T06:00:00Z", "2026-11-01T06:04:00Z", "complete"),
+        ])
+        check(tie, {"year": "2026", "index": 0, "start_offset": "+00:00"}, {"year": "2026", "index": 1, "start_offset": "-05:00"})
+
+        for label, rule, err_re in [
+            ("start_date", {"year": "2026", "index": 1, "start_date": "2026-10-31"}, "trip\\[1\\] start_time date '2026-11-01' != '2026-10-31'"),
+            ("end_date", {"year": "2026", "end_date": "2026-11-02"}, "end_time date"),
+            ("out_of_range", {"year": "2026", "index": 3, "timing_status": "complete"}, "index 3 out of range \\(found 3"),
+            ("negative", {"year": "2026", "index": -1, "timing_status": "complete"}, "index -1 out of range"),
+            ("no_duration", {"year": "2026", "index": 2, "duration_minutes": (0.0, 5.0)}, "duration_minutes None outside"),
+            ("untimed_offset", {"year": "2026", "index": 2, "start_offset": "-05:00"}, "'' is not a complete timestamp"),
+            ("status", {"year": "2026", "index": 1, "timing_status": "partial"}, "timing_status 'complete' != 'partial'"),
+            ("year_absent", {"year": "2025", "timing_status": "complete"}, "trip_rows year 2025 not present"),
+        ]:
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ValueError, err_re):
+                    check(ny, rule)
+
+        with self.assertRaisesRegex(ValueError, "viewer report missing year 2027"):
+            check(ny, {"year": "2027", "timing_status": "complete"}, year="2027")
+
+        # Date and offset come from the parsed timestamp, never from its prefix and suffix alone.
+        for bad in ("2026-11-01Tgarbage-05:00", "2026-11-01 01:10:00-05:00", "2026-11-01T01:10:00", "2026-02-30T01:10:00-05:00",
+                    "2026-11-01T01:10:00-05:00x"):
+            rows = report("2026", [("2026-11-01", "t-bad", "1.00", "4.0", bad, "2026-11-01T01:14:00-05:00", "complete")])
+            with self.subTest(timestamp=bad):
+                with self.assertRaisesRegex(ValueError, "is not a complete timestamp with a UTC offset"):
+                    check(rows, {"year": "2026", "start_date": "2026-11-01"})
+                with self.assertRaisesRegex(ValueError, "is not a complete timestamp with a UTC offset"):
+                    check(rows, {"year": "2026", "start_offset": "-05:00"})
+                check(rows, {"year": "2026", "end_offset": "-05:00"})  # the end time is fine
+
+        self.assertEqual(vsim.format_offset(vsim.parse_export_time("2026-11-01T01:10:00.250000+05:45")), "+05:45")
+        self.assertEqual(vsim.format_offset(vsim.parse_export_time("2026-11-01T01:10:00Z")), "+00:00")
+        self.assertIsNone(vsim.parse_export_time(None))
 
     def test_check_sd_fat32_fixture(self):
         sd_img = self.state / "sd.img"

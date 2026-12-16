@@ -1,0 +1,25 @@
+name = "dst_fall_back"
+description = "2-mile drive crossing US DST fall-back (01:59 EDT -> 01:00 EST) in America/New_York."
+route = "routes/new_year_drive.route"
+board_sim = true
+start_utc = "2026-11-01T05:57:27Z"
+display_tz = "America/New_York"
+timeout = 300
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:", "Trip split at"]
+
+# 2026-11-01 02:00 EDT -> 01:00 EST happens at 2026-11-01T06:00:00Z.
+# Local wall-clock time steps backward from 01:59-04:00 to 01:00-05:00 mid-drive;
+# UTC timestamps must stay strictly monotonic and duration must stay ~4.1 minutes.
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'GPS configured on attempt' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 240 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)' },
+  { wait = 'POST /v1/device-events HTTP/1\.1" 200', stream = "server" },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 1.8, max_distance_miles = 2.2, crosses_utc = "2026-11-01T06:00:00Z", max_point_gap_seconds = 3, month_folders = ["2026-11"], duration_seconds = [210, 290] },
+  { check = "viewer", year_miles = { "2026" = [1.8, 2.2] }, new_year_splits = 0, trip_rows = [{ year = "2026", start_date = "2026-11-01", end_date = "2026-11-01", start_offset = "-04:00", end_offset = "-05:00", duration_minutes = [3.3, 4.9], timing_status = "complete", date_contains = "EDT" }] },
+  { check = "events", snapshot_accepted = true, no_active = true },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]

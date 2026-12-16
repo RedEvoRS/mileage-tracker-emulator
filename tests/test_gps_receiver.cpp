@@ -9,10 +9,12 @@
 #include "gps_utc.h"
 
 #include <cassert>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <map>
 #include <string>
 #include <vector>
@@ -164,6 +166,82 @@ uint16_t readLe16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
 }
 
+// Comma-separated fields of "$BODY*CS"; field 0 is the talker and sentence type.
+std::vector<std::string> nmeaFields(const std::string& line) {
+    const size_t star = line.find('*');
+    const std::string body = line.substr(1, (star == std::string::npos ? line.size() : star) - 1);
+    std::vector<std::string> out;
+    for (size_t start = 0;;) {
+        const size_t comma = body.find(',', start);
+        out.push_back(body.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+        if (comma == std::string::npos) return out;
+        start = comma + 1;
+    }
+}
+
+// "HHMMSS.00" -> second of the day; -1 when the field is empty or malformed.
+int hmsSeconds(const std::string& t) {
+    if (t.size() != 9 || t.compare(6, 3, ".00") != 0) return -1;
+    for (int i = 0; i < 6; ++i) if (!std::isdigit(static_cast<unsigned char>(t[i]))) return -1;
+    const int h = std::stoi(t.substr(0, 2)), m = std::stoi(t.substr(2, 2)), sec = std::stoi(t.substr(4, 2));
+    return (h < 24 && m < 60 && sec < 60) ? h * 3600 + m * 60 + sec : -1;
+}
+
+int secondOfDay(int64_t utcMs) { return static_cast<int>((utcMs / 1000) % 86400); }
+
+std::string utcDmy(int64_t utcMs) {
+    const std::time_t t = static_cast<std::time_t>(utcMs / 1000);
+    const std::tm* tm = std::gmtime(&t);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02d%02d%02d", tm->tm_mday, tm->tm_mon + 1, tm->tm_year % 100);
+    return buf;
+}
+
+struct UtcSeen { int rmc = 0, gga = 0, gll = 0, pvt = 0; };
+
+// Checks the UTC fields of every RMC, GGA, GLL and NAV-PVT from line `fromLine` and
+// packet `fromUbx` on. With UTC, each time field names a second in [fromUtc - 1 s, toUtc]
+// and RMC carries that day's date; without, those fields are empty. NAV-PVT `valid` is
+// 0x07 with a fix, 0x03 for UTC without a fix and 0x00 for neither.
+UtcSeen checkUtc(const StreamVerifier& sv, size_t fromLine, size_t fromUbx, int64_t fromUtc, int64_t toUtc,
+                 bool withUtc, char rmcStatus) {
+    UtcSeen seen;
+    const int lo = secondOfDay(fromUtc) - 1, hi = secondOfDay(toUtc);
+    auto timeOk = [&](const std::string& t) {
+        if (!withUtc) return t.empty();
+        const int sec = hmsSeconds(t);
+        return sec >= lo && sec <= hi;
+    };
+    for (size_t i = fromLine; i < sv.nmeaLines.size(); ++i) {
+        const auto f = nmeaFields(sv.nmeaLines[i]);
+        if (f[0] == "GNRMC") {
+            assert(f.size() == 14);
+            assert(timeOk(f[1]));
+            assert(f[2].size() == 1 && f[2][0] == rmcStatus);
+            assert(withUtc ? f[9] == utcDmy(toUtc) : f[9].empty());
+            ++seen.rmc;
+        } else if (f[0] == "GNGGA") {
+            assert(f.size() == 15);
+            assert(timeOk(f[1]));
+            assert(f[6] == (rmcStatus == 'A' ? "1" : "0"));
+            ++seen.gga;
+        } else if (f[0] == "GNGLL") {
+            assert(f.size() == 8);
+            assert(timeOk(f[5]));
+            assert(f[6] == std::string(1, rmcStatus));
+            ++seen.gll;
+        }
+    }
+    for (size_t i = fromUbx; i < sv.ubxPackets.size(); ++i) {
+        const auto& pkt = sv.ubxPackets[i];
+        if (pkt.cls != 0x01 || pkt.id != 0x07) continue;
+        assert(pkt.payload.size() == 92);
+        assert(pkt.payload[11] == (rmcStatus == 'A' ? 0x07 : withUtc ? 0x03 : 0x00));
+        ++seen.pvt;
+    }
+    return seen;
+}
+
 void drainAt(GpsReceiver& rx, const WorldClock& now, StreamVerifier& sv) {
     uint8_t buf[256];
     for (;;) {
@@ -241,14 +319,15 @@ void testDefaultsBootAndTimeToFix() {
     assert(sv.nmeaCounts["GBGSV"] == 5);
     assert(sv.ubxPackets.empty());
 
-    // First 2 epochs (monoMs 1000, 2000 < 3000) have no fix ('V'); epochs 3..5 have fix ('A')
+    // First 2 epochs (monoMs 1000, 2000 < 3000) have no fix ('V') but already carry UTC, as the
+    // backup-kept RTC gives it on a hot start; epochs 3..5 have fix ('A')
     int rmcIdx = 0;
     for (const auto& line : sv.nmeaLines) {
         if (line.rfind("$GNRMC,", 0) != 0) continue;
-        const size_t c1 = line.find(',', 7);
-        assert(c1 != std::string::npos && c1 + 1 < line.size());
-        const char status = line[c1 + 1];
-        assert(status == (rmcIdx < 2 ? 'V' : 'A'));
+        const auto f = nmeaFields(line);
+        assert(f.size() == 14 && f[2] == (rmcIdx < 2 ? "V" : "A"));
+        assert(hmsSeconds(f[1]) == secondOfDay(kBaseUtcMs) + 1 + rmcIdx);
+        assert(f[9] == utcDmy(kBaseUtcMs));
         ++rmcIdx;
     }
     assert(rmcIdx == 5);
@@ -543,6 +622,19 @@ void testMonRfSkyVisibleAndAntennaCheck() {
     stepTo(ms, ms + 6000, sv);
     assert(sv.nmeaLines.size() > nmeaBefore + 8);
     assert(lastRmcStatus == 'V' && lastFixType == 0);
+    // After an earlier fix, losing sky keeps coasted UTC: void RMC with time and date, GGA with time.
+    int coastedRmc = 0, coastedGga = 0;
+    for (size_t i = nmeaBefore; i < sv.nmeaLines.size(); ++i) {
+        const auto f = nmeaFields(sv.nmeaLines[i]);
+        if (f[0] == "GNRMC" && f[2] == "V") {
+            assert(hmsSeconds(f[1]) >= secondOfDay(kBaseUtcMs) && f[9] == utcDmy(kBaseUtcMs));
+            ++coastedRmc;
+        } else if (f[0] == "GNGGA" && f[6] == "0") {
+            assert(hmsSeconds(f[1]) >= secondOfDay(kBaseUtcMs));
+            ++coastedGga;
+        }
+    }
+    assert(coastedRmc >= 4 && coastedGga >= 4);
     lastRf = DebugRf{};
     rx.fromFirmware(pollRf.data(), pollRf.size(), {ms, kBaseUtcMs + static_cast<int64_t>(ms)});
     stepTo(ms, ms + 1000, sv);
@@ -702,6 +794,123 @@ void testPacingPowerOffAndMidDriveReboot() {
         assert(errM < 10.0);
     }
     std::puts("PASS: 960 B/s pacing, power-off silence, RAM config reset, and reboot continuation");
+}
+
+void testUtcBeforeFixAndBackupLoss() {
+    // NAV-PVT every epoch with RMC, VTG, GGA and GLL; GSV/GSA off so each epoch drains in ~0.35 s
+    // and every window below ends with its last epoch fully sent.
+    const auto pvtOn = buildUbx(0x06, 0x8A, {
+        0x00, 0x01, 0x00, 0x00,
+        0xC5, 0x00, 0x91, 0x20, 0, // GSV off
+        0xC0, 0x00, 0x91, 0x20, 0, // GSA off
+        0x07, 0x00, 0x91, 0x20, 1, // NAV-PVT every epoch
+    });
+    GpsSettings on; on.timeToFixMs = 3000;
+    GpsSettings onNoSky = on; onNoSky.skyVisible = false;
+    GpsSettings off; off.powered = false;
+    uint64_t mono = 0;
+    int64_t utc = kBaseUtcMs;
+    auto powerOn = [&](GpsReceiver& rx, const GpsSettings& s, int64_t gapMs) {
+        utc = (utc + 999) / 1000 * 1000 + gapMs; // power on at a whole UTC second
+        mono = 0;                                // the chip reboots with the receiver
+        rx.apply(s, {mono, utc});
+        rx.fromFirmware(pvtOn.data(), pvtOn.size(), {mono, utc});
+    };
+    auto powerCycle = [&](GpsReceiver& rx, const GpsSettings& s) {
+        rx.apply(off, {mono, utc});
+        powerOn(rx, s, 5000);
+    };
+    auto drainFor = [&](GpsReceiver& rx, uint64_t ms, StreamVerifier& sv) {
+        for (const uint64_t end = mono + ms; mono < end;) { mono += 50; utc += 50; drainAt(rx, {mono, utc}, sv); }
+    };
+    // Drain `ms` and check that window's sentences; returns what it saw.
+    auto window = [&](GpsReceiver& rx, uint64_t ms, StreamVerifier& sv, bool withUtc, char status) {
+        const size_t line = sv.nmeaLines.size(), ubx = sv.ubxPackets.size();
+        const int64_t from = utc;
+        drainFor(rx, ms, sv);
+        assert(sv.clean());
+        return checkUtc(sv, line, ubx, from, utc, withUtc, status);
+    };
+
+    // 1) Backup kept (default): UTC from the first epoch, before the 3 s fix.
+    GpsReceiver rx;
+    assert(!rx.backupLost());
+    powerOn(rx, on, 0);
+    StreamVerifier sv;
+    UtcSeen seen = window(rx, 2950, sv, true, 'V');
+    assert(seen.rmc == 2 && seen.gga == 2 && seen.gll == 2 && seen.pvt == 2);
+    assert(rx.utcValid() && !rx.backupLost());
+
+    // 2) After the fix: UTC with an 'A' status.
+    drainFor(rx, 1000, sv);
+    seen = window(rx, 3000, sv, true, 'A');
+    assert(seen.rmc == 3 && seen.gll == 3 && seen.pvt == 3);
+
+    // 3) Sky loss after a fix: void sentences keep coasted UTC, RMC keeps its date.
+    rx.apply(onNoSky, {mono, utc});
+    drainFor(rx, 2000, sv);
+    seen = window(rx, 4000, sv, true, 'V');
+    assert(seen.rmc == 4 && seen.gga == 4 && seen.gll == 4 && seen.pvt == 4);
+
+    // 4) An ESP reset (rebaseClock) keeps the receiver and its coasted UTC.
+    mono = 0;
+    rx.rebaseClock({mono, utc});
+    seen = window(rx, 3000, sv, true, 'V');
+    assert(seen.rmc >= 2 && seen.gll >= 2 && seen.pvt >= 2);
+
+    // 5) Power cycle with the backup kept, still no sky: UTC straight away, no fix.
+    powerCycle(rx, onNoSky);
+    StreamVerifier kept;
+    seen = window(rx, 3950, kept, true, 'V');
+    assert(seen.rmc == 3 && seen.gga == 3 && seen.gll == 3 && seen.pvt == 3);
+    assert(rx.utcValid() && !rx.backupLost());
+
+    // 6) Losing the backup while powered changes nothing until the next power-on.
+    rx.loseBackup();
+    assert(rx.backupLost() && rx.utcValid());
+    seen = window(rx, 2000, kept, true, 'V');
+    assert(seen.rmc == 2);
+
+    // 7) Power cycle with the backup lost: no time or date anywhere until a fix.
+    powerCycle(rx, onNoSky);
+    StreamVerifier lost;
+    seen = window(rx, 3950, lost, false, 'V');
+    assert(seen.rmc == 3 && seen.gga == 3 && seen.gll == 3 && seen.pvt == 3);
+    assert(!rx.utcValid() && rx.backupLost());
+
+    // 8) A second power cycle before any fix is still without UTC.
+    powerCycle(rx, onNoSky);
+    StreamVerifier stillLost;
+    seen = window(rx, 4950, stillLost, false, 'V');
+    assert(seen.rmc == 4 && seen.gll == 4 && seen.pvt == 4);
+    assert(rx.backupLost());
+
+    // 9) Sky returns: the first fix brings UTC and refills the backup.
+    rx.apply(on, {mono, utc});
+    drainFor(rx, 2000, stillLost);
+    seen = window(rx, 3000, stillLost, true, 'A');
+    assert(seen.rmc == 3 && seen.pvt == 3);
+    assert(rx.utcValid() && !rx.backupLost());
+
+    // 10) So the next power cycle is a hot start with UTC again.
+    powerCycle(rx, onNoSky);
+    StreamVerifier refilled;
+    seen = window(rx, 2950, refilled, true, 'V');
+    assert(seen.rmc == 2 && seen.gga == 2 && seen.gll == 2);
+
+    // 11) A receiver whose backup was lost before its first power-on (gps_sim after a power
+    //     cut with `gps backup lose`) starts without UTC.
+    GpsReceiver cold;
+    cold.loseBackup();
+    assert(cold.backupLost());
+    powerOn(cold, on, 0);
+    StreamVerifier coldSv;
+    seen = window(cold, 2950, coldSv, false, 'V');
+    assert(seen.rmc == 2 && seen.gga == 2 && seen.gll == 2 && seen.pvt == 2);
+    drainFor(cold, 1000, coldSv);
+    seen = window(cold, 2000, coldSv, true, 'A');
+    assert(seen.rmc == 2 && !cold.backupLost());
+    std::puts("PASS: UTC before a fix with GPS backup kept or lost, sky loss, reset and power cycles");
 }
 
 void testExampleRouteThroughTinyGps(const std::string& path, double minDurSec, double maxDurSec) {
@@ -940,6 +1149,7 @@ int main(int argc, char** argv) {
     testNavPvtConsistencyAndDeterminism();
     testMonRfSkyVisibleAndAntennaCheck();
     testPacingPowerOffAndMidDriveReboot();
+    testUtcBeforeFixAndBackupLoss();
     testDegradedSkyModes();
     testExampleRouteThroughTinyGps(routeDir + "/town_drive.route", 900.0, 1050.0);
     testExampleRouteThroughTinyGps(routeDir + "/short_hop.route", 100.0, 160.0);

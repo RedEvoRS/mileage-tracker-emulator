@@ -46,6 +46,17 @@ Route files are plain UTF-8 text (LF or CRLF). Blank lines and `#` comments
   incoming UART bytes, and clears RAM configuration. On power-on, it resets to
   MAX-M10S defaults, emits four `$GNTXT` boot lines, and outputs no-fix epochs
   until `timeToFixMs` has elapsed since power-on (hot start ~2 s, cold ~33 s).
+- **UTC before a fix:** UTC is modelled apart from position. The board feeds
+  the receiver's backup domain (V_BCKP) from the battery, so by default its RTC
+  keeps UTC through a power cut: void `GNRMC` (time and date), `GNGGA` and
+  `GNGLL` (time) carry UTC from the first epoch, and `NAV-PVT` sets
+  `validDate`/`validTime` (`valid = 0x03`) before the first fix.
+  `GpsReceiver::loseBackup()` (`gps backup lose` in the runner, which keeps it
+  in `state/<board>/gps_backup.json` across power cuts) models that supply
+  going too: from the next power-on the receiver leaves those NMEA fields empty
+  and the `NAV-PVT` flags clear until its first fix. After any fix, later no-fix
+  epochs keep coasted UTC, including across an ESP reset. Time to fix is still
+  `timeToFixMs`, set separately.
 - **Default output (unconfigured):** 1 Hz UTC-aligned NMEA 4.11 (`GNRMC`,
   `GNVTG`, `GNGGA`, four `GNGSA`, `GPGSV`/`GLGSV`/`GAGSV`/`GBGSV`, `GNGLL`), no
   `NAV-PVT`.
