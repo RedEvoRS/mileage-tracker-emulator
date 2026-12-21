@@ -64,7 +64,8 @@ UPLOAD_FAIL = re.compile(r"Upload (/trips/t\d+\.gpx) .*-> HTTP (?!200)")
 # "E (1234) tag: text" is how ESP-IDF, the layer under the Arduino core, logs its own errors.
 FIRMWARE_ERROR = re.compile(r"ERROR:|Guru Meditation|Backtrace:|abort\(\)|assert failed|\bE \(\d+\) [\w.-]+:")
 # A new board's flash is erased, so the first mount fails, and the firmware then says it will format it.
-MOUNT_ERROR = re.compile(r"\bE \(\d+\) esp_littlefs:")
+MOUNT_ERROR = re.compile(r"\bE \(\d+\) esp_littlefs: (?:\S*lfs\.c:\d+:error: Corrupted dir pair|mount failed,"
+                         r"|Failed to initialize LittleFS)")
 FLASH_ERASED = "LittleFS partition is fully erased; provisioning trip storage."
 ERROR_EXAMPLES = 20
 EVENT_CODE = re.compile(r"\bE([1-9]\d{3})\b")
@@ -627,19 +628,27 @@ def read_diagnostics(state):
     path = state / "data/diagnostics/events.db"
     if not path.is_file():
         return found | {"problem": "no diagnostics database"}
+    failures = []
+
+    def read(sql):
+        try:
+            return db.execute(sql).fetchall()
+        except sqlite3.Error as exc:
+            failures.append(str(exc))
+            return []
+
     try:
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
             db.execute("BEGIN")  # one view for all the reads: the board may be uploading meanwhile
-            boots = db.execute("SELECT COUNT(*) FROM boots").fetchone()[0]
-            rows = db.execute("SELECT code, severity, CASE WHEN json_valid(canonical_json) THEN "
-                              "json_extract(canonical_json, '$.transition') END, COUNT(*) "
-                              "FROM events GROUP BY 1, 2, 3").fetchall()
-            code_boots = db.execute("SELECT code, COUNT(DISTINCT boot_id) FROM events GROUP BY code").fetchall()
-            event_boots = db.execute("SELECT COUNT(DISTINCT boot_id) FROM events").fetchone()[0]
-            states = db.execute("SELECT code, state FROM device_conditions").fetchall()
+            boots = sum(n for n, in read("SELECT COUNT(*) FROM boots"))
+            rows = read("SELECT code, severity, CASE WHEN json_valid(canonical_json) THEN "
+                        "json_extract(canonical_json, '$.transition') END, COUNT(*) FROM events GROUP BY 1, 2, 3")
+            code_boots = read("SELECT code, COUNT(DISTINCT boot_id) FROM events GROUP BY code")
+            damaged = bool(read("SELECT 1 FROM events e WHERE NOT EXISTS (SELECT 1 FROM boots b WHERE "
+                                "b.device_id = e.device_id AND b.boot_id = e.boot_id) LIMIT 1"))
+            states = read("SELECT code, state FROM device_conditions")
     except sqlite3.Error as exc:
         return found | {"problem": f"can't read the diagnostics database: {exc}"}
-    damaged = event_boots > boots
     codes = found["codes"]
     for code, severity, transition, count in rows:
         if transition not in TRANSITIONS:
@@ -647,15 +656,20 @@ def read_diagnostics(state):
         if severity not in SEVERITIES:
             damaged = damaged or severity is not None  # the ingest stores no severity for a code it doesn't know
             severity = "unknown"
+        damaged = damaged or not isinstance(code, int)
         entry = codes.setdefault(str(code), {"severity": severity, "boots": 0, "transitions": {}})
         entry["severity"] = worst(entry["severity"], severity)
         entry["transitions"][transition] = entry["transitions"].get(transition, 0) + count
     for code, count in code_boots:
-        codes[str(code)]["boots"] = count
-    found.update(boots=boots, active=sorted(str(c) for c, s in states if s == "active"),
-                 unknown=sorted(str(c) for c, s in states if s not in ("active", "clear")))
-    if damaged:
-        found["problem"] = "some event records are damaged, so warnings may be missing or miscounted"
+        if str(code) in codes:  # not there if the first events query failed
+            codes[str(code)]["boots"] = count
+    damaged = damaged or any(s not in ("active", "clear", "unknown") for _, s in states)
+    found.update(boots=boots, active=sorted({str(c) for c, s in states if s == "active"}),
+                 unknown=sorted({str(c) for c, s in states if s not in ("active", "clear")}))
+    if failures:
+        found["problem"] = f"can't read all of the diagnostics database: {'; '.join(dict.fromkeys(failures))}"
+    elif damaged:
+        found["problem"] = "some records are damaged, so warnings may be missing or miscounted"
     elif not rows:
         found["problem"] = "the server received no diagnostic events"
     return found
@@ -706,6 +720,13 @@ def format_diagnostics(d, drives):
         lines.append(f"Diagnostic warnings: none ({reported})")
     elif d["boards_checked"]:
         lines.append(f"Diagnostic warnings on the other boards ({d['boards_checked']}): none")
+    # Normal for a board stopped soon after it started: the firmware hadn't checked these yet. So not a warning.
+    unchecked = {}
+    for code in sorted(set(d["unknown"]) - set(d["codes"]) - set(warnings)):
+        for board in d["unknown"][code]:
+            unchecked.setdefault(board, []).append(f"E{code}")
+    for board, codes in sorted(unchecked.items()):
+        lines.append(f"Not yet checked by {board} when it last reported, with no event on record: {', '.join(codes)}")
     info = [f"E{c} x{sum(e['transitions'].values())}" for c, e in d["codes"].items() if c not in warnings]
     if info:
         lines.append("Info-level events: " + ", ".join(info))
@@ -790,19 +811,26 @@ def board_names(board, parts):
 
 
 def read_manifest(work):
-    """The parallel run recorded for this board name, or None if it never ran in parallel."""
+    """The parallel run recorded for this board name, or None if it never ran in parallel.
+
+    "skip_days" is how many of the name's own days were there when it last started with --fresh.
+    """
     path = work / "parallel.json"
     if not path.exists():
         return None
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
         names = [b["board"] for b in manifest["boards"]]
-        if not names or not all(isinstance(name, str) and name for name in names):
-            raise ValueError("no board names")
+        skip = manifest.get("skip_days", 0)
+        if not names or len(set(names)) != len(names) or not all(isinstance(n, str) and n for n in names):
+            raise ValueError("missing or repeated board names")
+        if type(skip) is not int or skip < 0:
+            raise ValueError("bad skip_days")
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise SystemExit(f"Can't tell which boards belong to this parallel run: {path} is damaged ({exc!r}). "
-                         "Run the same --parallel command again, without --fresh, to write it again.") from None
-    return manifest | {"names": names}
+        raise SystemExit(f"Can't tell which boards belong to this parallel run: {path} is damaged ({exc!r}).\n"
+                         "Delete it and run the same --parallel command again to carry on. The totals will then "
+                         "include any days this board name ever drove alone.") from None
+    return {"names": names, "skip_days": skip}
 
 
 def run_parallel(args, plans):
@@ -811,16 +839,15 @@ def run_parallel(args, plans):
     work.mkdir(parents=True, exist_ok=True)
     ranges = split_ranges(plans, args.parallel)
     names = board_names(args.board, len(ranges))
-    try:
-        previous = read_manifest(work) or {}
-    except SystemExit:
-        previous = {}
     # Days this name drove alone before count towards the totals, until --fresh starts over.
-    solo = not args.fresh and previous.get("solo", True)
-    (work / "parallel.json").write_text(json.dumps(
-        {"solo": solo,
+    skip = len(load_records(work)) if args.fresh else (read_manifest(work) or {}).get("skip_days", 0)
+    manifest = work / "parallel.json"
+    tmp = manifest.with_suffix(".tmp")
+    tmp.write_text(json.dumps(
+        {"skip_days": skip,
          "boards": [{"board": n, "start": str(a), "end": str(b)} for n, (a, b) in zip(names, ranges, strict=True)]},
         indent=2) + "\n", encoding="utf-8")
+    tmp.replace(manifest)
     children = []
     try:
         for i, (name, (first, last)) in enumerate(zip(names, ranges, strict=True)):
@@ -870,7 +897,7 @@ def write_combined(args, plans):
     records = {name: load_records(ROOT / "work" / "year" / name) for name in boards}
     if not manifest:
         records[args.board] = load_records(work)
-    elif manifest.get("solo", True) and (own := load_records(work)):
+    elif own := load_records(work)[manifest["skip_days"]:]:
         records[args.board] = own
     summary = summarize(sorted((r for rows in records.values() for r in rows), key=lambda r: r["date"]), plans)
     summary["diagnostics"] = merge_diagnostics({name: read_diagnostics(state / name) for name in records})

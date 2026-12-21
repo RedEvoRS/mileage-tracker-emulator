@@ -231,6 +231,41 @@ class DiagnosticsReportTests(unittest.TestCase):
             "  E3008 warning: raise x2, repeat x1, in 2 boots; not known if still active on u",
             "Info-level events: E1000 x2, E2009 x1"])
 
+    def test_a_condition_the_board_has_not_checked_yet_is_listed_but_is_no_warning(self):
+        write_events_db(self.root / "u", self.ROUTINE, unknown=[4006, 3009])
+        write_events_db(self.root / "v", self.ROUTINE, unknown=[3009])
+        found = year_sim.merge_diagnostics({b: year_sim.read_diagnostics(self.root / b) for b in "uv"})
+        self.assertEqual(year_sim.format_diagnostics(found, 4), [
+            "Diagnostic warnings: none (4 boots reported to the server, 4 drives)",
+            "Not yet checked by u when it last reported, with no event on record: E3009, E4006",
+            "Not yet checked by v when it last reported, with no event on record: E3009",
+            "Info-level events: E1000 x4, E2009 x2"])
+
+    def test_damaged_condition_states_and_codes_are_a_problem(self):
+        for i, sql in enumerate(("UPDATE device_conditions SET state = 'ACTIVE'", "UPDATE device_conditions SET state = NULL",
+                                 "UPDATE events SET code = NULL WHERE code = 2009", "UPDATE events SET boot_id = NULL")):
+            with self.subTest(sql):
+                path = write_events_db(self.root / str(i), self.ROUTINE)
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute(sql)
+                    db.commit()
+                self.assertIn("damaged", year_sim.read_diagnostics(self.root / str(i)).get("problem", ""))
+
+    def test_a_missing_column_keeps_the_active_conditions(self):
+        path = write_events_db(self.root / "a", self.ROUTINE + self.CLOCK, [3008])
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("ALTER TABLE events RENAME COLUMN severity TO gone")
+        lines = year_sim.format_diagnostics(year_sim.merge_diagnostics({"a": year_sim.read_diagnostics(self.root / "a")}), 2)
+        self.assertIn("NOT CHECKED for a: can't read all of the diagnostics database: no such column: severity", lines[0])
+        self.assertIn("  E3008: no event record; still active on a", lines)
+
+    def test_a_board_is_named_once_when_the_database_holds_two_devices(self):
+        path = write_events_db(self.root / "a", self.ROUTINE + self.CLOCK, [3008])
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("INSERT INTO device_conditions VALUES ('emu-02', 3008, 'active')")
+            db.commit()
+        self.assertEqual(year_sim.read_diagnostics(self.root / "a")["active"], ["3008"])
+
     def test_every_severity_above_info_is_a_warning(self):
         events = [("b1", 1000 + i, s, "raise") for i, s in enumerate(("info", "warning", "error", "critical", None))]
         lines = self.report(a=(events,))
@@ -262,11 +297,25 @@ class DiagnosticsReportTests(unittest.TestCase):
                 write_events_db(self.root / name, [*self.CLOCK, *self.ROUTINE, record])
                 found = year_sim.merge_diagnostics({"a": year_sim.read_diagnostics(self.root / name)})
                 lines = year_sim.format_diagnostics(found, 2)
-                self.assertIn("NOT CHECKED for a: some event records are damaged", lines[0])
+                self.assertIn("NOT CHECKED for a: some records are damaged", lines[0])
                 self.assertIn("  E3008 warning: raise x2, repeat x1, in 2 boots", lines)
                 json.dumps(found)
-        write_events_db(self.root / "no boots", self.ROUTINE, boots=[])
-        self.assertIn("damaged", year_sim.read_diagnostics(self.root / "no boots")["problem"])
+        for boots in ([], ["b1", "other"]):  # an event whose boot has no row, whatever the counts say
+            write_events_db(self.root / f"boots-{len(boots)}", self.ROUTINE, boots=boots)
+            self.assertIn("damaged", year_sim.read_diagnostics(self.root / f"boots-{len(boots)}")["problem"])
+
+    def test_a_missing_table_keeps_what_the_others_say(self):
+        for table, line in (("device_conditions", "  E3008 warning: raise x2, repeat x1, in 2 boots"),
+                            ("events", "  E3008: no event record; still active on a"),
+                            ("boots", "  E3008 warning: raise x2, repeat x1, in 2 boots; still active on a")):
+            with self.subTest(table):
+                path = write_events_db(self.root / table, self.ROUTINE + self.CLOCK, [3008])
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute(f"DROP TABLE {table}")
+                found = year_sim.merge_diagnostics({"a": year_sim.read_diagnostics(self.root / table)})
+                lines = year_sim.format_diagnostics(found, 2)
+                self.assertIn(f"NOT CHECKED for a: can't read all of the diagnostics database: no such table: {table}", lines[0])
+                self.assertIn(line, lines)
 
     def test_an_upload_between_the_reads_does_not_mix_two_states(self):
         path = write_events_db(self.root / "live", self.ROUTINE)
@@ -342,29 +391,45 @@ class DiagnosticsReportTests(unittest.TestCase):
         self.assertIn("on the other boards (2): none", text)
 
     def test_fresh_parallel_run_leaves_the_old_solo_days_out(self):
-        text = self.parallel_run(solo=False)
+        text = self.parallel_run(skip_days=1)
         self.assertIn("Days driven 2/0", text)
         self.assertIn("Diagnostic warnings: none (4 boots reported to the server, 2 drives)", text)
 
-    def test_a_damaged_parallel_file_stops_the_report(self):
+    def test_days_driven_alone_after_a_fresh_parallel_run_count(self):
+        self.parallel_run(skip_days=1)
+        year_sim.append_record(self.root / "work/year/y", day_record("2025-01-04"))
+        text = self.printed(self.root, lambda: year_sim.write_combined(Namespace(board="y"), []))
+        self.assertIn("Days driven 3/0", text)
+        self.assertIn("E3008 warning", text)
+
+    def test_a_damaged_parallel_file_stops_the_report_and_a_resume(self):
         self.parallel_run()
-        for text in ('{"boards": [{"boa', "[]", '{"boards": []}'):
-            (self.root / "work/year/y/parallel.json").write_text(text, encoding="utf-8")
-            with self.assertRaisesRegex(SystemExit, "parallel.json is damaged"):
-                self.printed(self.root, lambda: year_sim.write_combined(Namespace(board="y"), []))
+        good = '{"boards": [{"board": "y-01"}, {"board": "y-02"}]'
+        for text in ('{"boards": [{"boa', "[]", "null", '{"boards": []}', '{"boards": [{"board": "y-01"}, {"board": "y-01"}]}',
+                     good + ', "skip_days": null}', good + ', "skip_days": true}', good + ', "skip_days": -1}'):
+            with self.subTest(text):
+                path = self.root / "work/year/y/parallel.json"
+                path.write_text(text, encoding="utf-8")
+                for call in (lambda: year_sim.write_combined(Namespace(board="y"), []), self.start_parallel):
+                    with self.assertRaisesRegex(SystemExit, "parallel.json is damaged"):
+                        self.printed(self.root, call)
+                self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    def start_parallel(self, fresh=False):
+        args = Namespace(board="y", parallel=2, stagger=0, days=0, tracker_dir=None, seed=1, display_tz="UTC",
+                         origin="45 -93", workday_miles=50.0, short_day_miles=20.0, short_day="saturday",
+                         rest_day="sunday", park_off="idle", build_timeout=1, fresh=fresh)
+        plans = year_sim.plan_year(Namespace(**{**vars(ARGS), "end": date(2025, 1, 3)}))
+        with mock.patch.object(year_sim.subprocess, "Popen", return_value=mock.Mock(wait=lambda: 0)):
+            return year_sim.run_parallel(args, plans)
 
     def test_only_a_fresh_parallel_start_drops_the_solo_days(self):
-        args = Namespace(board="y", parallel=1, stagger=0, days=0, tracker_dir=None, seed=1, display_tz="UTC", origin="45 -93",
-                         workday_miles=50.0, short_day_miles=20.0, short_day="saturday", rest_day="sunday", park_off="idle",
-                         build_timeout=1, fresh=False)
-        plans = year_sim.plan_year(Namespace(**{**vars(ARGS), "end": date(2025, 1, 3)}))
-        solo = []
-        with mock.patch.object(year_sim.subprocess, "Popen", return_value=mock.Mock(wait=lambda: 0)):
-            for args.fresh in (False, True, False):  # a later run without --fresh carries the fresh one on
-                self.printed(self.root, lambda: year_sim.run_parallel(args, plans))
-                with mock.patch.object(year_sim, "ROOT", self.root):
-                    solo.append(year_sim.read_manifest(self.root / "work/year/y")["solo"])
-        self.assertEqual(solo, [True, False, False])
+        self.parallel_run()
+        driven = []
+        for fresh in (False, True, False):  # a later run without --fresh carries the fresh one on
+            text = self.printed(self.root, lambda fresh=fresh: self.start_parallel(fresh))
+            driven.append(text[text.index("Days driven"):].split()[2])
+        self.assertEqual(driven, ["3/3", "2/3", "2/3"])
 
 
 class ErrorLineTests(unittest.TestCase):
@@ -391,7 +456,8 @@ class ErrorLineTests(unittest.TestCase):
         self.assertEqual(self.count(self.MOUNT), 3)  # the firmware never said the flash was erased
         self.assertEqual(self.count([*self.MOUNT, year_sim.FLASH_ERASED, "E (9000) esp_littlefs: Failed to write file"]), 1)
         self.assertEqual(self.count([*self.MOUNT, year_sim.FLASH_ERASED, *self.MOUNT]), 3)  # a later boot
-        self.assertEqual(self.count(["E (9) sdmmc_common: init failed", *self.MOUNT, year_sim.FLASH_ERASED]), 1)
+        for line in ("E (9) sdmmc_common: init failed", "E (9) esp_littlefs: Failed to write file"):
+            self.assertEqual(self.count([line, *self.MOUNT, year_sim.FLASH_ERASED]), 1)
         self.assertEqual(self.count([*self.MOUNT, year_sim.FLASH_ERASED], first_boot=False), 3)
 
     def test_the_count_goes_on_past_the_saved_examples(self):

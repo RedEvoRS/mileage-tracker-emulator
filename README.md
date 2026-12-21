@@ -552,13 +552,16 @@ many boots, and whether it is still active. The tracker repo's
 
 "Diagnostic warnings: none" means that database was read and holds no warning. If
 it is missing, empty, unreadable or damaged, the report says "NOT CHECKED" and
-why, and still lists any warnings it could read. `--report` reads the database
-too, so it also shows the warnings of runs made before the report included them.
-Firmware error lines are counted while a day is driven, so an older run's count
-doesn't change.
+why, and still lists any warnings it could read. A "Not yet checked" line is
+normal for a board stopped soon after it started: the firmware hadn't reached
+those checks when it last reported.
 
-A parallel report also adds days that `<board>` drove on its own before, unless
-the parallel run was started with `--fresh`.
+`--report` reads the database too, so it also shows the warnings of runs made
+before the report included them. Firmware error lines are counted while a day is
+driven, so an older run's count doesn't change.
+
+A parallel report also adds days that `<board>` drove on its own. Starting the
+parallel run with `--fresh` leaves out the days it drove before that.
 
 ## Mileage accuracy by trip
 
