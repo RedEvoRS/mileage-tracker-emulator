@@ -432,16 +432,40 @@ class DiagnosticsReportTests(unittest.TestCase):
             driven.append(text[text.index("Days driven"):].split()[2])
         self.assertEqual(driven, ["3/3", "0/3", "0/3"])
 
-    def test_stopping_a_staggered_fresh_start_leaves_no_old_results(self):
+    def test_stopping_a_staggered_start_drops_old_results_only_if_fresh(self):
         self.parallel_run()
-        with mock.patch.object(year_sim.time, "sleep", side_effect=KeyboardInterrupt):  # before y-02 starts
-            text = self.printed(self.root, lambda: self.start_parallel(fresh=True, stagger=60))
-        self.assertIn("Started y-01", text)
-        self.assertNotIn("Started y-02", text)
-        self.assertIn("run the same command again without --fresh to continue", text)
-        for folder in ("work/year", "state"):
-            self.assertEqual([p.name for p in sorted((self.root / folder).iterdir())], ["y"])
-        self.assertTrue((self.root / "work/year/y/days.jsonl").exists())
+
+        def stop_after_the_first_board_saved_a_day(_seconds):
+            work = self.root / "work/year/y-01"
+            work.mkdir(exist_ok=True)
+            year_sim.append_record(work, day_record("2025-01-02"))
+            raise KeyboardInterrupt
+        saved = {}
+        for fresh in (False, True):
+            with mock.patch.object(year_sim.time, "sleep", stop_after_the_first_board_saved_a_day):
+                text = self.printed(self.root, lambda fresh=fresh: self.start_parallel(fresh, stagger=60))
+            self.assertIn("Started y-01", text)
+            self.assertNotIn("Started y-02", text)
+            self.assertEqual("without --fresh to continue" in text, fresh)
+            saved[fresh] = {n: len(year_sim.load_records(self.root / "work/year" / n)) for n in ("y", "y-01", "y-02")}
+        self.assertEqual(saved, {False: {"y": 1, "y-01": 2, "y-02": 1}, True: {"y": 1, "y-01": 1, "y-02": 0}})
+        self.assertEqual([p.name for p in (self.root / "state").iterdir()], ["y"])
+
+    def test_stopping_while_the_old_results_are_deleted_still_starts_over(self):
+        self.parallel_run()
+        delete, calls = year_sim.delete_board, []
+
+        def stopped_at_the_second(board):
+            calls.append(board)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            delete(board)
+        with mock.patch.object(year_sim, "delete_board", stopped_at_the_second):
+            text = self.printed(self.root, lambda: self.start_parallel(fresh=True))
+        self.assertNotIn("Started", text)
+        self.assertIn("without --fresh to continue", text)
+        text = self.printed(self.root, lambda: year_sim.write_combined(Namespace(board="y"), []))
+        self.assertIn("Days driven 0/0", text)  # neither the old boards' days nor the old solo day
 
 
 class SavedDaysTests(unittest.TestCase):

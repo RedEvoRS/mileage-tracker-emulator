@@ -879,9 +879,6 @@ def run_parallel(args, plans):
     names = board_names(args.board, len(ranges))
     # Days this name drove alone before count towards the totals, until --fresh starts over.
     skip = len(load_records(work)) if args.fresh else (read_manifest(work) or {}).get("skip_days", 0)
-    if args.fresh:  # all of them now: stopping during the staggered start must leave no old results
-        for name in names:
-            delete_board(name)
     manifest = work / "parallel.json"
     tmp = manifest.with_suffix(".tmp")
     tmp.write_text(json.dumps(
@@ -891,6 +888,9 @@ def run_parallel(args, plans):
     tmp.replace(manifest)
     children = []
     try:
+        if args.fresh:  # all of them now: stopping during the staggered start must leave no old results
+            for name in names:
+                delete_board(name)
         for i, (name, (first, last)) in enumerate(zip(names, ranges, strict=True)):
             if i and args.stagger > 0:
                 time.sleep(args.stagger)  # keeps the firmware builds from all compiling at once
@@ -919,6 +919,9 @@ def run_parallel(args, plans):
         for _name, proc, log in children:
             proc.wait()
             log.close()
+        if args.fresh:  # it may have stopped part-way through the deleting
+            for name in names[len(children):]:
+                delete_board(name)
         print_stopped(args)
         return 130
     write_combined(args, plans)
