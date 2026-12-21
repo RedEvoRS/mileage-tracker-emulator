@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timedelta, timezone
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
@@ -561,7 +562,7 @@ class YearRunner:
                 raise SystemExit(f"{plan_file} was made with other settings; use them, or --fresh to start over")
         else:
             plan_file.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
-        done = {r["date"] for r in load_records(self.work)}
+        done = {r["date"] for r in load_records(self.work, repair=True)}
         first_ever = not (self.state / "world.json").exists()
         if first_ever and done:
             raise SystemExit(f"{self.work} has results but state/{self.args.board} has no world clock; use --fresh")
@@ -601,11 +602,37 @@ def merge_codes(dicts):
     return dict(sorted(total.items()))
 
 
-def load_records(work):
+def load_records(work, repair=False):
+    """The saved days. A last line cut off part-way (a power loss, a full disk) is left out.
+
+    "repair" also takes it out of the file, so the next day can be added after it.
+    """
     path = work / "days.jsonl"
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    data = path.read_bytes()
+    *lines, last = data.split(b"\n")
+    records = []
+    for number, line in enumerate(lines, 1):
+        try:
+            if line.strip():
+                records.append(json.loads(line))
+        except ValueError as exc:
+            raise SystemExit(f"{path} line {number} is damaged ({exc}). Delete that line and run the command again; "
+                             "the other days are kept.") from None
+    if last.strip():
+        try:
+            records.append(json.loads(last))
+        except ValueError:
+            print(f"The last day in {path} isn't completely saved, so it's left out. "
+                  "Its trips are still in the board's server data.", flush=True)
+            if repair:
+                os.truncate(path, len(data) - len(last))
+        else:  # only the line break is missing
+            if repair:
+                with path.open("ab") as handle:
+                    handle.write(b"\n")
+    return records
 
 
 def append_record(work, record):
@@ -833,6 +860,17 @@ def read_manifest(work):
     return {"names": names, "skip_days": skip}
 
 
+def delete_board(board):
+    """Start over: --fresh deletes a board's results and state."""
+    shutil.rmtree(ROOT / "work" / "year" / board, ignore_errors=True)
+    shutil.rmtree(ROOT / "state" / board, ignore_errors=True)
+
+
+def print_stopped(args):
+    again = "again without --fresh" if args.fresh else "again"
+    print(f"Stopped; run the same command {again} to continue.", flush=True)
+
+
 def run_parallel(args, plans):
     """Run one child year_sim per date range, each on its own board, then merge the totals."""
     work = ROOT / "work" / "year" / args.board
@@ -841,6 +879,9 @@ def run_parallel(args, plans):
     names = board_names(args.board, len(ranges))
     # Days this name drove alone before count towards the totals, until --fresh starts over.
     skip = len(load_records(work)) if args.fresh else (read_manifest(work) or {}).get("skip_days", 0)
+    if args.fresh:  # all of them now: stopping during the staggered start must leave no old results
+        for name in names:
+            delete_board(name)
     manifest = work / "parallel.json"
     tmp = manifest.with_suffix(".tmp")
     tmp.write_text(json.dumps(
@@ -861,11 +902,8 @@ def run_parallel(args, plans):
                    "--build-timeout", str(args.build_timeout), "--stop-file", str(work / "stop")]
             if args.days:
                 cmd += ["--days", str(args.days)]
-            if args.fresh:
-                cmd.append("--fresh")
             if args.tracker_dir:
                 cmd += ["--tracker-dir", str(args.tracker_dir)]
-            # In the parent's folder: a child's --fresh empties its own.
             log = (work / f"{name}.console.log").open("a", encoding="utf-8")
             children.append((name, subprocess.Popen(cmd, cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT,
                                                     stdin=subprocess.DEVNULL), log))
@@ -878,9 +916,10 @@ def run_parallel(args, plans):
     except KeyboardInterrupt:
         for _name, proc, _log in children:
             proc.send_signal(signal.SIGINT)
-        for _name, proc, _log in children:
+        for _name, proc, log in children:
             proc.wait()
-        print("Stopped; run the same command again to continue.", flush=True)
+            log.close()
+        print_stopped(args)
         return 130
     write_combined(args, plans)
     if failed:
@@ -936,7 +975,8 @@ def main(argv=None):
     parser.add_argument("--days", type=int, default=0, help="Stop after this many driving days (0: all)")
     parser.add_argument("--build-timeout", type=float, default=1800, help="Wall seconds for a runner start")
     parser.add_argument("--tracker-dir", type=Path, default=None)
-    parser.add_argument("--fresh", action="store_true", help="Delete this board's state and results first")
+    parser.add_argument("--fresh", action="store_true", help="Delete this board's state and results first "
+                        "(with --parallel, those of every <board>-NN)")
     parser.add_argument("--park-off", choices=("idle", "button"), default="idle",
                         help="After each drive, wait for the firmware's 10-minute battery idle power-off (idle), "
                              "or press POWER long once the trip has uploaded (button, faster)")
@@ -957,20 +997,18 @@ def main(argv=None):
     if args.plan_only:
         print_plan(plans)
         return 0
-    work = ROOT / "work" / "year" / args.board
     if args.report:
         write_combined(args, plans)
         return 0
     if args.parallel > 1:
         return run_parallel(args, plans)
     if args.fresh:
-        shutil.rmtree(work, ignore_errors=True)
-        shutil.rmtree(ROOT / "state" / args.board, ignore_errors=True)
+        delete_board(args.board)
     runner = YearRunner(args)
     try:
         runner.run(plans, limit=args.days)
     except KeyboardInterrupt:
-        print("Stopped; run the same command again to continue.", flush=True)
+        print_stopped(args)
         return 130
     return 0
 

@@ -500,6 +500,10 @@ the next unfinished day when you run the same command again. Make the file
 `work/year/<board>/stop` to stop cleanly between days (for a parallel run, the
 parent board's folder stops every board).
 
+If the PC loses power while a day is being saved, the next run leaves that day
+out and counts it as skipped. It can't be driven again, because the board's clock
+only moves forward. Its trips stay in the board's server data.
+
 ```bash
 python3 tools/year_sim.py --plan-only                      # print the year's plan; no emulator
 python3 tools/year_sim.py --board year-01 --fresh --days 2 # first two days on a new board
