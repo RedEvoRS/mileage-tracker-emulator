@@ -18,7 +18,8 @@ clock and the board's clock forward as if the board had sat powered off.
 Every day's plan comes from the seed and the date alone, so a stopped run picks
 up where it left off: run the same command again. Results go to
 `work/year/<board>/` (gitignored): `days.jsonl` holds one line per day and
-`summary.json` the totals.
+`summary.json` the totals, with the warnings the board reported to the local
+server's diagnostics database.
 
 Run from WSL or Linux, like the runner:
 
@@ -28,6 +29,7 @@ Run from WSL or Linux, like the runner:
 """
 
 import argparse
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timedelta, timezone
 import json
@@ -37,6 +39,7 @@ import random
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -58,7 +61,10 @@ TRIP_STARTED = re.compile(r"Trip started: (/trips/t\d+\.gpx)")
 TRIP_FINALIZED = re.compile(r"Trip finalized: (/trips/t\d+\.gpx) \(([\d.]+) mi\)")
 UPLOAD_OK = re.compile(r"Upload (/trips/t\d+\.gpx) .*-> HTTP 200")
 UPLOAD_FAIL = re.compile(r"Upload (/trips/t\d+\.gpx) .*-> HTTP (?!200)")
-FIRMWARE_ERROR = re.compile(r"ERROR:|Guru Meditation|Backtrace:|abort\(\)|assert failed")
+# "E (1234) tag: text" is how ESP-IDF, the layer under the Arduino core, logs its own errors.
+FIRMWARE_ERROR = re.compile(r"ERROR:|Guru Meditation|Backtrace:|abort\(\)|assert failed|\bE \(\d+\) [\w.-]+:")
+# A new board's empty flash can't be mounted until the firmware formats it on that first boot.
+FIRST_BOOT_FORMAT = re.compile(r"\bE \(\d+\) esp_littlefs:")
 EVENT_CODE = re.compile(r"\bE([1-9]\d{3})\b")
 SETUP_DONE = re.compile(r"Setup complete\. Logging trips\.")
 CHIP_STOPPED = "Chip stopped (PMU power-off)."
@@ -398,7 +404,8 @@ class YearRunner:
                         session["uploaded"].append(m.group(1))
                     elif UPLOAD_FAIL.search(text):
                         session["upload_failed"] += 1
-                    if FIRMWARE_ERROR.search(text) and len(session["errors"]) < 20:
+                    if (FIRMWARE_ERROR.search(text) and len(session["errors"]) < 20
+                            and not (fresh_start and FIRST_BOOT_FORMAT.search(text))):
                         session["errors"].append(text[:200])
                     for code in EVENT_CODE.findall(text):
                         session["codes"][code] = session["codes"].get(code, 0) + 1
@@ -544,7 +551,7 @@ class YearRunner:
             self.log(f"  done in {record['wall_s'] / 60:.1f} min: firmware {record['firmware_mi']:.1f} mi, "
                      f"server {record['server_mi']:.1f} mi in {record['server_trips']} trips"
                      + (f"; {len(record['anomalies'])} anomalies" if record["anomalies"] else ""))
-        write_summary(self.work, plans)
+        write_summary(self.work, plans, self.state)
 
 
 def merge_codes(dicts):
@@ -565,6 +572,85 @@ def load_records(work):
 def append_record(work, record):
     with (work / "days.jsonl").open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record) + "\n")
+
+
+def read_diagnostics(state):
+    """What the ingest's diagnostics database holds for one board, or the reason it can't say.
+
+    The board journals its faults and notices and sends them to the server; it doesn't
+    print the codes on the serial port, so this database is the only place they show.
+    """
+    path = state / "data/diagnostics/events.db"
+    if not path.is_file():
+        return {"problem": "no diagnostics database"}
+    try:
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
+            boots = db.execute("SELECT COUNT(*) FROM boots").fetchone()[0]
+            rows = db.execute("SELECT code, severity, json_extract(canonical_json, '$.transition'), COUNT(*) "
+                              "FROM events GROUP BY 1, 2, 3").fetchall()
+            code_boots = db.execute("SELECT code, COUNT(DISTINCT boot_id) FROM events GROUP BY code").fetchall()
+            active = db.execute("SELECT DISTINCT code FROM device_conditions WHERE state = 'active'").fetchall()
+    except sqlite3.Error as exc:
+        return {"problem": f"can't read the diagnostics database: {exc}"}
+    if not rows:
+        return {"problem": "the server received no diagnostic events"}
+    codes = {}
+    for code, severity, transition, count in rows:
+        entry = codes.setdefault(str(code), {"severity": severity or "unknown", "boots": 0, "transitions": {}})
+        if severity != "info":  # one record above info is enough to list the code as a warning
+            entry["severity"] = severity or "unknown"
+        key = transition or "unknown"
+        entry["transitions"][key] = entry["transitions"].get(key, 0) + count
+    for code, count in code_boots:
+        codes[str(code)]["boots"] = count
+    return {"boots": boots, "codes": codes, "active": sorted(str(code) for code, in active)}
+
+
+def merge_diagnostics(by_board):
+    """Add up the boards' diagnostics. A board that couldn't be read is named under "problems"."""
+    merged = {"boots": 0, "codes": {}, "active": {}, "problems": {}}
+    for board, found in by_board.items():
+        if "problem" in found:
+            merged["problems"][board] = found["problem"]
+            continue
+        merged["boots"] += found["boots"]
+        for code, entry in found["codes"].items():
+            total = merged["codes"].setdefault(code, {"severity": entry["severity"], "boots": 0, "transitions": {}})
+            if entry["severity"] != "info":
+                total["severity"] = entry["severity"]
+            total["boots"] += entry["boots"]
+            total["transitions"] = merge_codes((total["transitions"], entry["transitions"]))
+        for code in found["active"]:
+            merged["active"].setdefault(code, []).append(board)
+    merged["codes"] = dict(sorted(merged["codes"].items()))
+    return merged
+
+
+def format_diagnostics(d, drives):
+    """Report lines for the merged diagnostics; "none" only when every board's database was read."""
+    lines = [f"Diagnostic warnings NOT CHECKED for {board}: {why}" for board, why in d["problems"].items()]
+    warnings = sorted({c for c, e in d["codes"].items() if e["severity"] != "info"} | set(d["active"]))
+    reported = f"{d['boots']} boots reported to the server, {drives} drives"
+    if warnings:
+        lines.append(f"Diagnostic warnings ({reported}):")
+        for code in warnings:
+            entry = d["codes"].get(code)
+            if entry:
+                counts = ", ".join(f"{name} x{n}" for name, n in entry["transitions"].items())
+                text = f"  E{code} {entry['severity']}: {counts}, in {entry['boots']} boots"
+            else:
+                text = f"  E{code}: no event record"
+            if code in d["active"]:
+                text += f"; still active on {', '.join(d['active'][code])}"
+            lines.append(text)
+    elif not d["problems"]:
+        lines.append(f"Diagnostic warnings: none ({reported})")
+    elif d["boots"]:
+        lines.append(f"Diagnostic warnings on the other boards: none ({reported})")
+    info = [f"E{c} x{sum(e['transitions'].values())}" for c, e in d["codes"].items() if c not in warnings]
+    if info:
+        lines.append("Info-level events: " + ", ".join(info))
+    return lines
 
 
 def summarize(records, plans):
@@ -602,8 +688,9 @@ def summarize(records, plans):
     }
 
 
-def write_summary(work, plans):
+def write_summary(work, plans, state):
     summary = summarize(load_records(work), plans)
+    summary["diagnostics"] = merge_diagnostics({state.name: read_diagnostics(state)})
     (work / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(format_summary(summary), flush=True)
     return summary
@@ -615,8 +702,10 @@ def format_summary(s):
              f"Miles: planned {s['planned_mi']:.1f}, firmware {s['firmware_mi']:.1f}, server {s['server_mi']:.1f}",
              f"Days with anomalies {s['days_with_anomalies']}, firmware error lines {s['error_lines']}, "
              f"wall time {s['wall_hours']} h",
-             "Event codes seen in the serial log: "
-             + (", ".join(f"E{c} x{n}" for c, n in sorted(s["codes"].items())) or "none")]
+             *format_diagnostics(s["diagnostics"], s["trips_planned"])]
+    if s["codes"]:
+        lines.append("Event codes printed on the serial port: "
+                     + ", ".join(f"E{c} x{n}" for c, n in sorted(s["codes"].items())))
     for kind, k in s["by_kind"].items():
         lines.append(f"  {kind:<5} days {k['days']:3d}: avg planned {k['avg_planned_mi']:.1f} mi, "
                      f"server {k['avg_server_mi']:.1f} mi")
@@ -700,6 +789,10 @@ def write_combined(args, plans):
     records = load_records(work) + [r for name in boards for r in load_records(ROOT / "work" / "year" / name)]
     records.sort(key=lambda r: r["date"])
     summary = summarize(records, plans)
+    state = ROOT / "state"
+    # With --parallel the parent has no board of its own, unless it also ran alone before.
+    own = [args.board] if not boards or (state / args.board).is_dir() else []
+    summary["diagnostics"] = merge_diagnostics({name: read_diagnostics(state / name) for name in own + boards})
     if boards:
         summary["boards"] = boards
     (work / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

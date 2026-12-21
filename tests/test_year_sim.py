@@ -1,13 +1,18 @@
 """Unit tests for tools/year_sim.py planning and run.py --advance-to (no emulator required)."""
 
 from argparse import Namespace
+import contextlib
+from contextlib import closing
 from datetime import date
+import io
 import json
 import math
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 for folder in ("tools", "esp-emu"):
@@ -128,6 +133,110 @@ class AdvanceClockTests(unittest.TestCase):
         # 10 s of host time since the save puts the world at 1010 s.
         with self.assertRaises(ValueError):
             runner.advance_clocks(self.state, 1_005 * 10**9, wall_ns=lambda: 60 * 10**9)
+
+
+def write_events_db(state, events, active=(), boots=None):
+    """A diagnostics database with the ingest's columns; events are (boot, code, severity, transition)."""
+    path = state / "data/diagnostics/events.db"
+    path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE boots (device_id TEXT, boot_id TEXT)")
+        db.execute("CREATE TABLE events (device_id TEXT, boot_id TEXT, sequence INTEGER, code INTEGER, "
+                   "severity TEXT, canonical_json TEXT)")
+        db.execute("CREATE TABLE device_conditions (device_id TEXT, code INTEGER, state TEXT)")
+        for boot in boots or sorted({e[0] for e in events}):
+            db.execute("INSERT INTO boots VALUES ('emu-01', ?)", (boot,))
+        for i, (boot, code, severity, transition) in enumerate(events):
+            db.execute("INSERT INTO events VALUES ('emu-01', ?, ?, ?, ?, ?)",
+                       (boot, i, code, severity, json.dumps({"code": code, "transition": transition})))
+        db.executemany("INSERT INTO device_conditions VALUES ('emu-01', ?, ?)",
+                       [(c, "active") for c in active] + [(5003, "clear")])
+        db.commit()
+
+
+class DiagnosticsReportTests(unittest.TestCase):
+    ROUTINE = [("b1", 1000, "info", "notice"), ("b1", 2009, "info", "notice"), ("b2", 1000, "info", "notice")]
+    CLOCK = [("b1", 3008, "warning", "raise"), ("b2", 3008, "warning", "raise"), ("b2", 3008, "warning", "repeat")]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def report(self, drives=2, **boards):
+        """Report lines for boards given as (events, active codes), or None for a board with no database."""
+        found = {}
+        for name, content in boards.items():
+            if content is not None:
+                write_events_db(self.root / name, *content)
+            found[name] = year_sim.read_diagnostics(self.root / name)
+        return year_sim.format_diagnostics(year_sim.merge_diagnostics(found), drives)
+
+    def test_a_warning_only_the_server_saw_is_reported(self):
+        lines = self.report(a=(self.ROUTINE + self.CLOCK, [3008]))
+        self.assertEqual(lines, [
+            "Diagnostic warnings (2 boots reported to the server, 2 drives):",
+            "  E3008 warning: raise x2, repeat x1, in 2 boots; still active on a",
+            "Info-level events: E1000 x2, E2009 x1"])
+
+    def test_none_only_when_the_database_was_read_and_holds_no_warning(self):
+        lines = self.report(a=(self.ROUTINE,))
+        self.assertEqual(lines[0], "Diagnostic warnings: none (2 boots reported to the server, 2 drives)")
+
+    def test_a_missing_empty_or_broken_database_is_not_none(self):
+        broken = self.root / "broken/data/diagnostics/events.db"
+        broken.parent.mkdir(parents=True)
+        broken.write_bytes(b"not a database, but long enough to be read as one" * 4)
+        found = {"missing": year_sim.read_diagnostics(self.root / "missing"),
+                 "broken": year_sim.read_diagnostics(self.root / "broken")}
+        write_events_db(self.root / "empty", [])
+        found["empty"] = year_sim.read_diagnostics(self.root / "empty")
+        lines = year_sim.format_diagnostics(year_sim.merge_diagnostics(found), 2)
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(all("NOT CHECKED" in line for line in lines), lines)
+
+    def test_parallel_boards_add_up_and_an_unread_board_is_named(self):
+        lines = self.report(4, a=(self.ROUTINE + self.CLOCK, [3008]), b=(self.ROUTINE + self.CLOCK,), c=None)
+        self.assertEqual(lines[:3], [
+            "Diagnostic warnings NOT CHECKED for c: no diagnostics database",
+            "Diagnostic warnings (4 boots reported to the server, 4 drives):",
+            "  E3008 warning: raise x4, repeat x2, in 4 boots; still active on a"])
+        self.assertIn("Diagnostic warnings on the other boards: none (2 boots reported to the server, 4 drives)",
+                      self.report(4, d=(self.ROUTINE,), e=None))
+
+    def test_an_active_condition_without_its_event_record_still_shows(self):
+        lines = self.report(a=(self.ROUTINE, [4001]))
+        self.assertEqual(lines[1], "  E4001: no event record; still active on a")
+
+    def test_saved_summary_and_later_report_both_read_the_database(self):
+        for folder, call in (("written", lambda work, state: year_sim.write_summary(work, [], state)),
+                             ("combined", lambda _work, _state: year_sim.write_combined(Namespace(board="b"), []))):
+            root = self.root / folder
+            work, state = root / "work/year/b", root / "state/b"
+            work.mkdir(parents=True)
+            write_events_db(state, self.ROUTINE + self.CLOCK, [3008])
+            # A record from before the report read the database: no diagnostics key.
+            year_sim.append_record(work, {
+                "date": "2025-01-01", "kind": "work", "planned_mi": 1.0, "planned_trips": 2, "server_mi": 1.0,
+                "server_trips": 2, "firmware_mi": 1.0, "anomalies": [], "errors": 0, "codes": {}, "wall_s": 1.0})
+            with mock.patch.object(year_sim, "ROOT", root), contextlib.redirect_stdout(io.StringIO()) as out:
+                call(work, state)
+            self.assertIn("E3008 warning", out.getvalue())
+            self.assertNotIn("none", out.getvalue())
+            saved = json.loads((work / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["diagnostics"]["active"], {"3008": ["b"]})
+
+
+class ErrorLineTests(unittest.TestCase):
+    def test_esp_idf_error_lines_count_and_ordinary_lines_do_not(self):
+        for line in ("E (1234) sdmmc_common: init failed", "E (9) wifi:bcn_timeout", "ERROR: SD write failed"):
+            self.assertTrue(year_sim.FIRMWARE_ERROR.search(line), line)
+        for line in ("Trip finalized: /trips/t000001.gpx (1.20 mi)", "I (1234) wifi: ok", "[IDLE] sats=12 E (deg)"):
+            self.assertFalse(year_sim.FIRMWARE_ERROR.search(line), line)
+
+    def test_only_the_file_system_lines_belong_to_the_first_boot(self):
+        self.assertTrue(year_sim.FIRST_BOOT_FORMAT.search("E (512) esp_littlefs: mount failed,  (-84)"))
+        self.assertFalse(year_sim.FIRST_BOOT_FORMAT.search("E (512) sdmmc_common: init failed"))
 
 
 if __name__ == "__main__":

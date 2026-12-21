@@ -535,11 +535,23 @@ python3 tools/year_sim.py --board year --parallel 12 --report   # merged totals 
 ```
 
 Results go to `work/year/<board>/`: `days.jsonl` has one line per day (planned,
-firmware and server miles, trips started, finalized and uploaded, event codes,
-firmware error lines and anything unexpected), `summary.json` the totals by
-month and day type, and `routes/` each day's generated route. The board itself
-is an ordinary `state/<board>/`, so `run.py --board year-01 --viewer` shows
-the year in the throwaway viewer afterwards.
+firmware and server miles, trips started, finalized and uploaded, event codes
+printed on the serial port, firmware error lines and anything unexpected),
+`summary.json` the totals by month and day type, and `routes/` each day's
+generated route. The board itself is an ordinary `state/<board>/`, so
+`run.py --board year-01 --viewer` shows the year in the throwaway viewer
+afterwards.
+
+The totals also list the warnings the board sent to the local server, such as
+`E3008` when the real-time clock has lost its time. The firmware doesn't print
+these codes on the serial port, so the report reads them from the server's
+database, `state/<board>/data/diagnostics/events.db`: how often each was raised,
+repeated or cleared, in how many boots, and whether it is still active.
+"Diagnostic warnings: none" means that database was read and holds no warning. If
+it is missing, empty or unreadable, the report says "NOT CHECKED" and why.
+`--report` reads it too, so it also works for runs made before the report
+included warnings. The tracker repo's `server/common/diagnostics/catalog.json`
+lists every code.
 
 ## Mileage accuracy by trip
 
