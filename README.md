@@ -535,11 +535,33 @@ python3 tools/year_sim.py --board year --parallel 12 --report   # merged totals 
 ```
 
 Results go to `work/year/<board>/`: `days.jsonl` has one line per day (planned,
-firmware and server miles, trips started, finalized and uploaded, event codes,
-firmware error lines and anything unexpected), `summary.json` the totals by
-month and day type, and `routes/` each day's generated route. The board itself
-is an ordinary `state/<board>/`, so `run.py --board year-01 --viewer` shows
-the year in the throwaway viewer afterwards.
+firmware and server miles, trips started, finalized and uploaded, event codes
+printed on the serial port, firmware error lines and anything unexpected),
+`summary.json` the totals by month and day type, and `routes/` each day's
+generated route. The board itself is an ordinary `state/<board>/`, so
+`run.py --board year-01 --viewer` shows the year in the throwaway viewer
+afterwards.
+
+The totals also list the warnings and errors the board sent to the local server,
+such as `E3008` when the real-time clock has lost its time. The firmware prints
+very few of these codes on the serial port, so the report reads them from the
+server's database, `state/<board>/data/diagnostics/events.db` (one for each
+board of a parallel run): how often each was raised, repeated or cleared, in how
+many boots, and whether it is still active. The tracker repo's
+`server/common/diagnostics/catalog.json` lists every code.
+
+"Diagnostic warnings: none" means that database was read and holds no warning. If
+it is missing, empty, unreadable or damaged, the report says "NOT CHECKED" and
+why, and still lists any warnings it could read. A "Not yet checked" line is
+normal for a board stopped soon after it started: the firmware hadn't reached
+those checks when it last reported.
+
+`--report` reads the database too, so it also shows the warnings of runs made
+before the report included them. Firmware error lines are counted while a day is
+driven, so an older run's count doesn't change.
+
+A parallel report also adds days that `<board>` drove on its own. Starting the
+parallel run with `--fresh` leaves out the days it drove before that.
 
 ## Mileage accuracy by trip
 
