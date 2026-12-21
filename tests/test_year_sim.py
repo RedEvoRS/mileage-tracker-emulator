@@ -3,7 +3,7 @@
 from argparse import Namespace
 import contextlib
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime, timezone
 import io
 import json
 import math
@@ -11,6 +11,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -415,8 +416,8 @@ class DiagnosticsReportTests(unittest.TestCase):
                         self.printed(self.root, call)
                 self.assertEqual(path.read_text(encoding="utf-8"), text)
 
-    def start_parallel(self, fresh=False):
-        args = Namespace(board="y", parallel=2, stagger=0, days=0, tracker_dir=None, seed=1, display_tz="UTC",
+    def start_parallel(self, fresh=False, stagger=0):
+        args = Namespace(board="y", parallel=2, stagger=stagger, days=0, tracker_dir=None, seed=1, display_tz="UTC",
                          origin="45 -93", workday_miles=50.0, short_day_miles=20.0, short_day="saturday",
                          rest_day="sunday", park_off="idle", build_timeout=1, fresh=fresh)
         plans = year_sim.plan_year(Namespace(**{**vars(ARGS), "end": date(2025, 1, 3)}))
@@ -429,7 +430,104 @@ class DiagnosticsReportTests(unittest.TestCase):
         for fresh in (False, True, False):  # a later run without --fresh carries the fresh one on
             text = self.printed(self.root, lambda fresh=fresh: self.start_parallel(fresh))
             driven.append(text[text.index("Days driven"):].split()[2])
-        self.assertEqual(driven, ["3/3", "2/3", "2/3"])
+        self.assertEqual(driven, ["3/3", "0/3", "0/3"])
+
+    def test_stopping_a_staggered_start_drops_old_results_only_if_fresh(self):
+        self.parallel_run()
+
+        def stop_after_the_first_board_saved_a_day(_seconds):
+            work = self.root / "work/year/y-01"
+            work.mkdir(exist_ok=True)
+            year_sim.append_record(work, day_record("2025-01-02"))
+            raise KeyboardInterrupt
+        saved = {}
+        for fresh in (False, True):
+            with mock.patch.object(year_sim.time, "sleep", stop_after_the_first_board_saved_a_day):
+                text = self.printed(self.root, lambda fresh=fresh: self.start_parallel(fresh, stagger=60))
+            self.assertIn("Started y-01", text)
+            self.assertNotIn("Started y-02", text)
+            self.assertEqual("without --fresh to continue" in text, fresh)
+            saved[fresh] = {n: len(year_sim.load_records(self.root / "work/year" / n)) for n in ("y", "y-01", "y-02")}
+        self.assertEqual(saved, {False: {"y": 1, "y-01": 2, "y-02": 1}, True: {"y": 1, "y-01": 1, "y-02": 0}})
+        self.assertEqual([p.name for p in (self.root / "state").iterdir()], ["y"])
+
+    def test_stopping_while_the_old_results_are_deleted_still_starts_over(self):
+        self.parallel_run()
+        delete, calls = year_sim.delete_board, []
+
+        def stopped_at_the_second(board):
+            calls.append(board)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            delete(board)
+        with mock.patch.object(year_sim, "delete_board", stopped_at_the_second):
+            text = self.printed(self.root, lambda: self.start_parallel(fresh=True))
+        self.assertNotIn("Started", text)
+        self.assertIn("without --fresh to continue", text)
+        text = self.printed(self.root, lambda: year_sim.write_combined(Namespace(board="y"), []))
+        self.assertIn("Days driven 0/0", text)  # neither the old boards' days nor the old solo day
+
+
+class SavedDaysTests(unittest.TestCase):
+    DAYS = [day_record(f"2025-01-0{n}") for n in (1, 2, 3)]
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.work = self.root / "work/year/b"
+        self.work.mkdir(parents=True)
+        self.path = self.work / "days.jsonl"
+        self.full, self.last = (json.dumps(d).encode() for d in self.DAYS[:2])
+
+    def load(self, data, **options):
+        self.path.write_bytes(data)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            records = year_sim.load_records(self.work, **options)
+        return [r["date"][-2:] for r in records], out.getvalue()
+
+    def test_a_partly_saved_last_day_is_left_out_and_named(self):
+        for cut in (1, 40, len(self.last) - 1):
+            for newline in (b"\n", b"\r\n"):
+                data = self.full + newline + self.last[:cut]
+                with self.subTest(cut=cut, newline=newline):
+                    days, text = self.load(data)
+                    self.assertEqual(days, ["01"])
+                    self.assertIn("isn't completely saved", text)
+                    self.assertEqual(self.path.read_bytes(), data)  # a report changes nothing
+                    self.load(data, repair=True)
+                    self.assertEqual(self.path.read_bytes(), self.full + newline)
+
+    def test_a_last_day_that_only_lacks_its_line_break_counts(self):
+        data = self.full + b"\n" + self.last
+        self.assertEqual(self.load(data), (["01", "02"], ""))
+        self.assertEqual(self.path.read_bytes(), data)
+        self.assertEqual(self.load(data, repair=True), (["01", "02"], ""))
+        year_sim.append_record(self.work, self.DAYS[2])
+        self.assertEqual(year_sim.load_records(self.work), self.DAYS)
+
+    def test_a_damaged_line_before_the_end_stops_with_its_number(self):
+        data = self.full + b"\n" + self.last[:40] + b"\n" + self.last + b"\n"
+        for repair in (False, True):
+            with self.assertRaisesRegex(SystemExit, r"days\.jsonl line 2 is damaged"):
+                self.load(data, repair=repair)
+            self.assertEqual(self.path.read_bytes(), data)
+
+    def test_a_run_carries_on_after_a_partly_saved_day(self):
+        self.path.write_bytes(self.full + b"\n" + self.last[:40])
+        state = self.root / "state/b"
+        state.mkdir(parents=True)
+        after_day_2 = datetime(2025, 1, 3, 6, tzinfo=timezone.utc)  # midnight in Chicago
+        (state / "world.json").write_text(json.dumps(
+            {"utc_ns": int(after_day_2.timestamp()) * 10**9, "saved_wall_ns": time.time_ns()}), encoding="utf-8")
+        args = Namespace(**{**vars(ARGS), "end": date(2025, 1, 3)}, board="b", origin="45 -93", stop_file=None)
+        with mock.patch.object(year_sim, "ROOT", self.root), contextlib.redirect_stdout(io.StringIO()) as out, \
+             mock.patch.object(year_sim.YearRunner, "run_day", return_value=self.DAYS[2]) as run_day:
+            year_sim.YearRunner(args).run(year_sim.plan_year(args))
+        self.assertEqual([c.args[0].day.day for c in run_day.call_args_list], [3])
+        records = year_sim.load_records(self.work)
+        self.assertEqual([(r["date"][-2:], "skipped" in r) for r in records], [("01", False), ("02", True), ("03", False)])
+        self.assertIn("Days driven 2/3 (skipped 1)", out.getvalue())
 
 
 class ErrorLineTests(unittest.TestCase):
