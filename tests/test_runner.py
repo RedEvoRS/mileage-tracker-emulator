@@ -292,6 +292,19 @@ class PortTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "no free port"):
                 runner.free_port()
 
+    @unittest.skipIf(os.name == "nt", "run.py runs in WSL or Linux; its board lock uses fcntl")
+    def test_a_chosen_web_or_viewer_port_is_claimed_before_the_build(self):
+        route = self.root / "r.route"
+        route.write_text("origin 45 -93\npark 1\n", encoding="utf-8")
+        for flag in ("--web", "--viewer"):
+            argv = ["run.py", "--board", "ports-01", "--route", str(route), flag, "26825"]
+            with self.subTest(flag=flag), patch("sys.argv", argv), patch("sys.stderr", new_callable=StringIO) as err, \
+                    patch.object(runner.shutil, "which", return_value="compiler"), \
+                    patch.object(runner, "claim_port", return_value=False) as claim, self.assertRaises(SystemExit):
+                runner.main()
+            claim.assert_called_once_with(26825)
+            self.assertIn(f"{flag} port 26825 belongs to another running board", err.getvalue())
+
     @unittest.skipIf(os.name == "nt", "port claims use fcntl")
     def test_another_runner_cannot_pick_a_port_until_the_first_one_ends(self):
         script = "import runpy, sys; m = runpy.run_path(sys.argv[1]); print(m['claim_port'](20000), flush=True); input()"

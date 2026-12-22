@@ -1590,6 +1590,9 @@ def main():
             parser.error("--advance-to needs a board that has run before (no world.json yet); use --start-utc on a fresh board")
         (state / "logs").mkdir(parents=True, exist_ok=True)
         os.chmod(state, 0o700)
+        for flag, port in (("--web", args.web), ("--viewer", args.viewer)):
+            if port and not claim_port(port):
+                parser.error(f"{flag} port {port} belongs to another running board; choose another one")
         path = state / "run.json"
         if path.exists():
             config = json.loads(path.read_text())

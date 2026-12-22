@@ -1181,7 +1181,7 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
     }
     try:
         with slot():
-            started = time.monotonic()  # leave the wait for other builds out of the elapsed time
+            started = time.monotonic()  # leave waits for other builds out of the elapsed time
             launch(driver, sc.build_timeout)
         deadline = time.monotonic() + sc.timeout
         for idx, step in enumerate(sc.steps, 1):
@@ -1225,6 +1225,7 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
                 driver = driver_factory(restart_cmd, root)
                 wait_started = time.monotonic()
                 with slot():
+                    started += time.monotonic() - wait_started
                     launch(driver, sc.build_timeout, label)
                 deadline += time.monotonic() - wait_started
             elif step["check"] == "forbid":

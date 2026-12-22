@@ -906,6 +906,24 @@ class FakeRunnerEngineTests(unittest.TestCase):
         self.assertEqual(order[:3], ["start", "stopped", "slot free"])
         self.assertLess(result.elapsed, 0.4)  # the wait for the slot isn't part of this scenario's time
 
+    def test_waits_for_a_build_slot_are_left_out_of_the_elapsed_time(self):
+        class Driver(scenario.RunnerDriver):
+            def start(self): pass
+            def wait_ready(self, *_args): pass
+            def send_command(self, *_args, **_kwargs): return "ok"
+            def sleep(self, *_args): pass
+            def stop(self): pass
+
+        @contextmanager
+        def slot():
+            time.sleep(0.5)  # another build
+            yield
+
+        sc = self.write_sc("again", 'name="again"\ndescription="d"\n[[step]]\ndo="quit"\n[[step]]\nrestart=true\n[[step]]\nsleep=1\n')
+        result = scenario.run_scenario(sc, root=self.root, driver_factory=Driver, slot=slot)
+        self.assertEqual(result.status, "PASS")
+        self.assertLess(result.elapsed, 0.4)
+
     def test_no_build_starts_after_an_interrupt(self):
         slots, interrupted = threading.Semaphore(1), threading.Event()
         interrupted.set()
