@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -1020,6 +1021,26 @@ class FakeRunnerEngineTests(unittest.TestCase):
         text = scenario.format_result(res)
         self.assertIn("  build error:  sketch.ino:42:5: error: 'gpsFix' was not declared in this scope", text)
         self.assertIn("  build log:    build/scn-build_case/compile.log", text)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_a_stop_interrupted_part_way_still_ends_a_hung_runner(self):
+        hung = ("import signal, time\n"
+                "for number in (signal.SIGINT, signal.SIGTERM): signal.signal(number, signal.SIG_IGN)\n"
+                "print('Commands: ', flush=True)\ntime.sleep(5)")
+        driver = scenario.RunnerDriver([sys.executable, "-u", "-c", hung], self.root,
+                                       quit_timeout=0.2, sigint_timeout=0.2, sigterm_timeout=0.2)
+        driver.start()
+        driver.wait_ready(10)
+        wait, calls = driver._wait_proc, []
+
+        def interrupted_once(timeout):
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            wait(timeout)
+        with patch.object(driver, "_wait_proc", interrupted_once), self.assertRaises(KeyboardInterrupt):
+            driver.stop()
+        self.assertEqual(driver.proc.returncode, -9)  # killed, not left to end by itself
 
     def test_command_timeout_and_signal_fallback_stop(self):
         sc = self.write_sc("hang_quit", 'name="hang_quit"\ndescription="h"\ntimeout=5\n[[step]]\nwait="Setup complete"\ntimeout=3\n[[step]]\ndo="slow cmd"\ntimeout=0.2\n')

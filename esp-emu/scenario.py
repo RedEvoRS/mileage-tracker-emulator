@@ -1125,6 +1125,9 @@ class RunnerDriver:
                 except OSError:
                     pass
                 self._wait_proc(wait_s)
+        except KeyboardInterrupt:  # still end the runner: the clean-up below waits for its output to close
+            self.stop()
+            raise
         finally:
             if proc.stdin:
                 try:

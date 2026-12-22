@@ -454,6 +454,23 @@ class DiagnosticsReportTests(unittest.TestCase):
         self.assertEqual(saved, {False: {"y": 1, "y-01": 2, "y-02": 1}, True: {"y": 1, "y-01": 1, "y-02": 0}})
         self.assertEqual([p.name for p in (self.root / "state").iterdir()], ["y"])
 
+    def test_a_stop_while_a_board_is_deleted_leaves_no_half_of_it(self):
+        self.parallel_run()
+        remove, calls = year_sim.shutil.rmtree, []
+
+        def stopped_at_the_second(folder, **options):
+            calls.append(folder)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            remove(folder, **options)
+        folders = [self.root / "work/year/y-01", self.root / "state/y-01"]
+        for folder in folders:
+            folder.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(year_sim, "ROOT", self.root), self.assertRaises(KeyboardInterrupt), \
+                mock.patch.object(year_sim.shutil, "rmtree", stopped_at_the_second):
+            year_sim.delete_board("y-01")
+        self.assertEqual([folder.exists() for folder in folders], [False, False])
+
     def test_stopping_while_the_old_results_are_deleted_still_starts_over(self):
         self.parallel_run()
         delete, calls = year_sim.delete_board, []
@@ -619,6 +636,23 @@ def run(self, plans, limit=0):
 year_sim.YearRunner.run = run
 sys.exit({tool}.main({options!r}))
 """
+
+    def test_a_stop_that_python_dropped_ends_the_run_before_the_next_drive(self):
+        plan = year_sim.plan_year(ARGS)[0]
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(year_sim, "ROOT", Path(temp)), \
+                mock.patch.object(year_sim, "stop_requested", False):
+            board = year_sim.YearRunner(Namespace(board="b", origin="45 -93 260"))
+            board.routes.mkdir(parents=True)
+
+            def dropped(*_args, **_kwargs):
+                year_sim.stop_requested = True
+            with mock.patch.object(board, "run_session", side_effect=dropped) as session, \
+                    mock.patch.object(year_sim, "world_state", return_value={
+                        "utc_ns": 0, "saved_wall_ns": time.time_ns(), "route_start_ns": 0}), \
+                    self.assertRaises(KeyboardInterrupt):
+                board.run_day(plan, first_ever=True)
+        self.assertGreater(len(plan.windows), 1)
+        session.assert_called_once()
 
     OPTIONS = {"year_sim": ["--stop-file", "x"], "fault_year": ["--group", "idle", "--stop-file", "x"]}
 

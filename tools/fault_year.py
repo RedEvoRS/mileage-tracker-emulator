@@ -447,9 +447,9 @@ def run_group(args, name, tz):
     plans = plan_group(name, tz)
     args.board = f"{args.board}-{name}"
     args.start, args.end, args.seed, args.rest_day, args.park_off = plans[0].day, plans[-1].day, 2026, "none", "idle"
-    if args.fresh:
-        year_sim.delete_board(args.board)
     try:
+        if args.fresh:
+            year_sim.delete_board(args.board)
         FaultRunner(args).run(plans)
     except KeyboardInterrupt:
         year_sim.print_stopped(args)
@@ -470,11 +470,11 @@ def run_groups(args, names):
     for flag, value in (("--tracker-dir", args.tracker_dir), ("--server-python", args.server_python)):
         if value:
             options += [flag, str(value)]
-    if args.fresh:  # all of them now: stopping during the staggered start must leave no old results
-        for name in names:
-            year_sim.delete_board(f"{args.board}-{name}")
     children = []
     try:
+        if args.fresh:  # all of them now: stopping during the staggered start must leave no old results
+            for name in names:
+                year_sim.delete_board(f"{args.board}-{name}")
         for i, name in enumerate(names):
             if i:
                 time.sleep(args.stagger)  # keeps the firmware builds from all compiling at once
@@ -489,6 +489,9 @@ def run_groups(args, names):
             process.send_signal(signal.SIGINT)
         for _name, process in children:
             process.wait()
+        if args.fresh:  # it may have stopped part-way through the deleting
+            for name in names[len(children):]:
+                year_sim.delete_board(f"{args.board}-{name}")
         year_sim.print_stopped(args)
         return 130
     if failed:
