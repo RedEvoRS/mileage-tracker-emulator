@@ -14,13 +14,14 @@ From the repository root in WSL or Linux (after following the top-level README s
 python3 esp-emu/scenario.py scenarios/server_down.toml   # one scenario
 python3 esp-emu/scenario.py --all                        # all fast scenarios (skips slow = true)
 python3 esp-emu/scenario.py --all --slow                 # include slow scenarios (e.g. 8 MiB split)
+python3 esp-emu/scenario.py --all --jobs 6               # up to six at once (see the main README on load)
 python3 esp-emu/scenario.py --all --slow --validate-only # validate TOML/regex/routes only
 python3 esp-emu/scenario.py --gps-seed 5 scenarios/stop_go_worst.toml  # the same drive, different GPS noise
 ```
 
 Each scenario prints `PASS`, `FAIL`, or `KNOWN-FAIL` with its wall time. Failures
 show the failing step, what was expected, the last lines of the relevant stream, and
-the run log path. Exit status is `0` when all pass or match a declared `known_failure`,
+the run log path. A run of several scenarios ends with a summary. Exit status is `0` when all pass or match a declared `known_failure`,
 and nonzero otherwise.
 
 ## Where state and logs end up

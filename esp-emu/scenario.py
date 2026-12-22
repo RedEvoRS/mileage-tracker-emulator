@@ -2,7 +2,9 @@
 """Run declarative TOML scenarios against esp-emu/run.py locally."""
 
 import argparse
-from contextlib import closing
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 import fnmatch
@@ -898,9 +900,11 @@ def check_forbid(lines: list[str], patterns: list[re.Pattern[str]], stream: str,
 
 class RunnerDriver:
     def __init__(self, command: list[str], cwd: Path, *,
-                 quit_timeout: float = 20.0, sigint_timeout: float = 15.0, sigterm_timeout: float = 10.0):
+                 quit_timeout: float = 20.0, sigint_timeout: float = 15.0, sigterm_timeout: float = 10.0,
+                 interrupted: threading.Event | None = None):
         self.command, self.cwd = list(command), cwd
         self.quit_timeout, self.sigint_timeout, self.sigterm_timeout = quit_timeout, sigint_timeout, sigterm_timeout
+        self.interrupted = interrupted  # set by another thread to end this run early
         self.proc: subprocess.Popen[str] | None = None
         self._reader: threading.Thread | None = None
         self._queue: queue.Queue[tuple[str | None, str] | None] = queue.Queue()
@@ -942,6 +946,8 @@ class RunnerDriver:
                 self.ready = True
 
     def pump(self, timeout: float = 0.0) -> None:
+        if self.interrupted is not None and self.interrupted.is_set():
+            raise StepFailure("interrupted", "the run to finish")
         if timeout > 0 and not self.eof:
             try:
                 self._consume(self._queue.get(timeout=timeout))
@@ -1062,6 +1068,7 @@ class RunnerDriver:
 
     def stop(self) -> None:
         proc = self.proc
+        self.interrupted = None  # a clean stop still has to read the output
         if proc is None:
             return
         try:
@@ -1126,9 +1133,27 @@ def build_runner_command(sc: Scenario, *, root: Path = ROOT, runner_script: Path
     return cmd
 
 
+def build_slots() -> int:
+    """How many firmware builds may run at once. One keeps several CPU threads busy."""
+    return max(1, (os.cpu_count() or 1) // 8)
+
+
+@contextmanager
+def build_slot(slots: threading.Semaphore, interrupted: threading.Event):
+    """Hold a build slot, so parallel scenarios don't all compile at once."""
+    while not slots.acquire(timeout=0.2):
+        if interrupted.is_set():
+            raise StepFailure("interrupted", "a free build slot")
+    try:
+        yield
+    finally:
+        slots.release()
+
+
 def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None = None,
                  tracker_dir: Path | None = None, server_python: Path | None = None,
-                 driver_factory=RunnerDriver) -> RunResult:
+                 driver_factory=RunnerDriver, slot=nullcontext) -> RunResult:
+    """Run one scenario. `slot` returns a context manager held while a runner builds and starts."""
     state_dir = root / "state" / sc.board
     cmd = build_runner_command(sc, root=root, runner_script=runner_script, tracker_dir=tracker_dir,
                                server_python=server_python, fresh=True, defines=sc.defines)
@@ -1143,8 +1168,10 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
         "viewer": lambda st, sp, lbl: check_viewer(st, sp, lbl, tracker_dir=tracker_dir, server_python=server_python),
     }
     try:
-        driver.start()
-        driver.wait_ready(sc.build_timeout)
+        with slot():
+            started = time.monotonic()  # leave the wait for other builds out of the elapsed time
+            driver.start()
+            driver.wait_ready(sc.build_timeout)
         deadline = time.monotonic() + sc.timeout
         for idx, step in enumerate(sc.steps, 1):
             action = step["action"]
@@ -1186,8 +1213,9 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
                 )
                 driver = driver_factory(restart_cmd, root)
                 wait_started = time.monotonic()
-                driver.start()
-                driver.wait_ready(sc.build_timeout, label=label)
+                with slot():
+                    driver.start()
+                    driver.wait_ready(sc.build_timeout, label=label)
                 deadline += time.monotonic() - wait_started
             elif step["check"] == "forbid":
                 driver.pump()
@@ -1234,6 +1262,34 @@ def format_result(result: RunResult) -> str:
     return "\n".join(lines)
 
 
+def run_selected(selected: list[Scenario], jobs: int, **options) -> list[RunResult]:
+    """Run the scenarios, up to `jobs` at once, and print each result in the order given."""
+    interrupted, slots, results = threading.Event(), threading.Semaphore(build_slots()), []
+
+    def run_one(sc: Scenario) -> RunResult:
+        return run_scenario(sc, driver_factory=lambda cmd, cwd: RunnerDriver(cmd, cwd, interrupted=interrupted),
+                            slot=lambda: build_slot(slots, interrupted), **options)
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        try:
+            for future in [pool.submit(run_one, sc) for sc in selected]:
+                results.append(future.result())
+                print(format_result(results[-1]), flush=True)
+        except BaseException:
+            # Leaving the `with` block waits for every running scenario to stop its own runner.
+            interrupted.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+    return results
+
+
+def format_summary(results: list[RunResult]) -> str:
+    counts = Counter(r.status for r in results)
+    lines = [f"Summary: {len(results)} run, " +
+             ", ".join(f"{counts[status]} {status}" for status in ("PASS", "FAIL", "KNOWN-FAIL"))]
+    return "\n".join(lines + [f"  FAIL {r.scenario.name}" for r in results if r.status == "FAIL"])
+
+
 def install_signal_handlers() -> None:
     signal.signal(signal.SIGINT, signal.default_int_handler)
     numbers = [getattr(signal, n) for n in ("SIGTERM", "SIGHUP") if hasattr(signal, n)]
@@ -1258,6 +1314,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runner", type=Path, default=None, help="Override path to esp-emu/run.py")
     parser.add_argument("--gps-seed", type=int, default=None, metavar="N",
                         help="Run with this GPS noise seed instead of each scenario's own")
+    parser.add_argument("--jobs", type=int, default=1, metavar="N",
+                        help="Run up to N scenarios at once (default: 1)")
     parser.add_argument("--validate-only", action="store_true", help="Validate scenario files without running")
     args = parser.parse_args(argv)
     try:
@@ -1265,6 +1323,11 @@ def main(argv: list[str] | None = None) -> int:
             _gps_seed(args.gps_seed, "--gps-seed")
         selected = select_scenarios(args.scenarios, run_all=args.all, include_slow=args.slow,
                                     scenarios_dir=args.scenarios_dir, root=ROOT)
+        if args.jobs < 1:
+            raise ValidationError("--jobs must be 1 or more")
+        repeated = [name for name, n in Counter(sc.name for sc in selected).items() if n > 1]
+        if args.jobs > 1 and repeated:
+            raise ValidationError(f"--jobs needs different scenarios; {', '.join(repeated)} would share a board")
     except ValidationError as exc:
         print(f"Scenario error: {exc}", file=sys.stderr)
         return 2
@@ -1276,14 +1339,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"VALID      {sc.name} ({len(sc.steps)} steps)")
         return 0
     install_signal_handlers()
-    failed = False
-    for sc in selected:
-        result = run_scenario(sc, root=ROOT, runner_script=args.runner,
-                              tracker_dir=args.tracker_dir, server_python=args.server_python)
-        print(format_result(result), flush=True)
-        if result.status == "FAIL":
-            failed = True
-    return 1 if failed else 0
+    results = run_selected(selected, args.jobs, root=ROOT, runner_script=args.runner,
+                           tracker_dir=args.tracker_dir, server_python=args.server_python)
+    if len(results) > 1:
+        print(format_summary(results), flush=True)
+    return 1 if any(r.status == "FAIL" for r in results) else 0
 
 
 if __name__ == "__main__":
