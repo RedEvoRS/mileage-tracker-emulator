@@ -340,7 +340,7 @@ class ServeTests(PumpCase):
                 with socket.create_connection(("127.0.0.1", ports[2]), timeout=5) as control:
                     control.sendall(b"status\n")
                     seen["status"] = control.recv(4096)
-                    control.sendall(b"attached\n")
+                    control.sendall(b"attached on\n")
                     seen["attached"] = [control.recv(4096)]
                 uart.setblocking(False)
                 before_ack = b""
@@ -352,7 +352,7 @@ class ServeTests(PumpCase):
                 cosim.sendall(frame(at(4050 * MS) + gps._ld(5, b"")))
                 seen["after_ack"] = uart.recv(4096)
                 with socket.create_connection(("127.0.0.1", ports[2]), timeout=5) as control:
-                    control.sendall(b"attached\n")
+                    control.sendall(b"attached on\n")
                     seen["attached"].append(control.recv(4096))
                 cosim.sendall(frame(at(0) + gps._ld(9, b"")))
                 run(0, 2000)
@@ -426,7 +426,7 @@ class BoardTests(PumpCase):
                         with self.assertRaises(TimeoutError):
                             emulator.accept()  # not yet
                         with gps_control.accept()[0] as peer:
-                            self.assertEqual(peer.recv(64), b"attached\n")
+                            self.assertEqual(peer.recv(64), b"attached on\n")
                             peer.sendall(answer)
                     emulator.settimeout(5)
                     emulator.accept()[0].close()

@@ -83,8 +83,17 @@ class ClockTests(unittest.TestCase):
         clock.tick(0, reset=True)  # the firmware's own
         self.assertEqual(clock.now(), (0, BASE + 500))
 
+    def test_a_startup_reset_seen_in_two_steps_leaves_out_both(self):
+        clock = self.clock(board_sim=True)
+        clock.tick(2_000_000)
+        self.assertFalse(clock.tick(38_000_000, held=True))
+        clock.tick(50_000_000)
+        self.assertTrue(clock.tick(0, reset=True))
+        self.assertEqual(clock.now(), (0, BASE))
+
     def test_a_board_that_starts_powered_off_leaves_out_only_the_time_before_it_is_held(self):
         clock = self.clock(board_sim=True)
+        clock.starts_off = True
         clock.tick(2_000_000)
         self.assertTrue(clock.tick(38_000_000, held=True))
         self.assertEqual(clock.now(), (38, BASE))
