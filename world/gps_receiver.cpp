@@ -322,15 +322,21 @@ GpsSky GpsRoute::skyAt(uint64_t routeMs) const {
     return sky;
 }
 
+uint64_t GpsRoute::nextSkyChange(uint64_t routeMs) const {
+    for (const auto& change : skyChanges_)
+        if (change.startMs > routeMs) return change.startMs;
+    return UINT64_MAX;
+}
+
 GpsReceiver::GpsReceiver() = default;
 void GpsReceiver::setRoute(const GpsRoute* route, int64_t routeStartUtcMs) { route_ = route; routeStartUtcMs_ = routeStartUtcMs; }
 
 void GpsReceiver::initPowerOn(const WorldClock& now) {
     clockSynced_ = true;
     if (backupLossPending_) { backupUtc_ = false; backupLossPending_ = false; }
-    coldStart_ = !backupUtc_; searchMs_ = lastEpochAgeMs_ = 0;
+    coldStart_ = !backupUtc_; searchMs_ = 0; searchedToUtcMs_ = now.utcMs;
     utcValid_ = backupUtc_; // hot start with backup: UTC before the first fix; lost backup: none until a fix
-    powerOnMonoMs_ = lastMonoMs_ = now.monoMs; lastUtcMs_ = now.utcMs; powerAgeMs_ = 0;
+    powerOnMonoMs_ = lastMonoMs_ = now.monoMs; lastUtcMs_ = now.utcMs;
     nextEpochUtcMs_ = (floorDiv(now.utcMs, 1000) + 1) * 1000;
     epochIndex_ = 0; txWireFreeUnits_ = now.monoMs * kUnitsPerMs;
     driftNorthM_ = driftEastM_ = skyNoise_ = weakSpeedMps_ = 0.0;
@@ -349,7 +355,10 @@ void GpsReceiver::resetOnPowerOff() {
 
 void GpsReceiver::apply(const GpsSettings& settings, const WorldClock& now) {
     const bool wasPowered = settings_.powered;
-    if (wasPowered && clockSynced_) advanceEpochs(now);
+    if (wasPowered && clockSynced_) {
+        advanceEpochs(now);
+        countSearch(now.utcMs); // up to here with the old settings
+    }
     settings_ = settings;
     if (!settings_.powered) resetOnPowerOff();
     else if (!wasPowered || !clockSynced_) initPowerOn(now);
@@ -360,16 +369,35 @@ GpsSky GpsReceiver::skyAt(int64_t utcMs) const {
     return route_ ? route_->skyAt(routeMsAt(utcMs)) : GpsSky{};
 }
 
+// Add the time since the last call to searchMs_, leaving out any stretch without reception.
+void GpsReceiver::countSearch(int64_t toUtcMs) {
+    while (searchedToUtcMs_ < toUtcMs) {
+        int64_t until = toUtcMs;
+        if (settings_.followRouteSky && route_) {
+            const uint64_t change = route_->nextSkyChange(routeMsAt(searchedToUtcMs_));
+            if (change != UINT64_MAX) until = std::min(until, routeStartUtcMs_ + int64_t(change));
+        }
+        if (settings_.antennaConnected && skyAt(searchedToUtcMs_).visible) searchMs_ += uint64_t(until - searchedToUtcMs_);
+        searchedToUtcMs_ = until;
+    }
+}
+
 void GpsReceiver::loseBackup() { backupLossPending_ = true; }
 
 void GpsReceiver::rebaseClock(const WorldClock& now) {
+    if (settings_.powered && clockSynced_ && now.utcMs < lastUtcMs_) {
+        // The world clock only goes back when it leaves out the start-up before the
+        // first reset. The receiver leaves it out too: it powers on now.
+        resetOnPowerOff();
+        initPowerOn(now);
+        return;
+    }
     // Pending UART bytes keep their remaining wire delay; UTC epochs and RAM
     // configuration survive an ESP reset just as the external GPS does.
     const uint64_t oldUnits = lastMonoMs_ * kUnitsPerMs, newUnits = now.monoMs * kUnitsPerMs;
     auto shifted = [&](uint64_t due) { return newUnits + (due > oldUnits ? due - oldUnits : 0); };
     for (auto& burst : txQueue_) burst.nextDueUnits = shifted(burst.nextDueUnits);
     txWireFreeUnits_ = shifted(txWireFreeUnits_);
-    powerAgeMs_ += lastMonoMs_ >= powerOnMonoMs_ ? lastMonoMs_ - powerOnMonoMs_ : 0;
     powerOnMonoMs_ = lastMonoMs_ = now.monoMs;
     lastUtcMs_ = now.utcMs;
 }
@@ -496,9 +524,7 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
     const GpsSky sky = skyAt(epochUtcMs);
     if (sky.quality == GpsSkyQuality::Clear) skyNoise_ = weakSpeedMps_ = 0.0;
     const bool searching = settings_.antennaConnected && sky.visible;
-    const uint64_t ageMs = powerAgeMs_ + epochMonoMs - powerOnMonoMs_;
-    if (searching) searchMs_ += ageMs - lastEpochAgeMs_;
-    lastEpochAgeMs_ = ageMs;
+    countSearch(epochUtcMs);
     const bool hasFix = searching && searchMs_ >= (coldStart_ ? settings_.coldFixMs : settings_.timeToFixMs);
     if (hasFix) utcValid_ = backupUtc_ = true;
 

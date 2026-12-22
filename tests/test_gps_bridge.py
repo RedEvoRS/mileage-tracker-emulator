@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import re
 import struct
 import tempfile
 import threading
@@ -243,6 +244,64 @@ class ColdStartTests(unittest.TestCase):
             self.assertFalse(gps.load_backup_lost(path))
             gps.save_backup_lost(path, True)
             self.assertEqual(self.seconds_to_fix(path, cold_fix_ms=5000), 5)
+
+    def first_fix(self, model, start_ms, utc_offset, end=60000):
+        """Whole seconds from BASE to the first valid RMC, by the time in it."""
+        stream = b""
+        for ms in range(start_ms, end + 1, 25):
+            while chunk := model.to_firmware(ms, utc_offset + ms):
+                stream += chunk
+            if found := re.search(rb"RMC,(\d\d)(\d\d)(\d\d)\.\d+,A,", stream):
+                hours, minutes, seconds = map(int, found.groups())
+                return hours * 3600 + minutes * 60 + seconds - BASE // 1000 % 86400
+        return None
+
+    def test_only_time_with_reception_counts_toward_the_first_fix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for lost, expected in ((False, 12), (True, 43)):
+                path = Path(tmp) / f"{lost}.json"
+                gps.save_backup_lost(path, lost)
+                for text, seconds in (("sky off\npark 10\nsky on\npark 80\n", expected),
+                                      # Half a second at a time, between the fixes' whole seconds.
+                                      ("sky off\npark 9.5\nsky on\npark 0.5\nsky off\npark 0.5\nsky on\npark 80\n", expected)):
+                    route = Path(tmp) / "sky.route"
+                    route.write_text("origin 45 -93 260\n" + text, encoding="utf-8")
+                    model = gps.GpsModel(LIBRARY, route, BASE, path)
+                    try:
+                        model.settings["sky"] = gps.SKY_MODES["route"]
+                        model.apply(0, BASE)
+                        with self.subTest(lost=lost, route=text):
+                            self.assertEqual(self.first_fix(model, 0, BASE), seconds)
+                    finally:
+                        model.close()
+
+    def test_an_antenna_connected_between_fixes_counts_from_then(self):
+        model = gps.GpsModel(LIBRARY, ROOT / "routes/short_hop.route", BASE)
+        self.addCleanup(model.close)
+        model.settings["antenna"] = False
+        model.apply(0, BASE)
+        self.assertIsNone(self.first_fix(model, 0, BASE, end=5400))
+        model.settings["antenna"] = True
+        model.apply(5400, BASE + 5400)
+        self.assertEqual(self.first_fix(model, 5401, BASE), 8)  # 7.4 s, so the next whole second
+
+    def test_the_startup_reset_does_not_move_the_first_fix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for lost, expected in ((False, 3), (True, 34)):
+                path = Path(tmp) / f"{lost}.json"
+                for fraction in (20, 990):  # the second start has a fix due before the later reset
+                    for reset_ms in (0, 2, 38):
+                        gps.save_backup_lost(path, lost)
+                        start = BASE + fraction
+                        model = gps.GpsModel(LIBRARY, ROOT / "routes/short_hop.route", start, path)
+                        try:
+                            model.apply(0, start)
+                            model.to_firmware(reset_ms, start + reset_ms)
+                            model.rebase(0, start)
+                            with self.subTest(lost=lost, fraction=fraction, reset_ms=reset_ms):
+                                self.assertEqual(self.first_fix(model, 0, start), expected)
+                        finally:
+                            model.close()
 
 
 @unittest.skipIf(NO_LIBRARY, NO_LIBRARY)
