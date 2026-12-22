@@ -192,6 +192,8 @@ class SessionTests(unittest.TestCase):
 
 
 class GroupTests(unittest.TestCase):
+    deleting = None  # stands in for year_sim.delete_board
+
     def main(self, *options, stop=None, during=None):
         """The status and output of a run without boards, with `stop` left over or made `during` the run."""
         def run(*_args, **_kwargs):
@@ -203,7 +205,7 @@ class GroupTests(unittest.TestCase):
 
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(fault_year, "ROOT", Path(temp)), \
-                mock.patch.object(year_sim, "delete_board") as self.delete, \
+                mock.patch.object(year_sim, "delete_board", side_effect=self.deleting) as self.delete, \
                 mock.patch.object(fault_year, "FaultRunner", side_effect=run) as self.runner, \
                 mock.patch.object(fault_year.subprocess, "Popen", side_effect=run) as self.popen, \
                 contextlib.redirect_stdout(out):
@@ -230,6 +232,22 @@ class GroupTests(unittest.TestCase):
             self.main(*groups, "--fresh", stop=own)  # deleted with the group's results
             self.assertTrue(self.delete.called)
         self.assertEqual(self.main("--group", "gps-a", stop=own)[0], 0)  # not a group of this run
+
+    def test_a_stop_while_deleting_ends_cleanly_with_every_group_deleted(self):
+        for stop_at, groups in ((1, ["idle"]), (2, ["idle", "server", "gps-a"])):
+            deleted = []
+
+            def delete(board, deleted=deleted, stop_at=stop_at):
+                deleted.append(board)
+                if len(deleted) == stop_at:
+                    raise KeyboardInterrupt
+            with self.subTest(groups=groups), mock.patch.object(self, "deleting", delete):
+                status, text = self.main("--fresh", *[word for name in groups for word in ("--group", name)])
+                self.assertEqual(status, 130)
+                self.assertIn("Stopped", text)
+                self.assertEqual(set(deleted), {f"faults-{name}" for name in groups})
+                self.runner.assert_not_called()
+                self.popen.assert_not_called()
 
     def test_one_group_watches_the_shared_stop_file(self):
         self.main("--group", "idle")

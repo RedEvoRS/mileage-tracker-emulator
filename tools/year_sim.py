@@ -503,6 +503,8 @@ class YearRunner:
                   "planned_mi": round(plan.planned_mi, 3), "planned_trips": plan.trips, "sessions": [],
                   "anomalies": []}
         for index, (on_s, _off) in enumerate(plan.windows):
+            if stop_requested:  # Python drops a KeyboardInterrupt that lands while it frees an object
+                raise KeyboardInterrupt
             world = world_state(self.state)
             fresh_start = advance_to = None
             if first_ever and index == 0:
@@ -863,8 +865,37 @@ def read_manifest(work):
 
 def delete_board(board):
     """Start over: --fresh deletes a board's results and state."""
-    shutil.rmtree(ROOT / "work" / "year" / board, ignore_errors=True)
-    shutil.rmtree(ROOT / "state" / board, ignore_errors=True)
+    folders = ROOT / "work" / "year" / board, ROOT / "state" / board
+    try:
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
+    except KeyboardInterrupt:  # a board that has lost only one of them skips its days
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+stop_requested = False
+
+
+def stop_on_signals():
+    """Ctrl-C, `kill` and a closed terminal all stop a run, and only the first one counts.
+
+    Ending at once would leave the emulator running, as it has its own session. In a parallel run each
+    board's process is told twice: by the terminal and by the parent.
+    """
+    numbers = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)]
+    # nohup ignores SIGHUP, and a script ignores SIGINT for what it starts with "&"; both mean to keep it running
+    numbers = [number for number in numbers if signal.getsignal(number) != signal.SIG_IGN]
+
+    def interrupt(_signum, _frame):
+        global stop_requested
+        stop_requested = True
+        for number in numbers:
+            signal.signal(number, signal.SIG_IGN)
+        raise KeyboardInterrupt
+    for number in numbers:
+        signal.signal(number, interrupt)
 
 
 def print_stopped(args):
@@ -916,7 +947,7 @@ def run_parallel(args, plans):
             log.close()
     except KeyboardInterrupt:
         for _name, proc, _log in children:
-            proc.send_signal(signal.SIGINT)
+            proc.terminate()  # not SIGINT, which may be ignored
         for _name, proc, log in children:
             proc.wait()
             log.close()
@@ -1004,13 +1035,13 @@ def main(argv=None):
     if args.report:
         write_combined(args, plans)
         return 0
+    stop_on_signals()
     if args.parallel > 1:
         return run_parallel(args, plans)
-    if args.fresh:
-        delete_board(args.board)
-    runner = YearRunner(args)
     try:
-        runner.run(plans, limit=args.days)
+        if args.fresh:
+            delete_board(args.board)
+        YearRunner(args).run(plans, limit=args.days)
     except KeyboardInterrupt:
         print_stopped(args)
         return 130
