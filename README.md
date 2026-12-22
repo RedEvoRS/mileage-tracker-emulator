@@ -650,6 +650,57 @@ Exit status is 0 for a complete reconciliation, 1 for missing or extra
 trips or a row with issues, and 2 if the report could not be built.
 The tool reports mileage errors and track gaps without imposing a tolerance.
 
+## A year of awkward days
+
+`tools/fault_year.py` drives the days that go wrong: across midnight, month ends
+and clock changes, through tunnels, garages and city streets with poor GPS
+reception, during server outages, and with the car coming back just as the board
+powers itself off. It found several bugs that ordinary days never showed, so run it
+again to check their fixes.
+
+The 102 drives, about 690 miles, are split into eight groups:
+
+| Group | What goes wrong |
+|---|---|
+| `midnight` | New Year, month and quarter ends, both clock changes, a long drive across midnight |
+| `gps-a`, `gps-b` | No, weak, very weak or urban reception at the start, in the middle or at the end of a drive; a GPS that lost its backup supply |
+| `server` | Server down for one or several drives, 503 and 401 replies, replies that come too late |
+| `idle` | Fuel stops, short power dips, and the ignition coming back around the ten-minute idle power-off |
+| `mix-1` to `mix-3` | Random times of day, GPS problems and server problems together |
+
+```bash
+python3 tools/fault_year.py --plan-only                  # print every drive; no emulator
+python3 tools/fault_year.py --fresh                      # all eight groups at once
+python3 tools/fault_year.py --group gps-a --fresh        # one group; repeat --group for more
+python3 tools/fault_review.py                            # compare the drives with what was recorded
+```
+
+Each group runs on its own board, `<board>-<group>` (`--board` is `faults` by
+default), so all eight at once need about 12 CPU threads. The drives are the same
+every time. Poor reception is written into the generated routes as `sky` lines
+([world/GPS.md](world/GPS.md)), so it comes at the same point of the drive each run;
+the ignition and the server are switched by timed console commands, a second or two
+either way. Run the same command again without `--fresh` to carry on after a stop. Creating
+`work/year/<board>/stop` stops all the groups between days.
+
+The dates are in 2026, and the clock changes are the ones in the United States.
+`--tracker-dir` picks the tracker checkout, so you can compare a fix with the version
+before it: use a different `--board` name for each.
+
+`tools/fault_review.py` lines up every drive with the trips on the server and the
+miles in the viewer, and marks a drive with `<<<<` if it has no trip, more than one,
+or miles that are off by 0.05 or more. For each drive it also shows:
+
+- the miles driven before the recording started and after it ended
+- every gap in the track, with the road miles driven during it
+- uploads, failed tries, and how long after ignition off the board powered itself off
+
+After the drives come trips that belong to no drive, duplicates, and the warnings the
+board sent to the server. Some drives lose miles for a good reason: nothing can be
+recorded without a GPS fix. The review only shows what is missing, so read the note on
+the drive before you call it a bug. Use `--no-viewer` to skip the viewer. Exit status is
+0 when nothing is marked, 1 when something is, and 2 when the results can't be read.
+
 ## Power-cut soak
 
 `tools/power_cut_soak.py` runs repeated seeded power-cut and reboot cycles on
@@ -1011,6 +1062,8 @@ tools/mileage_accuracy.py  Compare saved drives with firmware, ingest and viewer
 tools/fatcheck.py       Offline FAT32 consistency checker for SD card images
 tools/power_cut_soak.py Seeded power-cut soak driver across driving, upload, ack, boot and shutdown
 tools/year_sim.py       A year of six-day weeks of commuting on one board
+tools/fault_year.py     Drives with poor GPS, server outages, midnights and idle power-offs, on eight boards
+tools/fault_review.py   Compares those drives with the firmware, server and viewer
 tools/card_faults.py    Card failure models for an emulated SD image
 tools/card_fault_campaign.py  Runs those failures against the firmware and records each boot
 tools/traffic_campaign.py  Compare two tracker checkouts with the GPS host harness
