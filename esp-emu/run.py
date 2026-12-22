@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import random
 import re
 import runpy
 import secrets
@@ -20,6 +21,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -110,10 +112,41 @@ def atomic_json(path, value):
     temporary.replace(path)
 
 
+PORTS = range(20000, 32000)  # below the ones Linux and macOS give out by themselves
+port_claims = None  # open for as long as this process runs
+claimed_ports = set()
+
+
+def claim_port(port):
+    """Keep other runners on this PC off a port until this process ends. False if another one has it.
+
+    A port is picked well before anything listens on it, so looking free is not enough.
+    """
+    global port_claims
+    if os.name != "nt":  # Windows only runs the tests
+        import fcntl
+        if port_claims is None:
+            port_claims = open(Path(tempfile.gettempdir()) / f"mileage-emulator-ports-{os.getuid()}", "a+b")
+        try:
+            fcntl.lockf(port_claims, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, port)  # one byte per port
+        except (BlockingIOError, PermissionError):
+            return False
+    claimed_ports.add(port)
+    return True
+
+
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    saved = set()  # other boards come back to theirs
+    for path in (ROOT / "state").glob("*/run.json"):
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            saved.add(json.loads(path.read_text(encoding="utf-8"))["port"])
+    for port in random.sample(PORTS, len(PORTS)):
+        if port in saved or port in claimed_ports or not claim_port(port):
+            continue
+        with suppress(OSError), socket.socket() as sock:
+            sock.bind(("127.0.0.1", port))
+            return port
+    raise RuntimeError(f"no free port from {PORTS[0]} to {PORTS[-1]}")
 
 
 def address(port):
@@ -1570,6 +1603,11 @@ def main():
             parser.error("--advance-to needs a board that has run before (no world.json yet); use --start-utc on a fresh board")
         (state / "logs").mkdir(parents=True, exist_ok=True)
         os.chmod(state, 0o700)
+        for flag, port in (("--web", args.web), ("--viewer", args.viewer)):
+            if port and not claim_port(port):
+                parser.error(f"{flag} port {port} belongs to another running board; choose another one")
+        if args.web == 0:
+            args.web = free_port()
         path = state / "run.json"
         if path.exists():
             config = json.loads(path.read_text())
@@ -1594,6 +1632,8 @@ def main():
             parser.error("--viewer port conflicts with this board's ingest server port")
         if args.viewer and args.web and args.viewer == args.web:
             parser.error("--viewer port conflicts with --web port")
+        if not claim_port(config["port"]):
+            parser.error(f"another board is using this board's saved ingest server port {config['port']}; stop it first")
         with socket.socket() as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(("127.0.0.1", config["port"]))
