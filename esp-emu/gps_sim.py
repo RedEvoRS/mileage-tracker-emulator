@@ -471,7 +471,7 @@ def serve(args):
                 message = _decode_pb(pump.message())
                 world.attached = world.attached or 5 in message  # the answer to CosimClock's registration
                 held = 35 in message and not _decode_pb(message[35]).get(1, 0)
-                if 1 in message or 41 in message or 9 in message:
+                if 1 in message or 41 in message or 9 in message or held:  # at time 0 the time itself is left out
                     if world.tick(int(message.get(1, 0)), reset=9 in message, held=held):
                         model.rebase(*world.now())
                         print(f"GPS timeline rebased; world UTC={utc_text(world.utc_ns)}", flush=True)
