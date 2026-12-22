@@ -7,19 +7,7 @@ forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
 
 step = [
   { wait = 'Setup complete\. Logging trips\.' },
-  { wait = 'GPS configured on attempt' },
-  { do = "boot hold" },
-  { sleep = 0.2 },
-  { do = "power short" },
-  { wait = 'Debug mode: on' },
-  { do = "boot release" },
-  # 3rd GPS RF line arrives ~90 s after config (~93-95 s route time), ~7-9 s into the 60 s stop.
-  { wait = 'GPS RF:', count = 3, timeout = 120 },
-  { do = "gps sky on" },
-  # Route finishes at ~212 s (after leg 2); restore clear sky for final park.
-  { wait = 'Parked GPS continues:', stream = "gps", timeout = 150 },
-  { do = "gps sky on" },
-  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 240 },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 360 },
   { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 90 },
   { check = "events", within = 90, snapshot_accepted = true, no_active = true },
   { do = "quit" },

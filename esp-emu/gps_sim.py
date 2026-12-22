@@ -23,8 +23,11 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import viewer_sim
 
 ROOT = Path(__file__).resolve().parents[1]
-SKY_MODES = {"off": 0, "on": 1, "weak": 2, "worst": 3, "urban": 4}
-COMMAND_HELP = "expected: sky on|off|weak|worst|urban | antenna|ack on|off | backup lose"
+# "route" follows the `sky` lines in the route file (clear sky if it has none); the others override them.
+SKY_MODES = {"off": 0, "on": 1, "weak": 2, "worst": 3, "urban": 4, "route": 5}
+SKY_NAMES = {code: name for name, code in SKY_MODES.items()}
+MAX_SEED = 2**63 - 1
+COMMAND_HELP = "expected: sky on|off|weak|worst|urban|route | antenna|ack on|off | backup lose"
 BACKUP_STATE_VERSION = 1
 
 
@@ -77,7 +80,6 @@ def build_library(tools_python=None):
         print("Building C++ GPS shared library.", flush=True)
         subprocess.run([*cxx, *flags, *(str(p) for p in sources[1:]), "-o", str(temporary)], check=True)
         temporary.replace(target)
-    (folder / f"library-path-{sys.platform}.txt").write_text(str(target.resolve()), encoding="utf-8")
     return target
 
 
@@ -88,7 +90,7 @@ class GpsModel:
     the runner starts a new gps_sim after every power cut, and a receiver whose
     backup was lost must come up without UTC until it gets a fix.
     """
-    def __init__(self, library, route, route_start_ms, backup_path=None):
+    def __init__(self, library, route, route_start_ms, backup_path=None, seed=0):
         self.lib = ct.CDLL(str(library))
         definitions = {
             "create": ([], ct.c_void_p), "destroy": ([ct.c_void_p], None),
@@ -96,6 +98,7 @@ class GpsModel:
             "load_route": ([ct.c_void_p, ct.c_char_p, ct.c_int64], ct.c_int),
             "apply": ([ct.c_void_p, *([ct.c_int] * 4), ct.c_uint32, ct.c_uint64, ct.c_int64], ct.c_int),
             "rebase": ([ct.c_void_p, ct.c_uint64, ct.c_int64], ct.c_int),
+            "set_seed": ([ct.c_void_p, ct.c_uint64], ct.c_int), "sky_at": ([ct.c_void_p, ct.c_int64], ct.c_int),
             "lose_backup": ([ct.c_void_p], ct.c_int), "backup_lost": ([ct.c_void_p], ct.c_int),
             "from_firmware": ([ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_uint64, ct.c_int64], ct.c_int),
             "to_firmware": ([ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_uint64, ct.c_int64], ct.c_int),
@@ -108,12 +111,13 @@ class GpsModel:
         self.handle = self.lib.gps_create()
         if not self.handle:
             raise RuntimeError("Cannot allocate GPS model")
-        self.settings = dict(powered=True, antenna=True, sky=True, ack=0, fix_ms=2000)
+        self.settings = dict(powered=True, antenna=True, sky=SKY_MODES["route"], ack=0, fix_ms=2000)
         self.buffer = ct.create_string_buffer(4096)
         self.backup_path = Path(backup_path) if backup_path else None
         self.backup_saved = False
         try:
             self.check(self.lib.gps_load_route(self.handle, os.fsencode(route), route_start_ms))
+            self.check(self.lib.gps_set_seed(self.handle, seed))
             if self.backup_path is not None and load_backup_lost(self.backup_path):
                 self.check(self.lib.gps_lose_backup(self.handle))  # before the first power-on
                 self.backup_saved = True
@@ -128,6 +132,10 @@ class GpsModel:
     def apply(self, mono_ms, utc_ms):
         s = self.settings
         self.check(self.lib.gps_apply(self.handle, int(s["powered"]), int(s["antenna"]), int(s["sky"]), s["ack"], s["fix_ms"], mono_ms, utc_ms))
+
+    def sky_now(self, utc_ms):
+        """The reception in effect at this moment: the route's, or a typed override."""
+        return SKY_NAMES[self.lib.gps_sky_at(self.handle, utc_ms)]
 
     def rebase(self, mono_ms, utc_ms):
         self.check(self.lib.gps_rebase(self.handle, mono_ms, utc_ms))
@@ -164,8 +172,16 @@ class GpsModel:
             self.handle = None
 
 
+def whole_second(ns):
+    return ns - ns % 1_000_000_000
+
+
 class WorldClock:
-    """Emulated time while attached; nonnegative host elapsed time between runs."""
+    """Emulated time while attached; nonnegative host elapsed time between runs.
+
+    Fixes come on whole UTC seconds, so a route starts on one too. Otherwise the
+    fraction of a second the PC happened to be at would move every fix along the road.
+    """
     def __init__(self, path, route, wall_ns=time.time_ns, start_utc_ns=None):
         self.path, self.wall_ns = Path(path), wall_ns
         wall = wall_ns()
@@ -177,9 +193,9 @@ class WorldClock:
             if state["version"] != 1:
                 raise ValueError("Unsupported GPS world state version")
             self.utc_ns = state["utc_ns"] + max(0, wall - state["saved_wall_ns"])
-            self.route_start_ns = state["route_start_ns"] if key == state["route_key"] else self.utc_ns
+            self.route_start_ns = state["route_start_ns"] if key == state["route_key"] else whole_second(self.utc_ns)
         else:
-            origin = wall if start_utc_ns is None else int(start_utc_ns)
+            origin = whole_second(wall) if start_utc_ns is None else int(start_utc_ns)
             self.utc_ns, self.route_start_ns = origin, origin
         self.route_key = key
         self.last_sim_ns = None
@@ -332,7 +348,8 @@ def status_reply(model, world):
     duration_ms = int(model.lib.gps_duration_ms(model.handle))
     distance_m = float(model.lib.gps_distance_m(model.handle))
     payload = dict(elapsed_ms=elapsed_ms, duration_ms=duration_ms,
-                   distance_m=round(distance_m, 1), world_utc=utc_text(world.utc_ns))
+                   distance_m=round(distance_m, 1), world_utc=utc_text(world.utc_ns),
+                   sky=model.sky_now(world.utc_ns // 1_000_000))
     return "ok " + json.dumps(payload, separators=(",", ":"))
 
 
@@ -400,7 +417,8 @@ def serve(args):
     world = WorldClock(args.world_state, args.route, start_utc_ns=start_utc_ns)
     backup_state = getattr(args, "backup_state", None)
     backup_path = backup_state if isinstance(backup_state, (str, Path)) and str(backup_state) else None
-    model = GpsModel(args.library, args.route, world.route_start_ns // 1_000_000, backup_path)
+    seed = getattr(args, "seed", 0)
+    model = GpsModel(args.library, args.route, world.route_start_ns // 1_000_000, backup_path, seed)
     sky_arg = getattr(args, "sky", None)
     if sky_arg in SKY_MODES:
         model.settings["sky"] = SKY_MODES[sky_arg]
@@ -412,8 +430,10 @@ def serve(args):
     peers = {}
     sent = 0
     parked_at = -1
+    shown_sky = "on"
     saved_at = time.monotonic()
     try:
+        model.apply(*world.now())  # before the control socket opens, so `status` is right from the start
         control = getattr(args, "control", None)
         if isinstance(control, str) and control:
             listener = socket.socket()
@@ -427,9 +447,8 @@ def serve(args):
         cosim = connect_with_retry(host, int(port), args.connect_timeout, on_wait)
         cosim.settimeout(None)
         clock = CosimClock(cosim, args.fast)
-        model.apply(*world.now())
         duration = model.lib.gps_duration_ms(model.handle)
-        print(f"C++ GPS: route={args.route.name}, moving={model.lib.gps_distance_m(model.handle):.1f} m, duration={duration/1000:.1f}s; world UTC={utc_text(world.utc_ns)}", flush=True)
+        print(f"C++ GPS: route={args.route.name}, moving={model.lib.gps_distance_m(model.handle):.1f} m, duration={duration/1000:.1f}s; world UTC={utc_text(world.utc_ns)}; noise seed={seed}", flush=True)
         while True:
             if listener is not None:
                 while not service_control(listener, peers, model, world, cosim=cosim, timeout=0.1):
@@ -457,6 +476,9 @@ def serve(args):
                 uart.sendall(outgoing)
                 sent += len(outgoing)
             route_ms = (world.utc_ns - world.route_start_ns) // 1_000_000
+            if (sky := model.sky_now(now[1])) != shown_sky:
+                shown_sky = sky
+                print(f"GPS sky: {sky} at route {route_ms/1000:.1f} s", flush=True)
             if route_ms >= duration and route_ms // 30000 != parked_at:
                 parked_at = route_ms // 30000
                 print(f"Parked GPS continues: sim={sim_ns/1e9:.1f}s, UART sent={sent} B, world UTC={utc_text(world.utc_ns)}; clock {'held' if args.fast else 'observed'}", flush=True)
@@ -504,7 +526,9 @@ def main():
     parser.add_argument("--world-state", type=Path, required=True)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--control", help="optional loopback HOST:PORT for runtime fault control")
-    parser.add_argument("--sky", choices=("on", "off", "weak", "worst", "urban"), default="on")
+    parser.add_argument("--sky", choices=tuple(SKY_MODES), default="route",
+                        help="override the route's own `sky` lines (default: follow the route)")
+    parser.add_argument("--seed", type=int, default=0, help="GPS noise seed: the same drive with different noise")
     parser.add_argument("--antenna", choices=("on", "off"), default="on")
     parser.add_argument("--ack", choices=("on", "off"), default="on")
     parser.add_argument("--start-utc", help="Initial world UTC (ISO-8601 with Z; fresh board only)")
@@ -518,6 +542,8 @@ def main():
             parser.error(str(exc))
     if args.control and parse_control_address(args.control)[0] != "127.0.0.1":
         parser.error("--control must bind 127.0.0.1")
+    if not 0 <= args.seed <= MAX_SEED:
+        parser.error("--seed must be 0 or a positive 64-bit integer")
     if not 0 < args.quantum_ms <= 1000:
         parser.error("--quantum-ms must be greater than 0 and at most 1000")
     serve(args)

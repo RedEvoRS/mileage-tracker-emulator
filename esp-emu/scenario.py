@@ -41,9 +41,10 @@ YEAR_RE = re.compile(r"\d{4}")
 OLED_LIT = frozenset("▀▄█")
 TOP_KEYS = frozenset({
     "name", "description", "route", "board_sim", "fast", "sd", "defines",
-    "start_utc", "display_tz",
+    "start_utc", "display_tz", "gps_seed",
     "timeout", "build_timeout", "slow", "known_failure", "forbid_serial", "step",
 })
+MAX_GPS_SEED = 2**63 - 1  # the same limit as run.py
 ACTIONS = frozenset({"do", "wait", "sleep", "check", "restart"})
 
 
@@ -75,6 +76,7 @@ class Scenario:
     defines: list[str] = field(default_factory=list)
     start_utc: str | None = None
     display_tz: str | None = None
+    gps_seed: int = 0
 
     @property
     def board(self) -> str:
@@ -111,6 +113,12 @@ def _int(v: object, minimum: int, where: str) -> int:
     if isinstance(v, bool) or not isinstance(v, int) or v < minimum:
         raise ValidationError(f"{where}: must be an integer >= {minimum}")
     return v
+
+
+def _gps_seed(v: object, where: str) -> int:
+    if (seed := _int(v, 0, where)) > MAX_GPS_SEED:
+        raise ValidationError(f"{where}: must be at most {MAX_GPS_SEED}")
+    return seed
 
 
 def _bool(v: object, where: str) -> bool:
@@ -409,13 +417,14 @@ def _validate_step(raw: object, index: int, quit_seen: bool) -> tuple[dict[str, 
                 "timeout": _num(raw.get("timeout", 30.0), f"{where}.timeout"), "is_quit": is_quit,
                 "capture_utc": _ref_name(raw["capture_utc"], f"{where}.capture_utc") if "capture_utc" in raw else None}, is_quit
     if action == "wait":
-        _check_keys(raw, {"wait", "stream", "timeout", "count", "capture_utc"}, where)
+        _check_keys(raw, {"wait", "stream", "timeout", "count", "capture_utc", "with_previous"}, where)
         if quit_seen:
             raise ValidationError(f"{where}: cannot run 'wait' after 'do = \"quit\"'")
         return {"action": "wait", "pattern": _regex(raw["wait"], f"{where}.wait"),
                 "stream": _stream(raw.get("stream", "serial"), f"{where}.stream"),
                 "timeout": _num(raw.get("timeout", 60.0), f"{where}.timeout"),
                 "count": _int(raw.get("count", 1), 1, f"{where}.count"),
+                "with_previous": _bool(raw.get("with_previous", False), f"{where}.with_previous"),
                 "capture_utc": _ref_name(raw["capture_utc"], f"{where}.capture_utc") if "capture_utc" in raw else None}, quit_seen
     if action == "sleep":
         _check_keys(raw, {"sleep"}, where)
@@ -499,6 +508,8 @@ def load_scenario(path: Path, root: Path = ROOT) -> Scenario:
     for idx, item in enumerate(raw_steps, 1):
         try:
             parsed, quit_seen = _validate_step(item, idx, quit_seen)
+            if parsed.get("with_previous") and not (steps and steps[-1]["action"] == "wait"):
+                raise ValidationError(f"step {idx}: 'with_previous' needs a 'wait' step right before it")
             if parsed["action"] in ("wait", "do") and parsed.get("capture_utc"):
                 captured.add(str(parsed["capture_utc"]))
             if parsed["action"] == "check" and parsed["check"] == "trips":
@@ -519,6 +530,7 @@ def load_scenario(path: Path, root: Path = ROOT) -> Scenario:
         defines=_defines(raw.get("defines", []), f"{path}: defines"),
         start_utc=_start_utc(raw["start_utc"], f"{path}: start_utc") if "start_utc" in raw else None,
         display_tz=_display_tz(raw["display_tz"], f"{path}: display_tz") if "display_tz" in raw else None,
+        gps_seed=_gps_seed(raw.get("gps_seed", 0), f"{path}: gps_seed"),
     )
 
 
@@ -896,6 +908,7 @@ class RunnerDriver:
         self.by_stream: dict[str, list[str]] = {s: [] for s in STREAMS}
         self.untagged: list[str] = []
         self.cursor, self.ready, self.eof, self._quit_sent = 0, False, False, False
+        self.wait_start = 0  # where the latest wait began looking, for `with_previous`
 
     def start(self) -> None:
         extra = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
@@ -994,8 +1007,10 @@ class RunnerDriver:
             self.pump(timeout=min(0.1, rem))
 
     def wait_pattern(self, stream: str, pattern: re.Pattern[str], count: int,
-                     timeout: float, deadline: float, label: str) -> list[str]:
-        step_deadline, matches, idx = min(time.monotonic() + timeout, deadline), [], self.cursor
+                     timeout: float, deadline: float, label: str, *, with_previous: bool = False) -> list[str]:
+        if not with_previous:
+            self.wait_start = self.cursor
+        step_deadline, matches, idx = min(time.monotonic() + timeout, deadline), [], self.wait_start
         while True:
             self.pump()
             while idx < len(self.events):
@@ -1003,7 +1018,7 @@ class RunnerDriver:
                 idx += 1
                 if ev_stream == stream and pattern.search(text):
                     matches.append(text)
-                    self.cursor = idx
+                    self.cursor = max(self.cursor, idx)
                     if len(matches) >= count:
                         return matches
             if self._exited():
@@ -1100,6 +1115,8 @@ def build_runner_command(sc: Scenario, *, root: Path = ROOT, runner_script: Path
         cmd += ["--start-utc", sc.start_utc]
     if fresh and sc.display_tz:
         cmd += ["--display-tz", sc.display_tz]
+    if sc.gps_seed:
+        cmd += ["--gps-seed", str(sc.gps_seed)]
     for define in defines:
         cmd += ["--define", define]
     if tracker_dir is not None:
@@ -1146,7 +1163,8 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
                     captured_utc[str(step["capture_utc"])] = _parse_iso_utc(found_ts.group(0))
             elif action == "wait":
                 matches = driver.wait_pattern(str(step["stream"]), step["pattern"], int(step["count"]),
-                                              float(step["timeout"]), deadline, label)
+                                              float(step["timeout"]), deadline, label,
+                                              with_previous=bool(step["with_previous"]))
                 if step.get("capture_utc"):
                     found_ts = ISO_UTC_RE.search(matches[-1])
                     if not found_ts:
@@ -1238,14 +1256,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tracker-dir", type=Path, default=None)
     parser.add_argument("--server-python", type=Path, default=None, help="Override path to server venv Python")
     parser.add_argument("--runner", type=Path, default=None, help="Override path to esp-emu/run.py")
+    parser.add_argument("--gps-seed", type=int, default=None, metavar="N",
+                        help="Run with this GPS noise seed instead of each scenario's own")
     parser.add_argument("--validate-only", action="store_true", help="Validate scenario files without running")
     args = parser.parse_args(argv)
     try:
+        if args.gps_seed is not None:
+            _gps_seed(args.gps_seed, "--gps-seed")
         selected = select_scenarios(args.scenarios, run_all=args.all, include_slow=args.slow,
                                     scenarios_dir=args.scenarios_dir, root=ROOT)
     except ValidationError as exc:
         print(f"Scenario error: {exc}", file=sys.stderr)
         return 2
+    if args.gps_seed is not None:
+        for sc in selected:
+            sc.gps_seed = args.gps_seed
     if args.validate_only:
         for sc in selected:
             print(f"VALID      {sc.name} ({len(sc.steps)} steps)")

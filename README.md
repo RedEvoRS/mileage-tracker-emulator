@@ -223,6 +223,11 @@ until changed. The ingest server rejects GPX timestamps more than one day ahead
 of its own clock, so New Year simulations use the past New Year
 (`2025-12-31` → `2026-01-01` local), which exercises the same code path.
 
+GPS noise is repeatable: the same route gives the same fixes in every run. To try
+the same drive with different noise, pass another seed, such as `--gps-seed 1`.
+For poor reception on part of a drive, put `sky` lines in the route file; both are
+described in [world/GPS.md](world/GPS.md).
+
 To jump an existing board forward in time, as if it had sat powered off,
 pass `--advance-to <ISO-8601 with Z>`. Before booting, it moves the GPS world
 clock and the board's clock forward by the same amount (never backwards), so a
@@ -283,8 +288,8 @@ print an error and never stop the run.
 | `server token wrong` / `server token right` | Restarts the local server with a mismatched throwaway token or restores the board's token (the firmware keeps its own) | Uploads fail with `HTTP 401` (`E5004`); after `server token right`, retries upload with `HTTP 200` and clear `E5004`. Diagnostics `/v1/device-events` keeps a 60-minute backoff after a 401 until that time elapses or a `reset` clears it |
 | `server error on` / `server error off` | Makes the local server return `HTTP 503` for uploads and diagnostics (`/health` stays `200`), then restores normal replies | Uploads fail with `HTTP 503` (`E5008`) and stay queued; `server error off` lets retries succeed with `HTTP 200`. With `server token wrong` also set, the 503 wins |
 | `server delay <seconds>` / `server delay off` | Restarts the local server with a 0..30 wall-second delay after processing `/upload`; health and diagnostics replies have no added delay. The setting survives server down/up and token/error changes | Extends the firmware reply wait (fast-mode firmware time advances faster than wall time); use the upload log's `reply` duration to compare with its timeout |
-| `gps status` | Reports elapsed route time, route duration, distance and `world_utc` from the GPS model | A read-only control reply, useful for scenario UTC references |
-| `gps sky on` / `off` / `weak` / `worst` / `urban` | Switches GPS sky visibility while keeping the antenna healthy (`urban` gives 6-9 m position / 0.6-0.9 m/s speed accuracy and mild noise, passing the in-trip gate but failing the start gate): clear sky (`on`), complete fix loss (`off`), or seeded degraded-sky multipath under concrete (`weak` = typical garage where >90% of fixes fail the in-trip trust gate; `worst` = worst-plausible garage where a fraction pass with speed jitter sometimes exceeding 2 mph) | `off` prevents trips from starting (`E3002` after 2 minutes idle) or ends an active trip after 5 minutes without a fix (`E3005`, `"No GPS fix for 5 min during trip -- finalizing."`). `weak` and `worst` keep valid 3D fixes with correlated 4–15 m position walk, elevated `hAcc`/`sAcc` and speed jitter to exercise the firmware's NAV-PVT trust gate and 5-minute cooldown |
+| `gps status` | Reports elapsed route time, route duration, distance, `world_utc` and the reception in effect (`sky`) from the GPS model | A read-only control reply, useful for scenario UTC references |
+| `gps sky on` / `off` / `weak` / `worst` / `urban` / `route` | Overrides the route's own reception (its `sky` lines, or a clear sky if it has none) until `gps sky route` hands control back. Switches GPS sky visibility while keeping the antenna healthy (`urban` gives 6-9 m position / 0.6-0.9 m/s speed accuracy and mild noise, passing the in-trip gate but failing the start gate): clear sky (`on`), complete fix loss (`off`), or seeded degraded-sky multipath under concrete (`weak` = typical garage where >90% of fixes fail the in-trip trust gate; `worst` = worst-plausible garage where a fraction pass with speed jitter sometimes exceeding 2 mph) | `off` prevents trips from starting (`E3002` after 2 minutes idle) or ends an active trip after 5 minutes without a fix (`E3005`, `"No GPS fix for 5 min during trip -- finalizing."`). `weak` and `worst` keep valid 3D fixes with correlated 4–15 m position walk, elevated `hAcc`/`sAcc` and speed jitter to exercise the firmware's NAV-PVT trust gate and 5-minute cooldown |
 | `gps antenna off` / `gps antenna on` | Simulates an unplugged GPS antenna (high AGC and weak satellite signals) | After the firmware's 2-minute check window, raises `E3009` (`GPS_ANTENNA_SUSPECT`); `gps antenna on` clears it on the next RF check |
 | `gps ack off` / `gps ack on` | Stops or restores `UBX-CFG-VALSET` replies from the GPS receiver | Applies at the next boot or reset: five retries time out (`E3004`, `"GPS not configured after 5 attempts"`), and after a `power cut` the firmware falls back to RMC speed |
 | `gps backup lose` | Takes away the GPS receiver's backup supply, as when the battery is disconnected too. Works with the chip running or off, and lasts across power cuts until the receiver gets a fix | At the next GPS power-on (`power cut`) the receiver outputs no UTC until its first fix. With `gps sky off` the firmware can't set its clock, raising `E3006` after 2 minutes |
@@ -303,8 +308,8 @@ the same runner session.
   and parked speed jitter. `weak` models a deep concrete deck (5 SVs, ~18 m typical `hAcc`,
   ~1.65 m/s typical `sAcc`, ~5% of fixes passing the in-trip 10 m / 1.0 m/s gate); `worst`
   models a partial-sky garage deck or ramp with strong multipath reflections (7 SVs,
-  ~11.5 m typical `hAcc`, ~1.15 m/s typical `sAcc`, ~26% passing the in-trip gate and
-  occasional speed bursts over 2 mph). Real concrete structures vary widely, so bench and
+  ~11.5 m typical `hAcc`, ~1.15 m/s typical `sAcc`, ~27% passing the in-trip gate and
+  occasional speed bursts over 2 mph; these figures vary a little with `--gps-seed`). Real concrete structures vary widely, so bench and
   garage checks on hardware remain the final word.
 - **Same-boot WiFi switching is opt-in (`--gdb-wifi`).** ESP-EMU v1.5.0 has no
   runtime AP switch, so by default `wifi off` and `wifi on` change `--wifi-ssid`
@@ -976,7 +981,7 @@ tools/card_faults.py    Card failure models for an emulated SD image
 tools/card_fault_campaign.py  Runs those failures against the firmware and records each boot
 tools/traffic_campaign.py  Compare two tracker checkouts with the GPS host harness
 tools/mixed_month.py    The same comparison over a synthetic 30-day month
-tools/traffic_host.cpp  The host harness both use: route, sky window, power cut
+tools/traffic_host.cpp  The host harness both use: route, sky window, noise seed, power cut
 tools/check_pii.py      Personal-information scan, run before every push
 .github/workflows/       pii-scan.yml: the same scan on every pull request (the only CI)
 ```

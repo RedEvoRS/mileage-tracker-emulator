@@ -1,0 +1,9 @@
+# Synthetic 800 m (~0.50 mi) drive that ends in a garage. Reception is 'worst' (the noisiest plausible garage)
+# from the moment the car stops, then clear again 16 minutes later while it is still parked.
+origin 45 -93 260
+
+park 15
+drive 0 800m 30
+sky worst
+park 960
+sky on

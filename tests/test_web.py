@@ -212,6 +212,7 @@ class RouteAndGpsStatusTests(unittest.TestCase):
     def test_gps_sim_control_socket_status_query(self):
         model = Mock(handle=1)
         model.lib.gps_duration_ms.return_value, model.lib.gps_distance_m.return_value = 48000, 300.0
+        model.sky_now.return_value = "worst"
         world = Mock(utc_ns=1_800_025_000_000_000, route_start_ns=1_800_000_000_000_000)
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
@@ -236,8 +237,9 @@ class RouteAndGpsStatusTests(unittest.TestCase):
             peer.close()
         self.assertEqual(json.loads(replies[0][3:]), {
             "elapsed_ms": 25000, "duration_ms": 48000, "distance_m": 300.0,
-            "world_utc": gps_sim.utc_text(world.utc_ns),
+            "world_utc": gps_sim.utc_text(world.utc_ns), "sky": "worst",
         })
+        model.sky_now.assert_called_once_with(1_800_025_000)
 
     def test_session_close_unblocks_pending_web_command(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -5,13 +5,15 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import sqlite3
 import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("emu_scenario", ROOT / "esp-emu/scenario.py")
@@ -183,6 +185,30 @@ class ValidationAndSelectionTests(unittest.TestCase):
         self.assertEqual(sc.steps[5], {"action": "restart", "defines": []})
         self.assertEqual(sc.steps[8], {"action": "restart", "defines": ["SECOND_FLAG=7"]})
 
+    def test_gps_seed_reaches_every_boot_and_the_command_line_wins(self):
+        path = self.write_toml("seed.toml", 'name = "seed"\ndescription = "d"\ngps_seed = 3\n[[step]]\nsleep = 1\n')
+        sc = scenario.load_scenario(path, root=self.root)
+        for fresh in (True, False):
+            cmd = scenario.build_runner_command(sc, root=self.root, fresh=fresh)
+            self.assertEqual(cmd[cmd.index("--gps-seed") + 1], "3")
+        sc.gps_seed = 0
+        self.assertNotIn("--gps-seed", scenario.build_runner_command(sc, root=self.root))
+        for bad in ("-1", '"3"', "1.5", "true", str(2**63)):
+            path = self.write_toml("bad.toml", f'name = "seed"\ndescription = "d"\ngps_seed = {bad}\n[[step]]\nsleep = 1\n')
+            with self.subTest(bad=bad), self.assertRaisesRegex(scenario.ValidationError, "gps_seed"):
+                scenario.load_scenario(path, root=self.root)
+
+        path = self.write_toml("seed.toml", 'name = "seed"\ndescription = "d"\ngps_seed = 3\n[[step]]\nsleep = 1\n')
+        seen = []
+        result = Mock(status="PASS")
+        with patch.object(scenario, "ROOT", self.root), patch.object(scenario, "install_signal_handlers"), \
+                patch.object(scenario, "format_result", return_value=""), \
+                patch.object(scenario, "run_scenario", side_effect=lambda sc, **_: seen.append(sc.gps_seed) or result):
+            self.assertEqual(scenario.main([str(path)]), 0)
+            self.assertEqual(scenario.main([str(path), "--gps-seed", "9"]), 0)
+            self.assertEqual(scenario.main([str(path), "--gps-seed", "0"]), 0)
+        self.assertEqual(seen, [3, 9, 0])
+
     def test_start_utc_display_tz_and_viewer_check_validation_and_commands(self):
         path = self.write_toml("ny.toml", (
             'name = "ny_sample"\ndescription = "New Year"\n'
@@ -276,6 +302,7 @@ class ValidationAndSelectionTests(unittest.TestCase):
             ("bad_regex", 'name="a"\ndescription="d"\n[[step]]\nwait="[unclosed"\n', "invalid regex"),
             ("bad_stream", 'name="a"\ndescription="d"\n[[step]]\nwait="hi"\nstream="bogus"\n', "must be one of"),
             ("two_actions", 'name="a"\ndescription="d"\n[[step]]\ndo="quit"\nsleep=1\n', "exactly one"),
+            ("previous_not_a_wait", 'name="a"\ndescription="d"\n[[step]]\ndo="reset"\n[[step]]\nwait="x"\nwith_previous=true\n', "right before it"),
             ("unknown_step_key", 'name="a"\ndescription="d"\n[[step]]\ndo="reset"\nextra=1\n', "unknown key"),
             ("empty_check", 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\n', "at least one assertion"),
             ("bad_code", 'name="a"\ndescription="d"\n[[step]]\ncheck="events"\nraised=[99]\n', "invalid diagnostic code"),
@@ -774,6 +801,21 @@ class FakeRunnerEngineTests(unittest.TestCase):
         res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner)
         self.assertEqual(res.status, "PASS", scenario.format_result(res))
         self.assertIsNotNone(res.log_path)
+
+    def test_with_previous_accepts_two_streams_in_either_order(self):
+        board, serial = ("board", '{"event":"charging","on":true}'), ("serial", "Charging resumed (die 30.0 C)")
+        for events in ([board, serial], [serial, board]):
+            driver = scenario.RunnerDriver([], self.root)
+            driver.events = [("serial", "Charging resumed (before the command)"), *events, ("serial", "later")]
+            driver.cursor = 1  # as after a command: older lines stay out of reach
+            deadline = time.monotonic() + 5
+            driver.wait_pattern("board", re.compile('"on":true'), 1, 1, deadline, "first")
+            with self.subTest(first=events[0][0]):
+                self.assertEqual(driver.wait_pattern("serial", re.compile("Charging resumed"), 1, 1, deadline, "second",
+                                                     with_previous=True), [serial[1]])
+                self.assertEqual(driver.cursor, 3)  # both lines are used up, whichever came last
+                with self.assertRaises(scenario.StepFailure):
+                    driver.wait_pattern("serial", re.compile("Charging resumed"), 1, 0.01, deadline, "third")
 
     def test_wait_timeout_and_known_failure_cli_exit_zero(self):
         sc = self.write_sc("timeout_case", (

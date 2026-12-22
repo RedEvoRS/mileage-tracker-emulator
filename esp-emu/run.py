@@ -592,6 +592,8 @@ def gps_command(args, state, uart, cosim, gps_control, gps_state, *, start_utc=N
                "--world-state", str(state / "world.json"), "--backup-state", str(state / GPS_BACKUP_NAME)]
     if args.fast:
         command += ["--fast"]
+    if seed := getattr(args, "gps_seed", 0):
+        command += ["--seed", str(seed)]
     if start_utc:
         command += ["--start-utc", start_utc]
     return command
@@ -690,7 +692,8 @@ class Controller:
         self.server_token_ok = True
         self.server_error = False
         self.server_delay_s = 0.0
-        self.gps_state = {"sky": "on", "antenna": "on", "ack": "on"}
+        self.gps_state = {"sky": "route", "antenna": "on", "ack": "on"}
+        self.route_sky = "on"  # what the route's `sky` lines last gave, for the web page
         self.quit_requested = False
         # Card swaps: `sd reseat` keeps the card out this many emulated ms (issue #39), and the
         # guard puts sector 0 back if the card model zeroes it after an insertion.
@@ -715,7 +718,7 @@ class Controller:
             "server_token_ok": self.server_token_ok,
             "server_error": self.server_error,
             "server_delay_s": self.server_delay_s,
-            "gps_sky": self.gps_state["sky"],
+            "gps_sky": self.route_sky if self.gps_state["sky"] == "route" else self.gps_state["sky"],
             "gps_antenna": self.gps_state["antenna"],
             "gps_ack": self.gps_state["ack"],
         }
@@ -790,7 +793,7 @@ class Controller:
                 return "error usage: help"
             board_help = "; board: usb, power short|long, boot, battery, battery-mv, die, air, rtc" if self.has_board else ""
             return ("ok commands: sd out|in|reseat [ms]|guard, wifi off|on, server down|up|token wrong|right|error on|off|delay <s|off>, "
-                    f"gps sky on|off|weak|worst|urban, gps antenna|ack off|on, gps backup lose, gps status, reset, power cut [hold], power resume, quit{board_help}")
+                    f"gps sky on|off|weak|worst|urban|route, gps antenna|ack off|on, gps backup lose, gps status, reset, power cut [hold], power resume, quit{board_help}")
         if head == "inspect" and self._inspect_chip and words[1:] in (["hold"], ["release"]):
             return self._inspect_chip(words[1] == "hold")
         if head == "firmware" and self._select_firmware and len(words) == 2:
@@ -986,7 +989,7 @@ class Controller:
                     return "error chip is powered off"
                 reply = self._gps_control("status")
                 return reply if reply.startswith("ok") else f"error {reply or 'no reply from GPS'}"
-            if len(words) == 3 and ((words[1] == "sky" and words[2] in ("on", "off", "weak", "worst", "urban"))
+            if len(words) == 3 and ((words[1] == "sky" and words[2] in gps_sim.SKY_MODES)
                                     or (words[1] in ("antenna", "ack") and words[2] in ("on", "off"))):
                 kind, state = words[1], words[2]
                 if self._emu_running():
@@ -1011,7 +1014,7 @@ class Controller:
                     return "error gps backup lose is unavailable"
                 gps_sim.save_backup_lost(self.gps_backup_path, True)
                 return f"ok gps backup lose (saved for next boot; {note})"
-            return "error usage: gps sky on|off|weak|worst|urban | gps antenna|ack off|on | gps backup lose | gps status"
+            return "error usage: gps sky on|off|weak|worst|urban|route | gps antenna|ack off|on | gps backup lose | gps status"
         if head in BOARD_COMMANDS:
             if not self.has_board:
                 return f"error {head} requires --board-sim"
@@ -1261,6 +1264,9 @@ def run(args, state, config, merged, elf, lock_fd=None):
                     last_route_elapsed_ms = int(info["elapsed_ms"])
                     duration_ms = int(info["duration_ms"])
                     distance_m = float(info["distance_m"])
+                    if controller.gps_state["sky"] == "route" and info["sky"] != controller.route_sky:
+                        controller.route_sky = info["sky"]
+                        push_web_state()
             except (OSError, ValueError, KeyError, TypeError):
                 pass
         else:
@@ -1450,6 +1456,9 @@ def main():
                         help="Serve throwaway mileage viewer on 127.0.0.1 (PORT 0 or omitted picks a free port)")
     parser.add_argument("--start-utc", default=None, metavar="ISO8601_Z",
                         help="Start fresh GPS world clock and PCF8563 at this UTC instant (e.g. 2025-12-31T23:45:00Z)")
+    parser.add_argument("--gps-seed", type=int, default=0, metavar="N",
+                        help="GPS noise seed. The same route and seed give the same fixes; "
+                             "another seed is the same drive with different noise (default: 0)")
     parser.add_argument("--advance-to", default=None, metavar="ISO8601_Z",
                         help="Before booting, move this board's GPS world clock and RTC forward to this UTC, "
                              "as if it had sat powered off until then (existing board only)")
@@ -1468,6 +1477,8 @@ def main():
         parser.error("--board must use 1-32 lowercase letters, digits, underscores or hyphens")
     if not math.isfinite(args.checkpoint_seconds) or args.checkpoint_seconds < 0:
         parser.error("--checkpoint-seconds must be 0 or greater")
+    if not 0 <= args.gps_seed <= gps_sim.MAX_SEED:
+        parser.error("--gps-seed must be 0 or a positive 64-bit integer")
     for define in args.define:
         if not DEFINE_PATTERN.fullmatch(define):
             parser.error(f"--define {define!r}: use NAME or NAME=NUMBER (capital letters, digits, underscores)")

@@ -1,6 +1,6 @@
 name = "garage_noisy_worst"
 description = "Driving into a garage with worst-plausible weak/noisy fixes (some passing the in-trip gate >2 mph) tests cooldown finalization, distance and phantom trips."
-route = "routes/garage_trip.route"
+route = "routes/garage_worst.route"
 board_sim = true
 timeout = 600
 forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
@@ -8,14 +8,12 @@ forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
 step = [
   { wait = 'Setup complete\. Logging trips\.' },
   { wait = 'Trip started: /trips/t\d+\.gpx' },
-  { wait = 'Parked GPS continues:', stream = "gps", timeout = 90 },
-  { do = "gps sky worst" },
+  # The route file changes the sky at the moment the car stops
+  { wait = 'GPS sky: worst at route', stream = "gps", timeout = 90 },
   { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 210 },
   { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 90 },
-  # Stay parked in worst-plausible weak sky until >= 15 min emulated total since stop
-  { wait = 'Parked GPS continues:', stream = "gps", count = 22, timeout = 240 },
-  # Restore clear sky while still parked: still no new trip
-  { do = "gps sky on" },
+  # The sky clears 16 minutes after the stop, with the car still parked: still no new trip
+  { wait = 'GPS sky: on at route', stream = "gps", timeout = 360 },
   { wait = 'Parked GPS continues:', stream = "gps", count = 3, timeout = 90 },
   # Wait for the recovery to reach the server; a fixed wait can quit before the upload
   { check = "events", within = 90, no_active = true },

@@ -38,10 +38,11 @@ GPS_API int gps_apply(Model* model, int powered, int antenna, int sky, int ack,
                       uint32_t fixMs, uint64_t monoMs, int64_t utcMs) noexcept {
     return guarded(model, [&] {
         if (ack < 0 || ack > 2) throw std::runtime_error("Invalid GPS ACK mode");
-        if (sky < 0 || sky > 4) throw std::runtime_error("Invalid GPS sky mode");
+        if (sky < 0 || sky > 5) throw std::runtime_error("Invalid GPS sky mode");
         emu::GpsSettings settings;
         settings.powered = powered; settings.antennaConnected = antenna;
         settings.skyVisible = sky != 0;
+        settings.followRouteSky = sky == 5;
         settings.skyQuality = sky == 2 ? emu::GpsSkyQuality::Weak
                             : sky == 4 ? emu::GpsSkyQuality::Urban
                             : sky == 3 ? emu::GpsSkyQuality::Worst
@@ -49,6 +50,18 @@ GPS_API int gps_apply(Model* model, int powered, int antenna, int sky, int ack,
         settings.ackMode = static_cast<emu::GpsAckMode>(ack); settings.timeToFixMs = fixMs;
         model->receiver.apply(settings, {monoMs, utcMs});
     });
+}
+GPS_API int gps_set_seed(Model* model, uint64_t seed) noexcept {
+    return guarded(model, [&] { model->receiver.setNoiseSeed(seed); });
+}
+// The reception in effect, in gps_apply()'s numbering (0..4; never 5).
+GPS_API int gps_sky_at(Model* model, int64_t utcMs) noexcept {
+    if (!model) return -1;
+    const emu::GpsSky sky = model->receiver.skyAt(utcMs);
+    if (!sky.visible) return 0;
+    return sky.quality == emu::GpsSkyQuality::Weak ? 2
+         : sky.quality == emu::GpsSkyQuality::Worst ? 3
+         : sky.quality == emu::GpsSkyQuality::Urban ? 4 : 1;
 }
 GPS_API int gps_lose_backup(Model* model) noexcept {
     return guarded(model, [&] { model->receiver.loseBackup(); });

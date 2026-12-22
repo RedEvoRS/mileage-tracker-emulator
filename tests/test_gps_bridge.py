@@ -1,11 +1,10 @@
-"""ctypes/clock checks on Windows and Linux; build a native library first."""
+"""ctypes/clock checks on Windows and Linux; builds the native library if the sources changed."""
 import importlib.util
 import os
 from pathlib import Path
 import signal
 import socket
 import struct
-import sys
 import tempfile
 import threading
 import unittest
@@ -15,8 +14,19 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("gps_sim", ROOT / "esp-emu/gps_sim.py")
 gps = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gps)
-POINTER = ROOT / "build/gps_model" / f"library-path-{sys.platform}.txt"
-LIBRARY = os.environ.get("GPS_LIBRARY") or (POINTER.read_text().strip() if POINTER.exists() else "")
+
+
+def current_library():
+    """The library for the current C++ sources: (path, "") or ("", why there is none)."""
+    if path := os.environ.get("GPS_LIBRARY"):
+        return path, "" if Path(path).is_file() else f"GPS_LIBRARY is not a file: {path}"
+    try:
+        return str(gps.build_library()), ""  # named after the sources' hash, so it only compiles after a change
+    except RuntimeError as exc:
+        return "", str(exc)
+
+
+LIBRARY, NO_LIBRARY = current_library()
 BASE = 1_800_000_000_000
 
 
@@ -72,6 +82,18 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(changed.route_start_ns, changed.utc_ns)
         self.assertEqual(changed.utc_ns, clock.utc_ns)
 
+    def test_fresh_and_changed_routes_start_on_a_whole_second(self):
+        # Fixes come on whole UTC seconds, so any other start would move them along the road (#67).
+        self.wall += 637_123_456
+        clock = self.clock()
+        self.assertEqual((clock.utc_ns, clock.route_start_ns), (BASE * 1_000_000, BASE * 1_000_000))
+        clock.tick(5_250_000_000)
+        clock.save()
+        self.route.write_text("origin 0 0\npark 2\n")
+        changed = self.clock()
+        self.assertEqual(changed.utc_ns, clock.utc_ns)
+        self.assertEqual(changed.route_start_ns, (BASE + 5000) * 1_000_000)
+
     def test_start_utc_initializes_fresh_clock_and_refuses_existing_state(self):
         target = 1_767_225_447_000_000_000  # 2025-12-31T23:57:27Z
         clock = gps.WorldClock(self.path, self.route, lambda: self.wall, start_utc_ns=target)
@@ -113,7 +135,9 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(model.settings["sky"], 3)
         gps.apply_command(model, "sky urban", (540, BASE))
         self.assertEqual(model.settings["sky"], 4)
-        self.assertEqual(model.apply.call_count, 8)
+        gps.apply_command(model, "sky route", (560, BASE))
+        self.assertEqual(model.settings["sky"], 5)
+        self.assertEqual(model.apply.call_count, 9)
         for bad in ("", "sky", "sky maybe", "power off", "ack nak", "sky on extra", "antenna weak"):
             with self.assertRaises(ValueError):
                 gps.apply_command(model, bad, (600, BASE))
@@ -179,7 +203,7 @@ class BackupStateFileTests(unittest.TestCase):
                 gps.apply_command(model, bad, (1000, BASE))
 
 
-@unittest.skipUnless(LIBRARY and Path(LIBRARY).is_file(), "Build the native GPS shared library first")
+@unittest.skipIf(NO_LIBRARY, NO_LIBRARY)
 class BridgeTests(unittest.TestCase):
     def setUp(self):
         self.model = gps.GpsModel(LIBRARY, ROOT / "routes/short_hop.route", BASE)
@@ -214,6 +238,37 @@ class BridgeTests(unittest.TestCase):
         self.assertIn(ubx(5, 1, b"\x06\x8a"), stream)
         self.assertIn(b"\xb5\x62\x0a\x38", stream)
         self.assertIn(b"\xb5\x62\x01\x07", stream)
+
+    def test_route_sky_applies_by_default_and_a_command_overrides_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sky.route"
+            path.write_text("origin 45 -93\npark 10\nsky off\npark 10\nsky weak\npark 1\n")
+            model = gps.GpsModel(LIBRARY, path, BASE)
+            self.addCleanup(model.close)
+            model.apply(0, BASE)
+            at = {ms: model.sky_now(BASE + ms) for ms in (0, 9999, 10000, 20000, 90000)}
+            self.assertEqual(at, {0: "on", 9999: "on", 10000: "off", 20000: "weak", 90000: "weak"})
+            gps.apply_command(model, "sky urban", (100, BASE + 100))
+            self.assertEqual(model.sky_now(BASE + 10000), "urban")
+            gps.apply_command(model, "sky route", (200, BASE + 200))
+            self.assertEqual(model.sky_now(BASE + 10000), "off")
+
+    def test_seed_changes_the_noise_and_nothing_else(self):
+        def stream(seed):
+            model = gps.GpsModel(LIBRARY, ROOT / "routes/short_hop.route", BASE, seed=seed)
+            self.addCleanup(model.close)
+            model.settings["sky"] = gps.SKY_MODES["worst"]
+            model.apply(0, BASE)
+            out = bytearray()
+            for ms in range(0, 20001, 25):
+                while chunk := model.to_firmware(ms, BASE + ms):
+                    out.extend(chunk)
+            return bytes(out)
+        first = stream(0)
+        self.assertEqual(first, stream(0))
+        self.assertNotEqual(first, stream(1))
+        self.assertNotEqual(first, stream(gps.MAX_SEED))
+        self.assertEqual(first.count(b"$GNRMC"), stream(1).count(b"$GNRMC"))
 
     def test_rebase_preserves_configuration_and_hot_fix(self):
         self.model.from_firmware(ubx(6, 0x8A, b"\x00\x01\x00\x00" + struct.pack("<IB", 0x20910007, 1)), 0, BASE)
@@ -295,7 +350,7 @@ class BridgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             args = Mock(world_state=Path(tmp) / "world.json", route=ROOT / "routes/quick_trip.route",
                         library=LIBRARY, host="127.0.0.1", port=1, cosim="127.0.0.1:2",
-                        connect_timeout=1, fast=True, quantum_ms=25)
+                        connect_timeout=1, fast=True, quantum_ms=25, seed=0)
             clock, uart, cosim = Mock(), Mock(), Mock()
             clock.recv_frame.side_effect = [
                 ("", gps._ld(41, b"")),
@@ -308,6 +363,22 @@ class BridgeTests(unittest.TestCase):
                 gps.serve(args)
             self.assertEqual(clock.grant.call_count, 2)
             self.assertGreater(len(uart.sendall.call_args.args[0]), 0)
+
+    def test_status_shows_the_override_before_the_emulator_connects(self):
+        models, seen, real = [], [], gps.GpsModel
+
+        def connect(*_):
+            seen.append(models[0].sky_now(BASE))
+            raise RuntimeError("not there yet")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = Mock(world_state=Path(tmp) / "world.json", route=ROOT / "routes/quick_trip.route",
+                        library=LIBRARY, cosim="127.0.0.1:2", sky="worst", seed=0)
+            with patch.object(gps, "GpsModel", side_effect=lambda *a: models.append(real(*a)) or models[0]), \
+                    patch.object(gps, "connect_with_retry", side_effect=connect), \
+                    self.assertRaisesRegex(RuntimeError, "not there yet"):
+                gps.serve(args)
+        self.assertEqual(seen, ["worst"])
 
     def test_initial_fault_flags_apply_and_control_changes_live_output(self):
         self.model.settings.update(sky=False, antenna=False, ack=2)

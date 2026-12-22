@@ -14,6 +14,7 @@ Route files are plain UTF-8 text (LF or CRLF). Blank lines and `#` comments
 | `park` | `<seconds>` | Remain stationary (speed 0, position and heading held) for `<seconds>` (> 0). |
 | `drive` | `<heading_deg> <distance> <speed_mph>` | Straight leg along compass bearing (`0` = N, `90` = E, `180` = S, `270` = W). Distance accepts bare meters or `m`, `km`, `mi` suffixes (e.g. `800m`, `1.2km`, `0.5mi`). Speed is in mph (optional `mph` suffix). |
 | `turn` | `<delta_deg> <radius_m> <speed_mph>` | Smooth circular arc from the current heading. Positive `<delta_deg>` turns clockwise (right), negative turns counter-clockwise (left). Radius is in meters (optional `m` suffix). |
+| `sky` | `<on\|off\|weak\|worst\|urban>` | GPS reception from this point of the route on, until the next `sky` line or for good. Takes no time and no distance. Before the first one, the sky is clear (`on`). To change it partway through a leg, cut the leg in two (`park 8`, `sky worst`, `park 52`); the drive stays the same. The modes are described [below](#usable-degraded-sky-and-parked-wander). |
 
 ### Speed Profile and Kinematics
 
@@ -39,6 +40,8 @@ Route files are plain UTF-8 text (LF or CRLF). Blank lines and `#` comments
   turns and brief traffic stops, ending in a 6-minute park (long enough to clear
   the firmware's 5-minute trip cooldown).
 - `routes/short_hop.route` — ~2-minute neighborhood hop (~1.1 km).
+- `routes/stop_and_go_worst.route` — two legs with a stop, and `sky` lines that
+  make reception poor from the stop until the car parks.
 
 ## Receiver Behaviour
 
@@ -120,28 +123,49 @@ stays parked indefinitely. To repeat a route, use another `--board` or
 
 `gps_sim.py` exposes `GpsModel.settings` through an optional loopback control
 socket (`--control 127.0.0.1:<port>`) accepting newline-delimited
-`sky on|off|weak|worst|urban` and `antenna|ack on|off` commands (`ok` / `error <reason>`),
+`sky on|off|weak|worst|urban|route` and `antenna|ack on|off` commands (`ok` / `error <reason>`),
 plus matching `--sky`, `--antenna` and `--ack` startup flags so settings survive
-reboots within a runner session.
+reboots within a runner session. The default, `sky route`, follows the route's
+`sky` lines. Any other mode overrides them until `sky route` hands control back.
+The bridge prints `GPS sky: <mode> at route <seconds> s` whenever the reception
+in effect changes, which scenarios can wait for on the `gps` stream.
 
-To run Python bridge tests after a runner has built a native library:
+To run the Python bridge tests:
 
 ```bash
 python3 -m unittest discover -s tests -p test_gps_bridge.py
 ```
 
-They skip native-model tests if no library is built for that operating system;
-world-clock tests still run. `GPS_LIBRARY` can select an explicit native
-library. To build one without starting ESP-EMU, run from the repository root:
+They compile the native library first if the C++ sources have changed. Without a
+C++ compiler they skip the native-model tests and say so; the world-clock tests
+still run. `GPS_LIBRARY` can select an explicit native library instead. To build
+one without starting ESP-EMU, run from the repository root:
 
 ```bash
 python3 -c "import runpy; runpy.run_path('esp-emu/gps_sim.py')['build_library']()"
 ```
 
-On Windows, set `EMU_TOOLS_PYTHON` to a Windows Python with `ziglang` for that
-command; a WSL `.so` cannot be loaded by Windows Python. The C++ model tests
+On Windows, set `EMU_TOOLS_PYTHON` to a Windows Python with `ziglang` for both
+commands; a WSL `.so` cannot be loaded by Windows Python. The C++ model tests
 remain `bash tests/run_gps_tests.sh`. In WSL, if TinyGPSPlus is installed in
 Windows Arduino's library folder, set `TINYGPS_DIR` to its WSL path first.
+
+## Repeatable noise
+
+The same route and seed give the same fixes in every run. Two things make that so:
+
+- **Noise comes from the second of the route and the seed.** It doesn't depend on
+  what the firmware asks for. Position and speed, `GSV` signal strengths and
+  `MON-RF` replies each have their own random numbers, so an extra antenna check
+  or a different `GSV` rate leaves every fix as it was. Position noise drifts
+  from one fix to the next, so after a late power-on it can take a minute or so
+  to settle on the same values.
+- **Routes start on a whole UTC second,** as fixes do, unless `--start-utc` gives
+  a fraction. Each fix then lands at the same place along the road.
+
+One seed shows only one version of a poor sky, and a firmware bug may need
+another. `--gps-seed N` (on `run.py` and `scenario.py`), `gps_seed` in a scenario
+and `--seed` on `tools/traffic_host.cpp` select a different one. The default is 0.
 
 ## Usable degraded sky and parked wander
 
@@ -152,9 +176,15 @@ start a trip under the tracker's stricter gate. The 15-minute C++ driving
 sample gives 100% in-trip passes and 0% start passes (898 fixes); these
 bounds are model choices, not measurements from a real receiver.
 
-For the existing 15-minute parked sample, in-trip-trusted positions reach
-11.78 m (`weak`) / 12.87 m (`worst`) from the true parked origin. The largest
-distance between any two trusted positions is 17.39 / 20.42 m, respectively.
-The tests measure both values so an anchor chosen from a noisy fix can be
-assessed too. This seeded sample does not bound real multipath: a sustained
-position jump or a falsely optimistic accuracy report can exceed it.
+The table shows how far positions that pass the in-trip limits wander in 15
+minutes of parking. The span is the largest distance between any two of them,
+which matters when a stop's anchor is itself a noisy fix.
+
+| Mode | From the true position: seed 0 | 200 seeds, median / largest | Span: seed 0 | 200 seeds, median / largest |
+|---|---:|---:|---:|---:|
+| `weak` | 9.5 m | 9.6 / 14.5 m | 16.9 m | 16.5 / 23.8 m |
+| `worst` | 12.4 m | 12.7 / 19.0 m | 21.6 m | 22.4 / 28.3 m |
+
+Don't take a firmware limit from a single seed. Even 200 seeds don't bound real
+multipath: a sustained position jump or a falsely optimistic accuracy report can
+go further.

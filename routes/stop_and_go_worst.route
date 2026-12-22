@@ -1,0 +1,13 @@
+# stop_and_go.route with worst reception (a noisy garage-like sky)
+# from 8 s into the stop until the car has parked. Same drive: 1,600 m (~0.994 mi).
+# Whole-degree origin only; no real coordinates.
+origin 45 -93 260
+
+park 20
+drive 0 800m 30
+park 8
+sky worst
+park 52
+drive 0 800m 30
+park 1
+sky on

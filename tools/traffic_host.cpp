@@ -5,12 +5,14 @@
 #include "test_gps.cpp"
 #undef main
 
-// Usage: traffic <route> <clear|urban|weak|worst> <out_dir> [options]
+// Usage: traffic <route> <clear|urban|weak|worst|route> <out_dir> [options]
+//   `route` takes the sky from the route file's own `sky` lines.
 //   --sky-from MS         degraded sky starts at this route time (default 90000)
 //   --sky-until MS        and ends here (default: the end of the route)
 //   --power-off-after MS  USB power goes off this long after the route ends
 //                         and the replay stops 18 s later; the firmware must
 //                         have seen VBUS go away
+//   --seed N              GPS noise seed (default 0)
 //   --epoch MS            UTC milliseconds at route time 0 (default 2025-01-01 12:00)
 // Without --power-off-after, USB stays on and the replay runs 6 min past the route.
 struct Options {
@@ -18,6 +20,7 @@ struct Options {
     int64_t skyUntil = -1;
     int64_t powerOffAfter = -1;
     int64_t epoch = 1735732800000LL;
+    int64_t seed = 0;
 };
 
 static bool parseOptions(int argc, char** argv, Options& options) {
@@ -36,6 +39,7 @@ static bool parseOptions(int argc, char** argv, Options& options) {
         else if (name == "--sky-until") options.skyUntil = value;
         else if (name == "--power-off-after") options.powerOffAfter = value;
         else if (name == "--epoch") options.epoch = value;
+        else if (name == "--seed" && value >= 0) options.seed = value;
         else return false;
     }
     return true;
@@ -49,7 +53,7 @@ int main(int argc, char** argv) {
     Options options;
     if (argc < 4 || !parseOptions(argc, argv, options)) {
         fprintf(stderr, "Usage: traffic <route> <sky> <out_dir> [--sky-from MS] [--sky-until MS] "
-                        "[--power-off-after MS] [--epoch MS]\n");
+                        "[--power-off-after MS] [--epoch MS] [--seed N]\n");
         return 2;
     }
     emu::GpsRoute route;
@@ -69,9 +73,11 @@ int main(int argc, char** argv) {
     const int64_t epoch = options.epoch;
     emu::GpsReceiver receiver;
     receiver.setRoute(&route, epoch);
-    emu::GpsSettings settings;
-    receiver.apply(settings, {0, epoch});
+    receiver.setNoiseSeed(uint64_t(options.seed));
     const std::string sky(argv[2]);
+    emu::GpsSettings settings;
+    settings.followRouteSky = sky == "route";
+    receiver.apply(settings, {0, epoch});
     unsigned resumes = 0, finalized = 0;
     double meters = 0;
     Serial.onWrite = [&](const std::string& line) {
