@@ -967,6 +967,7 @@ esp-emu/BOARD_SIM.md    Board commands, events and clock rules
 esp-emu/sh1106.py       OLED decoder used by board_sim.py
 esp-emu/oled_view.py    Watch a board's screen in a terminal
 esp-emu/gps_sim.py      GPS bridge: loads the C++ model, sends its bytes to UART1
+esp-emu/cosim_pump.py   Python side of world/cosim_pump.cpp, which reads ESP-EMU's clock messages
 esp-emu/board.json      Fixed I2C registers, used without --board-sim
 esp-emu/mkfat32.py      Makes the FAT32 SD card image
 world/                  GPS receiver model (C++), its C interface, GPS and OLED guides

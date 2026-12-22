@@ -625,10 +625,10 @@ def advance_clocks(state, target_ns, *, wall_ns=time.time_ns):
         atomic_json(board_path, board)
 
 
-def board_command(state, cosim, board_control, *, start_utc=None):
+def board_command(args, state, cosim, board_control, *, start_utc=None):
     command = [sys.executable, "-u", str(ROOT / "esp-emu/board_sim.py"),
                "--cosim", address(cosim), "--control", address(board_control),
-               "--state", str(state / "board.json")]
+               "--library", str(args.gps_library), "--state", str(state / "board.json")]
     if start_utc:
         command += ["--start-utc", start_utc]
     return command
@@ -1320,7 +1320,7 @@ def run(args, state, config, merged, elf, lock_fd=None):
             session.write("runner", f"World clock and RTC advanced to {args.advance_to}.")
         if args.board_sim:
             board_start_utc = getattr(args, "start_utc", None) if not (state / "board.json").exists() else None
-            board = session.start("board", board_command(state, cosim, board_control, start_utc=board_start_utc))
+            board = session.start("board", board_command(args, state, cosim, board_control, start_utc=board_start_utc))
         emu, gps = boot()
         push_web_state()
         poll_web_route()

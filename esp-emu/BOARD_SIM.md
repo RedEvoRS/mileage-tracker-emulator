@@ -16,6 +16,12 @@ python3 esp-emu/board_sim.py \
   --state state/<board>/board.json
 ```
 
+The runner also passes `--library` with the compiled GPS library. The board then
+leaves ESP-EMU's clock messages, about 1,000 per emulated second, to compiled
+code (see [the GPS guide](../world/GPS.md#esp-emu-bridge-and-world-clock)) and
+Python handles only I2C, resets and commands. Without it Python reads every
+message: same behaviour, more CPU.
+
 Run ESP-EMU with `--cosim-tcp 127.0.0.1:<cosim-port>` and **omit
 `--cosim-board esp-emu/board.json`**. Board registration provides these claims:
 
@@ -204,6 +210,7 @@ Run locally:
 
 ```sh
 python -m unittest discover -s tests -p test_board_sim.py -v
+python -m unittest discover -s tests -p test_cosim_pump.py -v   # Linux or macOS, library built
 python -m ruff check --select F,E9,B esp-emu/board_sim.py tests/test_board_sim.py
 ```
 
