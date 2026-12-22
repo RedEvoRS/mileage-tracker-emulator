@@ -11,7 +11,9 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "esp-emu"))
@@ -120,6 +122,21 @@ class FrameTests(PumpCase):
         self.assertEqual(self.p.wait(self.cosim, [], 1000), cosim_pump.CLOSED)
         self.assertEqual(self.p.view.sim_ns, 4 * MS)
 
+    def test_only_a_reset_rewinds_the_time(self):
+        self.emu.sendall(clock(700 * MS) + clock(600 * MS))
+        self.assertEqual(self.p.wait(self.cosim, [], 10), cosim_pump.IDLE)
+        self.assertEqual(self.p.view.sim_ns, 700 * MS)
+
+    def test_an_aborted_connection_is_an_error_not_an_orderly_close(self):
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            mine = socket.create_connection(server.getsockname())
+            other = server.accept()[0]
+        self.addCleanup(mine.close)
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        other.close()  # with linger 0 this sends a reset
+        with self.assertRaises(ConnectionResetError):
+            self.p.wait(mine, [], 1000)
+
     def test_bad_frames_are_errors(self):
         for bad, message in ((struct.pack("<I", 1) + b"x", "frame size"),
                              (struct.pack("<I", 262145), "frame size"),
@@ -134,8 +151,10 @@ class FrameTests(PumpCase):
         old = signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt))
         self.addCleanup(signal.signal, signal.SIGALRM, old)
         signal.setitimer(signal.ITIMER_REAL, 0.05)
+        started = time.monotonic()
         with self.assertRaises(KeyboardInterrupt):
             self.p.wait(self.cosim, [], 5000)
+        self.assertLess(time.monotonic() - started, 2.5)
 
 
 class GpsPumpTests(PumpCase):
@@ -175,6 +194,47 @@ class GpsPumpTests(PumpCase):
                     if expected:
                         self.assertEqual(chip.recv(65536), expected, f"at {ms} ms")
                 self.assertGreater(total, 1000)
+
+    def test_a_reset_keeps_the_receivers_time_to_fix(self):
+        plain, pumped, pump = self.model("on"), self.model("on"), self.pump()
+        (cosim, emu), (uart, chip) = self.pair(), self.pair()
+        utc, sent, total = ct.c_int64(BASE), ct.c_uint64(0), 0
+        for ms in range(1, 501):  # nothing is due yet for most of this
+            plain.to_firmware(ms, (BASE + ms * MS) // MS)
+        emu.sendall(b"".join(clock(ms * MS) for ms in range(1, 501)))
+        self.assertEqual(pump.gps(pumped.handle, cosim, uart, [], 10, None, FOREVER, utc, sent), cosim_pump.IDLE)
+        total = sent.value
+        for model in (plain, pumped):
+            model.rebase(0, utc.value // MS)
+        pump.view.sim_ns = 0
+        expected = received = b""
+        for ms in range(1, 3001):
+            while chunk := plain.to_firmware(ms, (BASE + (500 + ms) * MS) // MS):
+                expected += chunk
+            if ms % 100 == 0:
+                emu.sendall(b"".join(clock(t * MS) for t in range(ms - 99, ms + 1)))
+                pump.gps(pumped.handle, cosim, uart, [], 5, None, FOREVER, utc, sent)
+                while len(received) < sent.value:
+                    received += chip.recv(65536)
+        self.assertIn(b",A,", expected)
+        self.assertEqual(received[total:], expected)
+
+    def test_input_that_has_arrived_is_used_before_buffered_time(self):
+        model, pump = self.model("on"), self.pump()
+        (cosim, emu), (uart, chip), (mine, other) = self.pair(), self.pair(), self.pair()
+        utc, sent, grant = ct.c_int64(BASE), ct.c_uint64(0), gps.grant_frame(25 * MS)
+        emu.sendall(b"".join(clock(ms * MS) for ms in range(501, 525)) + waiting(525 * MS))
+        self.assertEqual(pump.gps(model.handle, cosim, uart, [mine], 1000, grant, BASE + MS, utc, sent), cosim_pump.DUE)
+        self.assertEqual(pump.view.sim_ns, 501 * MS)
+        before = sent.value
+        chip.sendall(MON_RF_POLL)
+        other.sendall(b"x")
+        self.assertEqual(pump.gps(model.handle, cosim, uart, [mine], 1000, grant, FOREVER, utc, sent), cosim_pump.OTHER)
+        self.assertEqual(pump.view.sim_ns, 501 * MS)
+        mine.recv(1)
+        self.assertEqual(pump.gps(model.handle, cosim, uart, [mine], 10, grant, FOREVER, utc, sent), cosim_pump.IDLE)
+        self.assertGreater(sent.value, before + 20)  # most of the reply is out before the chip runs on
+        self.assertEqual(emu.recv(65536), grant)
 
     def test_a_sky_change_on_the_route_stops_the_pump_on_time(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -257,10 +317,19 @@ class ServeTests(PumpCase):
                 with socket.create_connection(("127.0.0.1", ports[2]), timeout=5) as control:
                     control.sendall(b"status\n")
                     seen["status"] = control.recv(4096)
+                uart.setblocking(False)
+                before_ack = b""
+                with contextlib.suppress(BlockingIOError):
+                    while True:
+                        before_ack += uart.recv(1 << 20)
+                uart.settimeout(10)
+                # A time in any other frame moves the UART on too: 50 ms at 960 bytes a second.
+                cosim.sendall(frame(at(4050 * MS) + gps._ld(5, b"")))
+                seen["after_ack"] = uart.recv(4096)
                 cosim.sendall(frame(at(0) + gps._ld(9, b"")))
                 run(0, 2000)
                 uart.setblocking(False)
-                seen["uart"] = uart.recv(1 << 20)
+                seen["uart"] = before_ack + seen["after_ack"] + uart.recv(1 << 20)
 
         with tempfile.TemporaryDirectory() as tmp:
             route = Path(tmp) / "r.route"
@@ -278,21 +347,29 @@ class ServeTests(PumpCase):
         self.assertIn(b"gps-clock", seen["registration"])
         self.assertIn(b'"elapsed_ms":4000', seen["status"])
         self.assertIn(b"$GNRMC", seen["uart"])
-        self.assertEqual(world["utc_ns"] - world["route_start_ns"], 6000 * MS)
+        self.assertIn(len(seen["after_ack"]), range(47, 50))
+        self.assertEqual(world["utc_ns"] - world["route_start_ns"], 6050 * MS)
         text = output.getvalue()
         self.assertIn("Parked GPS continues: sim=3.0s,", text)  # exactly when the route ends
-        self.assertIn("GPS timeline rebased; world UTC=2025-06-01T00:00:04.000+00:00", text)
-        self.assertRegex(text, r"GPS stopped: sent=[1-9]\d+ B; world UTC=2025-06-01T00:00:06\.000\+00:00")
+        self.assertIn("GPS timeline rebased; world UTC=2025-06-01T00:00:04.050+00:00", text)
+        self.assertRegex(text, r"GPS stopped: sent=[1-9]\d+ B; world UTC=2025-06-01T00:00:06\.050\+00:00")
 
 
 class BoardTests(PumpCase):
+    def test_a_failed_registration_leaves_no_pump_behind(self):
+        sock = Mock()
+        sock.sendall.side_effect = BrokenPipeError
+        with patch.object(cosim_pump, "Pump") as pump, self.assertRaises(BrokenPipeError):
+            board_sim.Cosim(sock, Mock(), library=LIBRARY)
+        pump.assert_not_called()
+
     def test_pump_and_python_reader_leave_the_board_in_the_same_state(self):
         def request(ns, seq, address, data, count=0):
             transaction = board_sim.uint(1, 1) + board_sim.uint(2, address) + board_sim.blob(3, data) + board_sim.uint(4, count)
             return frame(at(ns) + board_sim.blob(7, board_sim.uint(1, seq) + board_sim.blob(2, transaction)))
 
         ack = frame(at(800 * MS) + board_sim.blob(5, board_sim.uint(1, 1) + board_sim.uint(5, 1)))
-        stream = [clock(700 * MS), ack, *(clock(t * MS) for t in range(801, 2900)),
+        stream = [clock(700 * MS), clock(600 * MS), ack, *(clock(t * MS) for t in range(801, 2900)),
                   request(2900 * MS, 1, 0x34, b"\x95\x1c"), request(2901 * MS, 2, 0x51, b"\x02", 7),
                   clock(3000 * MS), frame(at(0) + board_sim.blob(9, b"")), clock(0), clock(1500 * MS),
                   request(1501 * MS, 3, 0x34, b"\x95", 1), clock(1600 * MS)]

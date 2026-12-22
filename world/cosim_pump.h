@@ -38,8 +38,9 @@ public:
     size_t bodySize() const { return bodySize_; }
 
 private:
-    enum class Kind { None, Clock, Waiting, Message };
-    Kind next();
+    enum class Kind { Clock, Waiting, Message };
+    size_t frameSize() const;
+    Kind next();  // only when frameSize() isn't 0
     bool fill(int fd);
 
     std::vector<uint8_t> buffer_;

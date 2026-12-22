@@ -28,6 +28,7 @@ class Pump:
             ("cosim_create", [], ct.c_void_p),
             ("cosim_destroy", [ct.c_void_p], None),
             ("cosim_error", [ct.c_void_p], ct.c_char_p),
+            ("cosim_errno", [ct.c_void_p], ct.c_int),
             ("cosim_wait", [ct.c_void_p, *waiting, view], ct.c_int),
             ("gps_pump", [ct.c_void_p, ct.c_void_p, ct.c_int, *waiting, ct.c_char_p, ct.c_size_t, ct.c_int64,
                           view, ct.POINTER(ct.c_int64), ct.POINTER(ct.c_uint64)], ct.c_int),
@@ -46,7 +47,8 @@ class Pump:
 
     def _checked(self, stop):
         if stop < 0:
-            raise RuntimeError(self.lib.cosim_error(self.handle).decode("utf-8", errors="replace"))
+            text, number = self.lib.cosim_error(self.handle).decode("utf-8", errors="replace"), self.lib.cosim_errno(self.handle)
+            raise OSError(number, text) if number else RuntimeError(text)
         return stop
 
     def wait(self, cosim, others, limit_ms):

@@ -431,13 +431,13 @@ def registration(hold_clock):
 class Cosim:
     def __init__(self, sock, board, quantum_ns=0, library=None):
         self.sock, self.board, self.quantum_ns = sock, board, quantum_ns
-        self.pump = cosim_pump.Pump(library) if library else None
         self.buffer = bytearray()
         self.accepted = False
         self.irq_level = None
         self.boot_level = None
         self.en_held = False
         self.send(registration(bool(quantum_ns)))
+        self.pump = cosim_pump.Pump(library) if library else None
 
     def send(self, payload):
         self.sock.sendall(struct.pack("<I", len(payload)) + payload)

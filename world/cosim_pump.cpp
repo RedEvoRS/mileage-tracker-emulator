@@ -6,8 +6,8 @@
 #include <cstring>
 #include <poll.h>
 #include <stdexcept>
-#include <string>
 #include <sys/socket.h>
+#include <system_error>
 
 namespace emu {
 namespace {
@@ -17,7 +17,7 @@ constexpr char kClockTopic[] = "SIM/CLOCK";
 constexpr size_t kClockTopicSize = sizeof(kClockTopic) - 1;
 
 [[noreturn]] void fail(const char* what) {
-    throw std::runtime_error(std::string(what) + ": " + std::strerror(errno));
+    throw std::system_error(errno, std::generic_category(), what);  // the caller gets the errno
 }
 
 // Reads field 1 (sim_time_ns), which comes first and is left out when it is zero.
@@ -36,13 +36,19 @@ const uint8_t* readTime(const uint8_t* at, const uint8_t* end, uint64_t& ns) {
 
 }  // namespace
 
-CosimPump::Kind CosimPump::next() {
+// Size of the buffered frame, or 0 if not all of it is here yet.
+size_t CosimPump::frameSize() const {
     const size_t have = end_ - begin_;
-    if (have < 4) return Kind::None;
+    if (have < 4) return 0;
     const uint8_t* head = buffer_.data() + begin_;
     const size_t size = head[0] | size_t(head[1]) << 8 | size_t(head[2]) << 16 | size_t(head[3]) << 24;
     if (size < 2 || size > kMaxFrame) throw std::runtime_error("invalid co-simulation frame size");
-    if (have < 4 + size) return Kind::None;
+    return have < 4 + size ? 0 : size;
+}
+
+CosimPump::Kind CosimPump::next() {
+    const size_t size = frameSize();
+    const uint8_t* head = buffer_.data() + begin_;
     body_ = begin_ + 4;
     bodySize_ = size;
     begin_ += 4 + size;
@@ -72,7 +78,6 @@ bool CosimPump::fill(int fd) {
     const ssize_t got = recv(fd, buffer_.data() + end_, buffer_.size() - end_, MSG_DONTWAIT);
     if (got == 0) return false;
     if (got > 0) end_ += size_t(got);
-    else if (errno == ECONNRESET) return false;
     else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) fail("co-simulation read");
     return true;
 }
@@ -83,23 +88,29 @@ PumpStop CosimPump::run(int cosim, int uart, const int* others, size_t otherCoun
     const auto deadline = Clock::now() + std::chrono::milliseconds(limitMs);
     std::vector<pollfd> watched{{cosim, POLLIN, 0}, {-1, POLLIN, 0}};  // poll() skips a negative fd
     for (size_t i = 0; i < otherCount; ++i) watched.push_back({others[i], POLLIN, 0});
-    for (bool looked = false;; looked = true) {
-        for (Kind kind; (kind = next()) != Kind::None;) {
-            if (kind == Kind::Message) return PumpStop::Frame;
-            if (const PumpStop stop = onTime(kind == Kind::Waiting); stop != PumpStop::Idle) return stop;
-        }
+    for (bool looked = false;;) {
+        const bool buffered = frameSize() != 0;
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-        if (looked && left <= 0) return PumpStop::Idle;
+        if (!buffered && looked && left <= 0) return PumpStop::Idle;
+        // Look at the other sockets before every frame, even one that is already here: a command
+        // or UART byte that has arrived applies before the time that follows it.
+        watched[0].fd = buffered ? -1 : cosim;
         watched[1].fd = uartReady_ ? -1 : uart;
-        if (poll(watched.data(), nfds_t(watched.size()), int(std::max<long long>(left, 0))) < 0) {
+        if (poll(watched.data(), nfds_t(watched.size()), buffered ? 0 : int(std::max<long long>(left, 0))) < 0) {
             if (errno == EINTR) return PumpStop::Idle;
             fail("co-simulation wait");
         }
         if (watched[1].revents) uartReady_ = true;
-        // The caller's sockets go first, so a command applies before the time that follows it.
         if (std::any_of(watched.begin() + 2, watched.end(), [](const pollfd& p) { return p.revents != 0; }))
             return PumpStop::Other;
-        if (watched[0].revents && !fill(cosim)) return PumpStop::Closed;
+        if (!buffered) {
+            if (watched[0].revents && !fill(cosim)) return PumpStop::Closed;
+            looked = true;
+            continue;
+        }
+        const Kind kind = next();
+        if (kind == Kind::Message) return PumpStop::Frame;
+        if (const PumpStop stop = onTime(kind == Kind::Waiting); stop != PumpStop::Idle) return stop;
     }
 }
 

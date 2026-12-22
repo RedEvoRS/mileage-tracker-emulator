@@ -446,6 +446,8 @@ def serve(args):
                     if world.tick(int(message.get(1, 0)), reset=9 in message):
                         model.rebase(*world.now())
                         print(f"GPS timeline rebased; world UTC={utc_text(world.utc_ns)}", flush=True)
+                    if not exchange_uart(uart, model, world.now(), sent):
+                        break
                     if 41 in message and grant:
                         cosim.sendall(grant)
             route_ms = (world.utc_ns - world.route_start_ns) // 1_000_000
@@ -463,6 +465,18 @@ def serve(args):
         shutdown(world, model, (uart, cosim, listener, *list(peers)), sent.value)
         if pump:
             pump.close()
+
+
+def exchange_uart(uart, model, now, sent):
+    """What the pump does at every timestamp, for one that came in a frame of its own. False if closed."""
+    while select.select([uart], [], [], 0)[0]:
+        if not (incoming := uart.recv(4096)):
+            return False
+        model.from_firmware(incoming, *now)
+    while outgoing := model.to_firmware(*now):
+        uart.sendall(outgoing)
+        sent.value += len(outgoing)
+    return True
 
 
 def run_pump(pump, model, world, cosim, uart, others, grant, report_ns, sent):
