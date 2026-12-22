@@ -931,21 +931,23 @@ class FakeRunnerEngineTests(unittest.TestCase):
     def test_a_failed_start_is_stopped_before_its_build_slot_is_free(self):
         order = []
 
-        class Driver:
+        class Driver(scenario.RunnerDriver):
             def start(self): order.append("start")
             def wait_ready(self, *_args): raise scenario.StepFailure("startup", "ready")
             def stop(self): order.append("stopped")
 
         @contextmanager
         def slot():
+            time.sleep(0.5)  # another build
             try:
                 yield
             finally:
                 order.append("slot free")
 
-        with self.assertRaises(scenario.StepFailure):
-            scenario.launch(Driver(), slot, 1)
-        self.assertEqual(order, ["start", "stopped", "slot free"])
+        sc = self.write_sc("late", 'name="late"\ndescription="d"\n[[step]]\nsleep=1\n')
+        result = scenario.run_scenario(sc, root=self.root, driver_factory=Driver, slot=slot)
+        self.assertEqual(order[:3], ["start", "stopped", "slot free"])
+        self.assertLess(result.elapsed, 0.4)  # the wait for the slot isn't part of this scenario's time
 
     def test_no_build_starts_after_an_interrupt(self):
         slots, interrupted = threading.Semaphore(1), threading.Event()
