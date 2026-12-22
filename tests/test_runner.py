@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SPEC = importlib.util.spec_from_file_location("emu_runner", Path(__file__).resolve().parents[1] / "esp-emu/run.py")
 runner = importlib.util.module_from_spec(SPEC)
@@ -230,6 +230,31 @@ class RunnerTests(unittest.TestCase):
             for text in ("to stdout", "to stderr"):
                 self.assertIn(text, saved)
                 self.assertIn(text, out.getvalue())
+
+    @unittest.skipIf(os.name == "nt", "process groups are POSIX only")
+    def test_stopping_a_build_stops_the_compilers_too(self):
+        script = ("import subprocess, sys, time\n"
+                  "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                  "print(child.pid, flush=True)\ntime.sleep(60)\n")
+        pids = []
+
+        def interrupt(text):
+            pids.append(int(text))
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as tmp, patch("sys.stdout", Mock(write=interrupt)):
+            with self.assertRaises(KeyboardInterrupt):
+                runner.run_logged([sys.executable, "-c", script], Path(tmp) / "compile.log")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                state = Path(f"/proc/{pids[0]}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except OSError:
+                return
+            if state == "Z":  # dead, waiting for init to collect it
+                return
+            time.sleep(0.05)
+        self.fail("the compiler outlived its runner")
 
     def test_cli_query_failure_reports_cli_output(self):
         error = runner.subprocess.CalledProcessError(1, ["arduino-cli", "core", "list"],
