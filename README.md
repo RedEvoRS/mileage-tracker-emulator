@@ -95,6 +95,7 @@ BASE=https://github.com/espressif/esp-emulator/releases/download/v$V
 curl -fLO "$BASE/$NAME.tar.gz" && curl -fLO "$BASE/SHA256SUMS"
 grep "$NAME.tar.gz" SHA256SUMS | sha256sum -c - && tar -xzf "$NAME.tar.gz"
 "$NAME/esp-emu" --version
+cd -   # back to this repo for the next steps
 ```
 
 Install the pinned Arduino core and libraries using
