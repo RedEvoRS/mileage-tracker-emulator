@@ -52,7 +52,10 @@ on the initial fresh boot), `display_tz` (optional IANA timezone name passed
 to `run.py --display-tz`), `gps_seed` (`0`; GPS noise seed, passed to `run.py --gps-seed`
 on every boot. The command line's `--gps-seed` wins), and `gps_fix_seconds` (seconds of
 open sky before the first fix after every power-on, passed to `run.py --gps-fix-seconds`;
-default 2, or 33 after `gps backup lose`). For poor reception, put `sky` lines in
+default 2, or 33 after `gps backup lose`), `sd_free_kib` (leave only this many KiB
+free on the new card, passed to `run.py --sd-free-kib`) and `gdb_wifi` (`false`; `wifi off`
+and `wifi on` take effect at once, as with `run.py --gdb-wifi`, instead of at the next
+ESP-EMU start). For poor reception, put `sky` lines in
 the route file ([world/GPS.md](../world/GPS.md)) and wait for `GPS sky: <mode> at route` on the
 `gps` stream. A typed `gps sky` command lands at a slightly different point of the drive each
 run. Because the ingest server rejects GPX timestamps more
@@ -97,6 +100,8 @@ sets exactly one action:
     check-in, so a record an earlier boot left behind can't satisfy them; the
     check keeps failing until that boot has checked in. `active`, `no_active` and
     the condition half of `cleared`/`absent` always come from the newest check-in.
+    `min_counters = { 5001 = 1 }` checks the event counters in the newest check-in, for
+    codes the firmware only counts and never sends as events.
   - `trips`: stored GPX+JSON pairs (`count`, `min_count`, `min_distance_miles`,
     `max_distance_miles`, `min_total_distance_miles`, `max_gpx_bytes`,
     `month_folders` matching the exact sorted list of ingest `YYYY-MM` folder names,
@@ -175,6 +180,13 @@ step = [
 | `card_pulled` | `routes/card_pulled.route` | `sd out` mid-trip fails write (`E4006`), marks SD unavailable (`E4001` active), and switches the next trip to LittleFS + upload. |
 | `server_down` | `routes/quick_trip.route` | `server down` at trip end gives `HTTP -1` (`E5003`) with trip kept queued; `server up` uploads (HTTP 200), deletes SD copy, clears `E5003`. |
 | `wrong_token` | `routes/quick_trip.route` | `server token wrong` gives `HTTP 401` (`E5004`) with trip kept; `server token right` uploads (HTTP 200), deletes SD copy, clears `E5004`. |
+| `server_error` | `routes/quick_trip.route` | `server error on` gives `HTTP 503` (`E5008`) with the trip kept; normal replies upload it, delete the SD copy and clear `E5008`. |
+| `wifi_missing` | `routes/quick_trip.route` | No home WiFi for a whole boot: the trip stays queued and nothing is sent. It uploads at the next boot with WiFi. |
+| `wifi_missing_same_boot` (`slow = true`) | `routes/quick_trip.route` | WiFi goes and comes back while the firmware runs (`gdb_wifi`). The trip uploads in the same boot and the missed scans are counted (`E5001`). Marked slow only to keep it out of `--all`: it makes ESP-EMU open a debugger port on every network interface. |
+| `storage_full` | `routes/town_drive.route` | A card with 84 KiB free raises `E4004`, then `E4005`. The trip ends while it can still be closed, uploads and frees the space, so a second trip records the rest of the drive. |
+| `battery_critical` | `routes/town_drive.route` | Battery at 9%, then 4% with USB off (`E2002`, `E2003`): the open trip is closed and the board shuts down cleanly (`E2009`). The trip uploads after USB returns. |
+| `battery_false_low` | `routes/short_hop.route` | The gauge reads 1% at a healthy 4.07 V while USB is on (tracker #920). `E2002` and `E2003` raise and clear, the board stays on, and the drive is recorded in full. |
+| `antenna_unplugged` | `routes/parked.route` | `gps antenna off` raises `E3009` after two minutes; `gps antenna on` clears it. |
 | `no_navpvt` | `routes/no_navpvt.route` | `gps ack off` + `power cut` times out config (`E3004`), falls back to RMC speed after 10 s, and records/uploads a sane trip. |
 | `usb_unplugged_trip_open` | `routes/usb_unplug.route` | With `--board-sim`, `usb off` mid-trip confirms 10 s loss, finalizes trip, uploads while awake, powers off after 10 min idle (`E2009`, OLED blank), then wakes on `usb on` (`power-off source 0x02`). |
 | `startup_hang` | `routes/quick_trip.route` | Bench build with `WATCHDOG_BENCH_STARTUP_HANG`: two 120 s startup watchdog resets in the card mount, then a boot that skips the card and records to internal flash. A `reset` keeps the skip. A restart on normal firmware (cold power-on) brings the card back, and the server has `E1003` and `E4001`. |

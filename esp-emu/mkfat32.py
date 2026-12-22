@@ -6,6 +6,7 @@ compatible with ESP-IDF FatFs and Stage 4's read-only FAT32 boot check.
 """
 
 import argparse
+from array import array
 import struct
 import sys
 
@@ -14,8 +15,11 @@ EOC = 0x0FFFFFF8
 
 
 def create_fat32(path: str, size_mib: int = 64, spc: int = 0, *, reserved: int = 32,
-                 fat_sectors: int = 0) -> None:
-    """reserved/fat_sectors can copy a real card's layout; 0 sizes the FAT to fit."""
+                 fat_sectors: int = 0, free_kib: int | None = None) -> None:
+    """reserved/fat_sectors can copy a real card's layout; 0 sizes the FAT to fit.
+
+    `free_kib` leaves only that much of the card free: one file, FILLER.BIN, takes the rest.
+    """
     if size_mib < 36:
         raise ValueError("FAT32 requires at least 36 MiB (>65525 clusters)")
     total_sectors = (size_mib * 1024 * 1024) // SECTOR
@@ -48,6 +52,12 @@ def create_fat32(path: str, size_mib: int = 64, spc: int = 0, *, reserved: int =
     if clusters <= 0xFFF5 or clusters > 0x0FFFFFF5:
         raise ValueError(f"Cluster count {clusters} out of FAT32 range for {size_mib} MiB (spc={spc})")
 
+    filler = 0  # clusters, from cluster 3 on; the root directory has cluster 2
+    if free_kib is not None:
+        filler = clusters - 1 - free_kib * 1024 // (spc * SECTOR)
+        if free_kib < 0 or filler < 1 or filler * spc * SECTOR >= 1 << 32:
+            raise ValueError(f"free_kib={free_kib} doesn't fit a {size_mib} MiB card")
+
     boot = bytearray(SECTOR)
     boot[0:3] = b"\xEB\x58\x90"
     boot[3:11] = b"MSDOS5.0"
@@ -79,12 +89,17 @@ def create_fat32(path: str, size_mib: int = 64, spc: int = 0, *, reserved: int =
     fsinfo = bytearray(SECTOR)
     struct.pack_into("<I", fsinfo, 0, 0x41615252)
     struct.pack_into("<I", fsinfo, 484, 0x61417272)
-    struct.pack_into("<I", fsinfo, 488, clusters - 1)
-    struct.pack_into("<I", fsinfo, 492, 3)
+    struct.pack_into("<I", fsinfo, 488, clusters - 1 - filler)
+    struct.pack_into("<I", fsinfo, 492, 3 + filler)
     fsinfo[508:512] = b"\x00\x00\x55\xAA"
 
-    fat0 = bytearray(SECTOR)
-    struct.pack_into("<III", fat0, 0, 0x0FFFFFF8, 0x0FFFFFFF, 0x0FFFFFFF)
+    entries = array("I", (0x0FFFFFF8, 0x0FFFFFFF, 0x0FFFFFFF))
+    if filler:  # each entry names the next cluster of the file, and the last one ends it
+        entries.extend(range(4, 3 + filler))
+        entries.append(0x0FFFFFFF)
+    if sys.byteorder == "big":
+        entries.byteswap()
+    fat0 = entries.tobytes()
 
     with open(path, "wb") as f:
         f.truncate(total_sectors * SECTOR)
@@ -99,6 +114,13 @@ def create_fat32(path: str, size_mib: int = 64, spc: int = 0, *, reserved: int =
         for fat_idx in range(num_fats):
             f.seek((reserved + fat_idx * fat_sectors) * SECTOR)
             f.write(fat0)
+        if filler:
+            entry = bytearray(32)
+            entry[0:11], entry[11] = b"FILLER  BIN", 0x20
+            # Written 1980-01-01, first cluster 3, and the size
+            struct.pack_into("<HHI", entry, 24, 0x21, 3, filler * spc * SECTOR)
+            f.seek((reserved + num_fats * fat_sectors) * SECTOR)
+            f.write(entry)
 
     print(f"Created FAT32 image {path}: {size_mib} MiB, {clusters} clusters x {spc * SECTOR} B")
 
@@ -204,6 +226,7 @@ def main() -> int:
     c.add_argument("image", help="Output image path")
     c.add_argument("--size-mib", type=int, default=64, help="Image size in MiB (default: 64)")
     c.add_argument("--spc", type=int, default=0, help="Sectors per cluster (0 = auto)")
+    c.add_argument("--free-kib", type=int, default=None, help="Fill the card, leaving only this much free")
 
     ls = sub.add_parser("ls", help="List files in a FAT32 image")
     ls.add_argument("image", help="FAT32 image path")
@@ -214,7 +237,7 @@ def main() -> int:
 
     args = ap.parse_args()
     if args.cmd == "create":
-        create_fat32(args.image, args.size_mib, args.spc)
+        create_fat32(args.image, args.size_mib, args.spc, free_kib=args.free_kib)
         return 0
     reader = Fat32Reader(args.image)
     try:

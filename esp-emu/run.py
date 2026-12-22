@@ -1319,8 +1319,8 @@ def run(args, state, config, merged, elf, lock_fd=None):
             session.write("runner", recovery_note)
         install_firmware(merged, flash)
         if not sd.exists():
-            subprocess.run([sys.executable, str(ROOT / "esp-emu/mkfat32.py"), "create",
-                            str(sd), "--size-mib", "256"], check=True)
+            subprocess.run([sys.executable, str(ROOT / "esp-emu/mkfat32.py"), "create", str(sd), "--size-mib", "256",
+                            *(["--free-kib", str(args.sd_free_kib)] if args.sd_free_kib is not None else [])], check=True)
         data.mkdir(exist_ok=True)
         previous = set(data.rglob("*.gpx")) if args.until_upload else set()
         start = time.monotonic()
@@ -1458,6 +1458,8 @@ def main():
     parser.add_argument("--tools-python", type=Path, default=os.environ.get("EMU_TOOLS_PYTHON"),
                         help="Python venv with ziglang when no system C++ compiler is installed")
     parser.add_argument("--board-sim", action="store_true", help="Use board_sim.py instead of fixed board.json")
+    parser.add_argument("--sd-free-kib", type=int, default=None, metavar="N",
+                        help="Make a new board's microSD card nearly full, with only N KiB free")
     parser.add_argument("--no-sd", action="store_true", help="Start with no microSD card inserted (internal flash only)")
     parser.add_argument("--gdb-wifi", action="store_true",
                         help="Enable immediate same-boot wifi off/on via ESP-EMU --gdb "
@@ -1505,6 +1507,8 @@ def main():
         parser.error("--gps-seed must be 0 or a positive 64-bit integer")
     if args.gps_fix_seconds is not None and not 0 <= args.gps_fix_seconds <= gps_sim.MAX_FIX_SECONDS:
         parser.error(f"--gps-fix-seconds must be 0 to {gps_sim.MAX_FIX_SECONDS}")
+    if args.sd_free_kib is not None and not 0 <= args.sd_free_kib <= 200 * 1024:
+        parser.error("--sd-free-kib must be 0 to 204800")
     for define in args.define:
         if not DEFINE_PATTERN.fullmatch(define):
             parser.error(f"--define {define!r}: use NAME or NAME=NUMBER (capital letters, digits, underscores)")

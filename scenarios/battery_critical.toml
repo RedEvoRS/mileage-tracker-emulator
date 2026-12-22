@@ -1,0 +1,34 @@
+name = "battery_critical"
+description = "Low then critical battery (E2002, E2003): with USB off, a critical battery closes the open trip and shuts down cleanly; the trip uploads after USB returns."
+route = "routes/town_drive.route"
+board_sim = true
+timeout = 360
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+# The PMU's default warning levels are 10% (low) and 5% (critical).
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { do = "battery-mv 3500" },
+  { do = "battery 9" },
+  { check = "events", within = 90, raised = [2002], active = [2002], absent = [2003] },
+  { do = "battery-mv 3300" },
+  { do = "usb off" },
+  { do = "battery 4" },
+  { wait = 'Preparing PMU power-off \(battery critical / idle\)\.', timeout = 30 },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 30 },
+  { wait = 'PMU power-off: storage closed; checking VBUS before shutdown\.', timeout = 30 },
+  { wait = '"event":\s*"power_off"', stream = "board" },
+  # The critical battery ended the trip, not the 10 s wait after USB goes off
+  { check = "forbid", patterns = ['VBUS off for 10 s'] },
+  { do = "battery 60" },
+  { do = "battery-mv 3850" },
+  { do = "usb on" },
+  { wait = 'PMU power-on source 0x[0-9A-Fa-f]+, power-off source 0x02\.' },
+  { wait = 'Upload /trips/t0*1\.gpx .* -> HTTP 200 \(deleted\)', timeout = 120 },
+  { check = "events", within = 120, no_active = true },
+  { do = "quit" },
+  # The next boot reports both conditions as clear in its check-in, without a "clear" event.
+  { check = "events", raised = [2002, 2003], no_active = true, match = [{ code = 2003, transition = "raise", context = { battery_mv = 3300 } }, { code = 2009, context = { reason = "battery_critical" } }] },
+  { check = "trips", min_count = 1 },
+]

@@ -1,0 +1,24 @@
+name = "battery_false_low"
+description = "The gauge reads 1% at a healthy 4.07 V while USB is on, as a real board once reported: E2002 and E2003 raise and clear, and the drive is recorded in full."
+route = "routes/short_hop.route"
+board_sim = true
+timeout = 360
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+# tracker #920. The PMU's critical-battery warning asks for a shutdown, which must not happen on USB.
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { do = "battery-mv 4074" },
+  { do = "battery 1" },
+  { wait = 'VBUS present -- staying awake instead of powering off\.' },
+  { check = "events", within = 90, raised = [2002, 2003], active = [2002, 2003], match = [{ code = 2003, transition = "raise", context = { battery_mv = 4074 } }] },
+  { do = "battery 97" },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 240 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 90 },
+  { check = "events", within = 90, cleared = [2002, 2003], no_active = true },
+  { do = "quit" },
+  { check = "forbid", patterns = ['Preparing PMU power-off'] },
+  { check = "trips", count = 1, min_distance_miles = 0.63, max_distance_miles = 0.69, max_point_gap_seconds = 3 },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]

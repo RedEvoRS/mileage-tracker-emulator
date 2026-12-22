@@ -1,0 +1,21 @@
+name = "server_error"
+description = "A server that answers 503 (E5008) keeps the trip queued; normal replies upload and delete it."
+route = "routes/quick_trip.route"
+timeout = 240
+forbid_serial = ["Guru Meditation", "Backtrace:"]
+
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { wait = 'Parked GPS continues: sim=90\.0s', stream = "gps" },
+  { do = "server error on" },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 120 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 503 \(will retry\)' },
+  { check = "trips", count = 0 },
+  { do = "server error off" },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 90 },
+  { check = "events", within = 90, snapshot_accepted = true, raised = [5008], cleared = [5008], no_active = true },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.1 },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]

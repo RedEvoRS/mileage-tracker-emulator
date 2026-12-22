@@ -1,0 +1,23 @@
+name = "storage_full"
+description = "A nearly full microSD card raises E4004, then E4005: the trip ends while it can still be closed, uploads, and frees the space again."
+route = "routes/town_drive.route"
+board_sim = true
+sd_free_kib = 84
+timeout = 480
+forbid_serial = ["Guru Meditation", "Backtrace:"]
+
+# The firmware starts no trip below 64 KiB free and ends an open one below 24 KiB.
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Trip started: /trips/t0*1\.gpx' },
+  { wait = 'ERROR: trip storage nearly full \(\d+ bytes free\) -- ending trip\.', timeout = 240 },
+  { wait = 'Trip finalized: /trips/t0*1\.gpx' },
+  { wait = 'Upload /trips/t0*1\.gpx .* -> HTTP 200 \(deleted\)', timeout = 90 },
+  # With the first trip gone from the card there is room again, so the rest of the drive is recorded
+  { wait = 'Trip started: /trips/t0*2\.gpx', timeout = 90 },
+  { wait = 'Upload /trips/t0*2\.gpx .* -> HTTP 200 \(deleted\)', timeout = 240 },
+  { check = "events", within = 60, raised = [4004, 4005], cleared = [4005], match = [{ code = 4004, transition = "clear" }, { code = 4005, transition = "raise", context = { backend = "sd" } }] },
+  { do = "quit" },
+  { check = "trips", count = 2, min_total_distance_miles = 3.8 },
+  { check = "sd", present = ["/FILLER.BIN"], absent = ["/trips/*.gpx"] },
+]
