@@ -194,6 +194,7 @@ class GroupTests(unittest.TestCase):
     def main(self, *options, stop=None, during=None):
         """The status and output of a run without boards, with `stop` left over or made `during` the run."""
         def run(*_args, **_kwargs):
+            self.folder_made = (root / "work/year/faults").is_dir()
             if during:
                 (root / during).parent.mkdir(parents=True, exist_ok=True)
                 (root / during).touch()
@@ -202,7 +203,7 @@ class GroupTests(unittest.TestCase):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(fault_year, "ROOT", Path(temp)), \
                 mock.patch.object(year_sim, "delete_board") as self.delete, \
-                mock.patch.object(fault_year, "FaultRunner") as self.runner, \
+                mock.patch.object(fault_year, "FaultRunner", side_effect=run) as self.runner, \
                 mock.patch.object(fault_year.subprocess, "Popen", side_effect=run) as self.popen, \
                 contextlib.redirect_stdout(out):
             self.popen.return_value.wait.return_value = 0
@@ -231,7 +232,18 @@ class GroupTests(unittest.TestCase):
 
     def test_one_group_watches_the_shared_stop_file(self):
         self.main("--group", "idle")
+        self.assertTrue(self.folder_made)  # or the file couldn't be made there
         self.assertEqual(Path(self.runner.call_args.args[0].stop_file).parts[-4:], ("work", "year", "faults", "stop"))
+
+    def test_the_stop_message_never_suggests_deleting_the_results(self):
+        for fresh, advice in ((True, "run again without --fresh to continue"), (False, "run again to continue")):
+            with tempfile.TemporaryDirectory() as temp, mock.patch.object(year_sim, "ROOT", Path(temp)), \
+                    mock.patch.object(year_sim, "write_summary"), contextlib.redirect_stdout(io.StringIO()) as out:
+                stop = Path(temp) / "stop"
+                stop.touch()
+                fault_year.FaultRunner(Namespace(board="b", end=None, fresh=fresh, stop_file=str(stop))).run(
+                    [fault_year.plan_day("2026-07-08T08:00", [drive(10)], TZ)])
+            self.assertIn(advice, out.getvalue())
 
     def test_a_group_started_with_others_stops_quietly(self):
         """A stop file made during the staggered start is a stop, not one left over from before."""
@@ -360,16 +372,33 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("PROBLEM 2026-04-07: skipped, already past", text)
         self.assertIn("PROBLEM 2026-04-08: not driven yet", text)
 
-    def test_a_damaged_line_ends_with_status_2(self):
-        self.full(0), self.full(1)
-        self.review()
-        path = self.work / "days.jsonl"
-        path.write_text('{"date":\n' + path.read_text())
+    def assert_unreadable(self, message):
         errors = io.StringIO()
         with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(errors):
             self.report("--group", "idle")
         self.assertEqual(raised.exception.code, 2)
-        self.assertIn("days.jsonl line 1 is damaged", errors.getvalue())
+        self.assertIn(message, errors.getvalue())
+
+    def test_results_that_cant_be_read_end_with_status_2(self):
+        name = self.full(0)
+        self.full(1)
+        self.review()
+        days, trip = self.work / "days.jsonl", self.data / f"{name}.json"
+        events = self.root / "state/faults-idle/data/diagnostics/events.db"
+        events.parent.mkdir()
+        good = days.read_text(), trip.read_text()
+
+        days.write_text('{"date":\n' + good[0])
+        self.assert_unreadable("days.jsonl line 1 is damaged")
+        days.write_text(good[0])
+
+        trip.write_text(json.dumps(json.loads(good[1]) | {"end_time": None}))
+        self.assert_unreadable(f"trip {name}.json has no start or end time")
+        trip.write_text(good[1])
+
+        self.assertEqual(self.report("--group", "idle")[0], 0)
+        events.write_bytes(b"not a database")
+        self.assert_unreadable("file is not a database")
 
     def test_the_report_ends_with_status_1_when_a_drive_is_flagged(self):
         self.full(0)

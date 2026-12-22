@@ -465,7 +465,6 @@ def stop_files(board, names):
 def run_groups(args, names):
     """Run each group in its own process and wait for them all."""
     logs = ROOT / "work/year" / args.board
-    logs.mkdir(parents=True, exist_ok=True)
     options = ["--board", args.board, "--display-tz", args.display_tz, "--origin", args.origin,
                "--build-timeout", str(args.build_timeout), "--stop-file", args.stop_file]
     for flag, value in (("--tracker-dir", args.tracker_dir), ("--server-python", args.server_python)):
@@ -533,6 +532,7 @@ def main(argv=None):
         for stop in [shared] if args.fresh else [shared, *own]:  # --fresh deletes the groups' own folders
             if stop.exists():
                 raise SystemExit(f"{stop} is still there from an earlier stop; remove it and run the command again")
+        shared.parent.mkdir(parents=True, exist_ok=True)  # so the file can be made there
         args.stop_file = str(shared)
     if len(names) == 1:
         return run_group(args, names[0], tz)
