@@ -1,4 +1,5 @@
 // Narrow, exception-contained C ABI for the Python UART/co-simulation bridge.
+#include "cosim_pump.h"
 #include "gps_receiver.h"
 #include <cstdio>
 #include <exception>
@@ -83,3 +84,80 @@ GPS_API int gps_to_firmware(Model* model, uint8_t* data, size_t size,
 GPS_API uint64_t gps_next_byte_ms(Model* model) noexcept { return model->receiver.nextByteMonoMs(); }
 GPS_API uint64_t gps_duration_ms(Model* model) noexcept { return model->route.durationMs(); }
 GPS_API double gps_distance_m(Model* model) noexcept { return model->route.distanceM(); }
+
+#ifndef _WIN32
+#include <algorithm>
+#include <cerrno>
+#include <sys/socket.h>
+#include <system_error>
+
+// Both pumps return an emu::PumpStop. `body` and `bodySize` describe the frame when it is Frame.
+struct PumpView { uint64_t simNs; const uint8_t* body; size_t bodySize; };
+struct Pump { emu::CosimPump pump; std::string error; int errorNumber = 0; };
+namespace {
+template <class F> int pumped(Pump* pump, PumpView* view, F call) noexcept {
+    try {
+        const emu::PumpStop stop = call();
+        view->body = pump->pump.body();
+        view->bodySize = pump->pump.bodySize();
+        return int(stop);
+    }
+    catch (const std::system_error& error) { pump->error = error.what(); pump->errorNumber = error.code().value(); }
+    catch (const std::exception& error) { pump->error = error.what(); pump->errorNumber = 0; }
+    catch (...) { pump->error = "co-simulation pump failed"; pump->errorNumber = 0; }
+    return int(emu::PumpStop::Failed);
+}
+}
+
+GPS_API Pump* cosim_create() noexcept { try { return new Pump; } catch (...) { return nullptr; } }
+GPS_API void cosim_destroy(Pump* pump) noexcept { delete pump; }
+GPS_API const char* cosim_error(Pump* pump) noexcept { return pump->error.c_str(); }
+GPS_API int cosim_errno(Pump* pump) noexcept { return pump->errorNumber; }  // 0 if no system call failed
+
+// For a client that only needs to know the time: skips clock broadcasts, keeping the latest.
+GPS_API int cosim_wait(Pump* pump, int cosim, const int* others, size_t otherCount, int limitMs,
+                       PumpView* view) noexcept {
+    return pumped(pump, view, [&] {
+        return pump->pump.run(cosim, -1, others, otherCount, limitMs, [&](bool waiting) {
+            if (waiting) return emu::PumpStop::Frame;
+            view->simNs = std::max(view->simNs, pump->pump.simNs());  // only a reset, which is a Frame, rewinds
+            return emu::PumpStop::Idle;
+        });
+    });
+}
+
+// The receiver's clock and UART. `utcNs` moves with `view->simNs`; both stay correct wherever
+// the pump stops. It stops with Due once `utcNs` reaches `dueUtcNs`, or when the route changes the
+// sky. `grant` is the frame that lets a held chip run on, or null at normal speed.
+GPS_API int gps_pump(Model* model, Pump* pump, int cosim, int uart, const int* others, size_t otherCount,
+                     int limitMs, const uint8_t* grant, size_t grantSize, int64_t dueUtcNs, PumpView* view,
+                     int64_t* utcNs, uint64_t* sentBytes) noexcept {
+    return pumped(pump, view, [&] {
+        const int sky = gps_sky_at(model, *utcNs / 1000000);
+        uint8_t bytes[4096];
+        return pump->pump.run(cosim, uart, others, otherCount, limitMs, [&](bool waiting) {
+            const uint64_t simNs = pump->pump.simNs();
+            if (simNs < view->simNs) return emu::PumpStop::Frame;  // the chip restarted
+            *utcNs += int64_t(simNs - view->simNs);
+            view->simNs = simNs;
+            const emu::WorldClock now{simNs / 1000000, *utcNs / 1000000};
+            if (pump->pump.takeUartReady()) {
+                ssize_t got;
+                while ((got = recv(uart, bytes, sizeof(bytes), MSG_DONTWAIT)) > 0)
+                    model->receiver.fromFirmware(bytes, size_t(got), now);
+                if (got == 0) return emu::PumpStop::Closed;
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                    throw std::system_error(errno, std::generic_category(), "GPS UART read");
+            }
+            // Every time, even with no byte due: this also moves the receiver's own clock on.
+            while (const size_t count = model->receiver.toFirmware(bytes, sizeof(bytes), now)) {
+                emu::sendAll(uart, bytes, count);
+                *sentBytes += count;
+            }
+            if (waiting && grant) emu::sendAll(cosim, grant, grantSize);
+            const bool due = *utcNs >= dueUtcNs || gps_sky_at(model, now.utcMs) != sky;
+            return due ? emu::PumpStop::Due : emu::PumpStop::Idle;
+        });
+    });
+}
+#endif

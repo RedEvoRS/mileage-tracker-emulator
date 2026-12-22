@@ -110,6 +110,14 @@ The bridge always attaches to `--cosim-tcp`, including at normal speed. With
 `--fast` it claims the clock and grants 25 ms at a time. Each pump passes
 `monoMs = sim_time_ns / 1000000` and independent world UTC to the model.
 UART batches contain only bytes whose 9,600-baud wire deadlines are due.
+
+ESP-EMU sends its clock to every client about 1,000 times per emulated second.
+`world/cosim_pump.cpp`, in the same shared library, reads those messages,
+moves the UART bytes and grants the next 25 ms without returning to Python.
+Python (`esp-emu/cosim_pump.py`) wakes for control commands, resets, the
+parked report and the once-a-second save. The pump needs Linux or macOS, as
+ESP-EMU does; Windows builds the library without it, for the model tests.
+
 An ESP reset rebases pending byte deadlines and time-to-fix age, retaining
 the external receiver's configuration and route position.
 
@@ -134,6 +142,7 @@ To run the Python bridge tests:
 
 ```bash
 python3 -m unittest discover -s tests -p test_gps_bridge.py
+python3 -m unittest discover -s tests -p test_cosim_pump.py   # Linux or macOS
 ```
 
 They compile the native library first if the C++ sources have changed. Without a

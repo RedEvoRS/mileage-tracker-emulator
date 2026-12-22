@@ -761,9 +761,10 @@ class FaultControlTests(unittest.TestCase):
         self.assertEqual(gps_cmd[gps_cmd.index("--start-utc") + 1], "2025-12-31T23:57:27Z")
         self.assertEqual(Path(gps_cmd[gps_cmd.index("--backup-state") + 1]), Path("/tmp/st") / runner.GPS_BACKUP_NAME)
 
-        board_cmd = runner.board_command(Path("/tmp/st"), 3, 4, start_utc="2025-12-31T23:57:27Z")
+        board_cmd = runner.board_command(args, Path("/tmp/st"), 3, 4, start_utc="2025-12-31T23:57:27Z")
         self.assertEqual(board_cmd[board_cmd.index("--start-utc") + 1], "2025-12-31T23:57:27Z")
-        self.assertNotIn("--start-utc", runner.board_command(Path("/tmp/st"), 3, 4))
+        self.assertEqual(Path(board_cmd[board_cmd.index("--library") + 1]), args.gps_library)
+        self.assertNotIn("--start-utc", runner.board_command(args, Path("/tmp/st"), 3, 4))
 
         cfg = dict(port=8123, token="secret-fixture")
         self.assertEqual(runner.server_payload(cfg, Path("/tmp/d"), Path("/tmp/a"), token_ok=False, error_status=503),
