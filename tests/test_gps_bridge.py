@@ -1,11 +1,10 @@
-"""ctypes/clock checks on Windows and Linux; build a native library first."""
+"""ctypes/clock checks on Windows and Linux; builds the native library if the sources changed."""
 import importlib.util
 import os
 from pathlib import Path
 import signal
 import socket
 import struct
-import sys
 import tempfile
 import threading
 import unittest
@@ -15,8 +14,19 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("gps_sim", ROOT / "esp-emu/gps_sim.py")
 gps = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gps)
-POINTER = ROOT / "build/gps_model" / f"library-path-{sys.platform}.txt"
-LIBRARY = os.environ.get("GPS_LIBRARY") or (POINTER.read_text().strip() if POINTER.exists() else "")
+
+
+def current_library():
+    """The library for the current C++ sources: (path, "") or ("", why there is none)."""
+    if path := os.environ.get("GPS_LIBRARY"):
+        return path, "" if Path(path).is_file() else f"GPS_LIBRARY is not a file: {path}"
+    try:
+        return str(gps.build_library()), ""  # named after the sources' hash, so it only compiles after a change
+    except RuntimeError as exc:
+        return "", str(exc)
+
+
+LIBRARY, NO_LIBRARY = current_library()
 BASE = 1_800_000_000_000
 
 
@@ -193,7 +203,7 @@ class BackupStateFileTests(unittest.TestCase):
                 gps.apply_command(model, bad, (1000, BASE))
 
 
-@unittest.skipUnless(LIBRARY and Path(LIBRARY).is_file(), "Build the native GPS shared library first")
+@unittest.skipIf(NO_LIBRARY, NO_LIBRARY)
 class BridgeTests(unittest.TestCase):
     def setUp(self):
         self.model = gps.GpsModel(LIBRARY, ROOT / "routes/short_hop.route", BASE)

@@ -80,7 +80,6 @@ def build_library(tools_python=None):
         print("Building C++ GPS shared library.", flush=True)
         subprocess.run([*cxx, *flags, *(str(p) for p in sources[1:]), "-o", str(temporary)], check=True)
         temporary.replace(target)
-    (folder / f"library-path-{sys.platform}.txt").write_text(str(target.resolve()), encoding="utf-8")
     return target
 
 

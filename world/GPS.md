@@ -130,22 +130,23 @@ reboots within a runner session. The default, `sky route`, follows the route's
 The bridge prints `GPS sky: <mode> at route <seconds> s` whenever the reception
 in effect changes, which scenarios can wait for on the `gps` stream.
 
-To run Python bridge tests after a runner has built a native library:
+To run the Python bridge tests:
 
 ```bash
 python3 -m unittest discover -s tests -p test_gps_bridge.py
 ```
 
-They skip native-model tests if no library is built for that operating system;
-world-clock tests still run. `GPS_LIBRARY` can select an explicit native
-library. To build one without starting ESP-EMU, run from the repository root:
+They compile the native library first if the C++ sources have changed. Without a
+C++ compiler they skip the native-model tests and say so; the world-clock tests
+still run. `GPS_LIBRARY` can select an explicit native library instead. To build
+one without starting ESP-EMU, run from the repository root:
 
 ```bash
 python3 -c "import runpy; runpy.run_path('esp-emu/gps_sim.py')['build_library']()"
 ```
 
-On Windows, set `EMU_TOOLS_PYTHON` to a Windows Python with `ziglang` for that
-command; a WSL `.so` cannot be loaded by Windows Python. The C++ model tests
+On Windows, set `EMU_TOOLS_PYTHON` to a Windows Python with `ziglang` for both
+commands; a WSL `.so` cannot be loaded by Windows Python. The C++ model tests
 remain `bash tests/run_gps_tests.sh`. In WSL, if TinyGPSPlus is installed in
 Windows Arduino's library folder, set `TINYGPS_DIR` to its WSL path first.
 
