@@ -1,6 +1,6 @@
 """Unit tests for esp-emu/scenario.py (no ESP-EMU, compiler or network required)."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import importlib.util
 import io
 import json
@@ -816,6 +816,128 @@ class FakeRunnerEngineTests(unittest.TestCase):
                 self.assertEqual(driver.cursor, 3)  # both lines are used up, whichever came last
                 with self.assertRaises(scenario.StepFailure):
                     driver.wait_pattern("serial", re.compile("Charging resumed"), 1, 0.01, deadline, "third")
+
+    def spy_on_drivers(self):
+        """Replace RunnerDriver with one that counts builds and running boards."""
+        lock, seen = threading.Lock(), {"building": 0, "running": 0, "most_building": 0, "most_running": 0, "drivers": []}
+
+        def count(key, step):
+            with lock:
+                seen[key] += step
+                seen["most_" + key] = max(seen["most_" + key], seen[key])
+
+        class SpyDriver(scenario.RunnerDriver):
+            up = False
+
+            def start(self):
+                count("building", 1)
+                seen["drivers"].append(self)
+                super().start()
+
+            def wait_ready(self, *args, **kwargs):
+                try:
+                    super().wait_ready(*args, **kwargs)
+                    time.sleep(0.1)
+                finally:
+                    count("building", -1)
+                self.up = True
+                count("running", 1)
+
+            def stop(self):
+                if self.up:
+                    self.up = False
+                    count("running", -1)
+                super().stop()
+
+        patcher = patch.object(scenario, "RunnerDriver", SpyDriver)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return seen
+
+    def test_jobs_run_together_but_wait_for_a_build_slot(self):
+        for cpus, slots in ((None, 1), (4, 1), (24, 3)):
+            with patch.object(scenario.os, "cpu_count", return_value=cpus):
+                self.assertEqual(scenario.build_slots(), slots)
+        seen = self.spy_on_drivers()
+        steps = {"a": '[[step]]\nsleep=3\n', "b": '[[step]]\ndo="quit"\n[[step]]\nrestart=true\n[[step]]\nsleep=1\n',
+                 "c": '[[step]]\nwait="NEVER"\ntimeout=0.2\n'}
+        paths = [str(self.write_sc(n, f'name="{n}"\ndescription="d"\ntimeout=30\n{body}').path) for n, body in steps.items()]
+        buf = io.StringIO()
+        with patch.object(scenario, "ROOT", self.root), patch.object(scenario, "install_signal_handlers"), \
+                patch.object(scenario, "build_slots", return_value=1), patch("sys.stdout", buf):
+            self.assertEqual(scenario.main([*paths, "--jobs", "3", "--runner", str(self.fake_runner)]), 1)
+        self.assertEqual((seen["most_building"], len(seen["drivers"])), (1, 4))
+        self.assertGreaterEqual(seen["most_running"], 2)
+        lines = [line for line in buf.getvalue().splitlines() if not line.startswith("    ")]
+        self.assertEqual([line.split()[:2] for line in lines if line.startswith(("PASS", "FAIL"))],
+                         [["PASS", "a"], ["PASS", "b"], ["FAIL", "c"]])
+        self.assertEqual(lines[-2:], ["Summary: 3 run, 2 PASS, 1 FAIL, 0 KNOWN-FAIL", "  FAIL c"])
+
+    def test_interrupt_stops_running_scenarios_and_skips_queued_ones(self):
+        seen = self.spy_on_drivers()
+        body = 'name="{}"\ndescription="d"\ntimeout=60\n[[step]]\nsleep={}\n'
+        selected = [self.write_sc(n, body.format(n, s)) for n, s in (("a", 0.5), ("b", 50), ("c", 50), ("d", 50))]
+        started = time.monotonic()
+        with patch.object(scenario, "format_result", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            scenario.run_selected(selected, 2, root=self.root, runner_script=self.fake_runner)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertLess(len(seen["drivers"]), 4)
+        self.assertEqual([d.proc.returncode for d in seen["drivers"][:2]], [0, 0], "ready runners must quit cleanly")
+        self.assertTrue(all(d.proc.returncode is not None for d in seen["drivers"]))
+
+    def test_a_failed_start_is_stopped_before_its_build_slot_is_free(self):
+        order = []
+
+        class Driver(scenario.RunnerDriver):
+            def start(self): order.append("start")
+            def wait_ready(self, *_args): raise scenario.StepFailure("startup", "ready")
+            def stop(self): order.append("stopped")
+
+        @contextmanager
+        def slot():
+            time.sleep(0.5)  # another build
+            try:
+                yield
+            finally:
+                order.append("slot free")
+
+        sc = self.write_sc("late", 'name="late"\ndescription="d"\n[[step]]\nsleep=1\n')
+        result = scenario.run_scenario(sc, root=self.root, driver_factory=Driver, slot=slot)
+        self.assertEqual(order[:3], ["start", "stopped", "slot free"])
+        self.assertLess(result.elapsed, 0.4)  # the wait for the slot isn't part of this scenario's time
+
+    def test_waits_for_a_build_slot_are_left_out_of_the_elapsed_time(self):
+        class Driver(scenario.RunnerDriver):
+            def start(self): pass
+            def wait_ready(self, *_args): pass
+            def send_command(self, *_args, **_kwargs): return "ok"
+            def sleep(self, *_args): pass
+            def stop(self): pass
+
+        @contextmanager
+        def slot():
+            time.sleep(0.5)  # another build
+            yield
+
+        sc = self.write_sc("again", 'name="again"\ndescription="d"\n[[step]]\ndo="quit"\n[[step]]\nrestart=true\n[[step]]\nsleep=1\n')
+        result = scenario.run_scenario(sc, root=self.root, driver_factory=Driver, slot=slot)
+        self.assertEqual(result.status, "PASS")
+        self.assertLess(result.elapsed, 0.4)
+
+    def test_no_build_starts_after_an_interrupt(self):
+        slots, interrupted = threading.Semaphore(1), threading.Event()
+        interrupted.set()
+        with self.assertRaises(scenario.StepFailure), scenario.build_slot(slots, interrupted):
+            self.fail("got a slot after the interrupt")
+        self.assertTrue(slots.acquire(blocking=False), "the slot must be free again")
+
+    def test_jobs_validation(self):
+        path = str(self.write_sc("one", 'name="one"\ndescription="d"\n[[step]]\nsleep=1\n').path)
+        for argv, message in (([path, "--jobs", "0"], "1 or more"), ([path, path, "--jobs", "2"], "share a board")):
+            err = io.StringIO()
+            with self.subTest(argv=argv), patch.object(scenario, "ROOT", self.root), patch("sys.stderr", err):
+                self.assertEqual(scenario.main(argv), 2)
+                self.assertIn(message, err.getvalue())
 
     def test_wait_timeout_and_known_failure_cli_exit_zero(self):
         sc = self.write_sc("timeout_case", (
