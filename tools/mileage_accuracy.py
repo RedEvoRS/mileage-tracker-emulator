@@ -43,7 +43,7 @@ def drives(path, expected):
     """Use the rounded distances sent to the GPS, including arcs and traffic stops."""
     text = path.read_text(encoding="utf-8")
     commands = [s.strip() for s in text.splitlines()
-                if s.split("#", 1)[0].strip() and not s.strip().startswith("origin ")]
+                if s.split("#", 1)[0].strip() and s.split()[0].lower() not in ("origin", "sky")]
     schedule = RouteSchedule.parse(path.name, text)
     # The year driver labels ignition parks. Unlabelled parks are red lights.
     stops = [i for i, (cmd, leg) in enumerate(zip(commands, schedule.legs, strict=True))

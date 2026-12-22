@@ -4,6 +4,7 @@
 //   park <seconds>                                # stay stopped for <seconds>
 //   drive <heading_deg> <dist[m|km|mi]> <mph>     # straight leg with smooth accel/brake
 //   turn <delta_deg> <radius_m[m]> <mph>          # +right/-left circular arc
+//   sky <on|off|weak|worst|urban>                 # reception from this point of the route on
 #pragma once
 
 #include <cstddef>
@@ -17,12 +18,14 @@ namespace emu {
 struct WorldClock { uint64_t monoMs; int64_t utcMs; }; // monoMs = sketch millis() since boot; utcMs = world UTC (Unix epoch ms)
 enum class GpsAckMode { Ack, Nak, Silent };
 enum class GpsSkyQuality { Clear = 0, Weak = 1, Worst = 2, Urban = 3 };
+struct GpsSky { bool visible = true; GpsSkyQuality quality = GpsSkyQuality::Clear; };
 
 struct GpsSettings {
     bool powered = true;          // ALDO4 at 3.3 V and GPS_EN high
     bool antennaConnected = true;
     bool skyVisible = true;       // false = no fix (garage/tunnel)
     GpsSkyQuality skyQuality = GpsSkyQuality::Clear; // Degraded modes retain a valid, noisy fix
+    bool followRouteSky = false;  // true = the route's `sky` lines decide, instead of the two fields above
     GpsAckMode ackMode = GpsAckMode::Ack;
     uint32_t timeToFixMs = 2000;  // hot start ~2 s; cold start ~33 s
 };
@@ -33,6 +36,7 @@ public:
     static bool parse(const std::string& text, GpsRoute& out, std::string& error);
     struct Sample { double latDeg, lonDeg, speedMps, courseDeg, altM; };
     Sample at(uint64_t routeMs) const;   // before start / after end = parked at the ends
+    GpsSky skyAt(uint64_t routeMs) const; // from the latest `sky` line; clear before the first one
     uint64_t durationMs() const { return totalDurationMs_; }
     double distanceM() const { return totalDistanceM_; } // moving distance along the route
 
@@ -48,6 +52,8 @@ private:
     uint64_t totalDurationMs_ = 0;
     double totalDistanceM_ = 0;
     std::vector<Leg> legs_;
+    struct SkyChange { uint64_t startMs = 0; GpsSky sky; };
+    std::vector<SkyChange> skyChanges_; // in route order
 };
 
 // UTC is modelled apart from position. The board feeds the receiver's backup
@@ -58,7 +64,9 @@ class GpsReceiver {
 public:
     GpsReceiver();
     void setRoute(const GpsRoute* route, int64_t routeStartUtcMs); // route time = utcMs - routeStartUtcMs; nullptr = parked
+    void setNoiseSeed(uint64_t seed) { noiseSeed_ = seed; } // another seed = the same drive with different noise
     void apply(const GpsSettings& settings, const WorldClock& now);
+    GpsSky skyAt(int64_t utcMs) const;   // reception in effect: the route's or the settings'
     void rebaseClock(const WorldClock& now); // chip clock reset; external receiver/configuration stays powered
     void fromFirmware(const uint8_t* data, size_t len, const WorldClock& now);   // bytes the sketch wrote to the GPS UART
     size_t toFirmware(uint8_t* out, size_t max, const WorldClock& now);          // bytes due by `now`, paced at 960 B/s
@@ -84,6 +92,12 @@ private:
     void enqueueTx(std::string bytes, uint64_t startMonoMs);
     void handleCfgValset(const uint8_t* payload, uint16_t len, uint64_t monoMs);
     void sendMonRf(uint64_t monoMs);
+    // Every consumer of random numbers restarts its own sequence each second, from the seed
+    // and the second of the route. So the noise on a fix never depends on when the firmware
+    // booted, polled MON-RF or asked for GSV.
+    enum class Noise : uint64_t { Fix = 1, Signals = 2, Rf = 3 };
+    void startNoise(Noise use, int64_t utcMs);
+    uint64_t routeMsAt(int64_t utcMs) const { return utcMs > routeStartUtcMs_ ? uint64_t(utcMs - routeStartUtcMs_) : 0ULL; }
     uint64_t nextRand();
     double randSigned();
     double randNorm();
@@ -100,7 +114,7 @@ private:
     size_t txQueuedBytes_ = 0;
     std::deque<TxBurst> txQueue_;
     UbxRx rx_;
-    uint64_t rngState_ = 0x4D31305355425801ULL;
+    uint64_t noiseSeed_ = 0, rngState_ = 0;
     double driftNorthM_ = 0, driftEastM_ = 0, skyNoise_ = 0, weakSpeedMps_ = 0;
 };
 

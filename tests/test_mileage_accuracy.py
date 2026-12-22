@@ -65,6 +65,10 @@ class AccuracyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ignition parks"):
             ma.drives(self.route, 3)
 
+    def test_sky_lines_do_not_count_as_legs(self):
+        self.route.write_text(ROUTE.replace("park 40\n", "sky off # tunnel\npark 40\nsky on\n"), encoding="utf-8")
+        self.assertEqual(ma.drives(self.route, 2), self.plan)
+
     def test_missing_first_upload_does_not_shift_later_trip(self):
         rows = self.rows(self.trips[1:])
         self.assertEqual([r["status"] for r in rows], ["missing", "matched"])

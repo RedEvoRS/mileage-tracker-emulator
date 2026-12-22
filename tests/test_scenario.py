@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("emu_scenario", ROOT / "esp-emu/scenario.py")
@@ -182,6 +182,30 @@ class ValidationAndSelectionTests(unittest.TestCase):
         self.assertEqual((sc.steps[3]["raised"], sc.steps[3]["cleared"]), ([5003, 4001], [5003]))
         self.assertEqual(sc.steps[5], {"action": "restart", "defines": []})
         self.assertEqual(sc.steps[8], {"action": "restart", "defines": ["SECOND_FLAG=7"]})
+
+    def test_gps_seed_reaches_every_boot_and_the_command_line_wins(self):
+        path = self.write_toml("seed.toml", 'name = "seed"\ndescription = "d"\ngps_seed = 3\n[[step]]\nsleep = 1\n')
+        sc = scenario.load_scenario(path, root=self.root)
+        for fresh in (True, False):
+            cmd = scenario.build_runner_command(sc, root=self.root, fresh=fresh)
+            self.assertEqual(cmd[cmd.index("--gps-seed") + 1], "3")
+        sc.gps_seed = 0
+        self.assertNotIn("--gps-seed", scenario.build_runner_command(sc, root=self.root))
+        for bad in ("-1", '"3"', "1.5", "true"):
+            path = self.write_toml("bad.toml", f'name = "seed"\ndescription = "d"\ngps_seed = {bad}\n[[step]]\nsleep = 1\n')
+            with self.subTest(bad=bad), self.assertRaisesRegex(scenario.ValidationError, "gps_seed"):
+                scenario.load_scenario(path, root=self.root)
+
+        path = self.write_toml("seed.toml", 'name = "seed"\ndescription = "d"\ngps_seed = 3\n[[step]]\nsleep = 1\n')
+        seen = []
+        result = Mock(status="PASS")
+        with patch.object(scenario, "ROOT", self.root), patch.object(scenario, "install_signal_handlers"), \
+                patch.object(scenario, "format_result", return_value=""), \
+                patch.object(scenario, "run_scenario", side_effect=lambda sc, **_: seen.append(sc.gps_seed) or result):
+            self.assertEqual(scenario.main([str(path)]), 0)
+            self.assertEqual(scenario.main([str(path), "--gps-seed", "9"]), 0)
+            self.assertEqual(scenario.main([str(path), "--gps-seed", "0"]), 0)
+        self.assertEqual(seen, [3, 9, 0])
 
     def test_start_utc_display_tz_and_viewer_check_validation_and_commands(self):
         path = self.write_toml("ny.toml", (

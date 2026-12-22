@@ -1139,6 +1139,106 @@ void testDegradedSkyModes() {
                 worstPassFrac * 100.0, 100.0 * worst.armPass / worst.valid, worst.passOver2Mph, worst.valid, worst.maxDriftM);
 }
 
+// The route's own `sky` lines, and noise that depends only on the route second and the seed.
+void testRouteSkyAndRepeatableNoise() {
+    std::string err;
+    GpsRoute route;
+    assert(GpsRoute::parse("origin 45 -93 260\npark 10\nsky worst # stop\npark 20\nSKY off\ndrive 0 100m 20\nsky urban\n", route, err));
+    GpsRoute plain;
+    assert(GpsRoute::parse("origin 45 -93 260\npark 30\ndrive 0 100m 20\n", plain, err));
+    // Sky lines take no time and no distance, also in the middle of a leg.
+    assert(route.durationMs() == plain.durationMs() && route.distanceM() == plain.distanceM());
+    assert(route.skyAt(0).visible && route.skyAt(9999).quality == GpsSkyQuality::Clear);
+    assert(route.skyAt(10000).quality == GpsSkyQuality::Worst && route.skyAt(29999).quality == GpsSkyQuality::Worst);
+    assert(!route.skyAt(30000).visible && !route.skyAt(route.durationMs() - 1).visible);
+    assert(route.skyAt(route.durationMs()).quality == GpsSkyQuality::Urban); // stays after the end
+    assert(route.skyAt(route.durationMs() + 3600000).quality == GpsSkyQuality::Urban);
+    for (const char* bad : {"sky\n", "sky clear\n", "sky weak 10\n", "sky route\n"})
+        assert(!GpsRoute::parse(std::string("origin 45 -93\npark 1\n") + bad, plain, err) && err.find("line 3") == 0);
+    assert(!GpsRoute::parse("sky weak\norigin 45 -93\npark 1\n", plain, err));
+    // Cutting a leg in two to place a sky line doesn't change the drive.
+    GpsRoute whole, cut;
+    assert(GpsRoute::parse("origin 45 -93\ndrive 90 800m 30\n", whole, err));
+    assert(GpsRoute::parse("origin 45 -93\ndrive 90 300m 30\nsky weak\ndrive 90 500m 30\n", cut, err));
+    assert(whole.durationMs() == cut.durationMs());
+    for (uint64_t ms = 0; ms <= whole.durationMs(); ms += 500) {
+        assert(std::fabs(whole.at(ms).speedMps - cut.at(ms).speedMps) < 0.01);
+        assert(TinyGPSPlus::distanceBetween(whole.at(ms).latDeg, whole.at(ms).lonDeg, cut.at(ms).latDeg, cut.at(ms).lonDeg) < 0.05);
+    }
+
+    // Every NAV-PVT payload by UTC second, for a firmware that behaves in a given way.
+    struct Firmware { uint64_t configMs; uint8_t gsvRate; uint64_t rfEveryMs; int64_t powerOnMs; };
+    auto fixes = [](const GpsRoute& r, const Firmware& fw, uint64_t seed) {
+        GpsReceiver rx;
+        rx.setRoute(&r, kBaseUtcMs);
+        rx.setNoiseSeed(seed);
+        GpsSettings s;
+        s.timeToFixMs = 1000;
+        s.followRouteSky = true;
+        auto valset = sketchValset();
+        valset[6 + 4 + 5 * 3 + 4] = fw.gsvRate;
+        valset = buildUbx(0x06, 0x8A, std::vector<uint8_t>(valset.begin() + 6, valset.end() - 2));
+        const auto poll = buildUbx(0x0A, 0x38, {});
+        rx.apply(s, {0, kBaseUtcMs + fw.powerOnMs});
+        StreamVerifier sv;
+        uint8_t buf[512];
+        for (uint64_t ms = 0; ms <= 600000; ms += 100) {
+            const WorldClock now{ms, kBaseUtcMs + fw.powerOnMs + int64_t(ms)};
+            if (ms == fw.configMs) rx.fromFirmware(valset.data(), valset.size(), now);
+            if (fw.rfEveryMs && ms > fw.configMs && ms % fw.rfEveryMs == 0) rx.fromFirmware(poll.data(), poll.size(), now);
+            while (const size_t n = rx.toFirmware(buf, sizeof(buf), now)) sv.feed(buf, n);
+        }
+        assert(sv.clean());
+        std::map<uint32_t, std::vector<uint8_t>> out;
+        for (const auto& pkt : sv.ubxPackets)
+            if (pkt.cls == 0x01 && pkt.id == 0x07) out[readLe32(pkt.payload.data())] = pkt.payload;
+        return out;
+    };
+    GpsRoute drive;
+    assert(GpsRoute::parse("origin 45 -93 260\npark 60\nsky worst\ndrive 0 5km 30\nsky weak\npark 200\n", drive, err));
+    const Firmware usual{500, 5, 30000, 0};
+    const auto base = fixes(drive, usual, 0);
+    assert(base.size() > 590);
+    assert(base == fixes(drive, usual, 0));
+    // Asking for GSV more often or polling the antenna at other times leaves every fix alone.
+    assert(base == fixes(drive, {500, 1, 7000, 0}, 0));
+    assert(base == fixes(drive, {500, 5, 0, 0}, 0));
+    // A later power-on converges on the same noise, because it comes from the route second.
+    const auto late = fixes(drive, {500, 5, 30000, 40000}, 0);
+    size_t same = 0, compared = 0;
+    for (const auto& [tow, payload] : late) {
+        const auto it = base.find(tow);
+        if (it == base.end()) continue;
+        ++compared;
+        same += payload == it->second;
+    }
+    assert(compared > 500 && same > compared * 8 / 10);
+    // Another seed is the same drive with different noise.
+    const auto other = fixes(drive, usual, 1);
+    size_t differ = 0;
+    for (const auto& [tow, payload] : other) differ += payload != base.at(tow);
+    assert(other.size() == base.size() && differ > other.size() * 9 / 10);
+    // The sky changes on the exact second the route says: 12 satellites in clear sky, 7 in `worst`.
+    const uint32_t startTow = uint32_t((kBaseUtcMs - 315964800000LL + 18000LL) % 604800000LL);
+    assert(base.at(startTow + 59000)[23] == 12 && base.at(startTow + 60000)[23] == 7);
+    // A typed sky overrides the route, and handing control back restores the route's.
+    GpsReceiver rx;
+    rx.setRoute(&drive, kBaseUtcMs);
+    GpsSettings s;
+    s.followRouteSky = true;
+    rx.apply(s, {0, kBaseUtcMs});
+    assert(rx.skyAt(kBaseUtcMs + 59999).quality == GpsSkyQuality::Clear);
+    assert(rx.skyAt(kBaseUtcMs + 60000).quality == GpsSkyQuality::Worst);
+    s.followRouteSky = false; s.skyVisible = false;
+    rx.apply(s, {100, kBaseUtcMs + 100});
+    assert(!rx.skyAt(kBaseUtcMs + 60000).visible);
+    s.followRouteSky = true;
+    rx.apply(s, {200, kBaseUtcMs + 200});
+    assert(rx.skyAt(kBaseUtcMs + 60000).visible && rx.skyAt(kBaseUtcMs + 60000).quality == GpsSkyQuality::Worst);
+    std::printf("PASS: route sky lines on the exact second; noise from route second and seed only "
+                "(late power-on: %zu/%zu fixes identical)\n", same, compared);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1151,6 +1251,7 @@ int main(int argc, char** argv) {
     testPacingPowerOffAndMidDriveReboot();
     testUtcBeforeFixAndBackupLoss();
     testDegradedSkyModes();
+    testRouteSkyAndRepeatableNoise();
     testExampleRouteThroughTinyGps(routeDir + "/town_drive.route", 900.0, 1050.0);
     testExampleRouteThroughTinyGps(routeDir + "/short_hop.route", 100.0, 160.0);
     std::puts("ALL GPS RECEIVER TESTS PASSED");

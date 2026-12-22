@@ -15,6 +15,7 @@ python3 esp-emu/scenario.py scenarios/server_down.toml   # one scenario
 python3 esp-emu/scenario.py --all                        # all fast scenarios (skips slow = true)
 python3 esp-emu/scenario.py --all --slow                 # include slow scenarios (e.g. 8 MiB split)
 python3 esp-emu/scenario.py --all --slow --validate-only # validate TOML/regex/routes only
+python3 esp-emu/scenario.py --gps-seed 5 scenarios/stop_go_worst.toml  # the same drive, different GPS noise
 ```
 
 Each scenario prints `PASS`, `FAIL`, or `KNOWN-FAIL` with its wall time. Failures
@@ -46,8 +47,12 @@ routes). Top-level keys: `name` (`[a-z0-9][a-z0-9_-]{0,27}`), `description`, `ro
 compiled into the first run's build, passed to `run.py` as `--define`; each is
 `NAME` or `NAME=NUMBER` in capitals, digits and underscores), `start_utc`
 (optional ISO-8601 UTC timestamp with trailing `Z` passed to `run.py --start-utc`
-on the initial fresh boot), and `display_tz` (optional IANA timezone name passed
-to `run.py --display-tz`). Because the ingest server rejects GPX timestamps more
+on the initial fresh boot), `display_tz` (optional IANA timezone name passed
+to `run.py --display-tz`), and `gps_seed` (`0`; GPS noise seed, passed to `run.py --gps-seed`
+on every boot. The command line's `--gps-seed` wins). For poor reception, put `sky` lines in
+the route file ([world/GPS.md](../world/GPS.md)) and wait for `GPS sky: <mode> at route` on the
+`gps` stream. A typed `gps sky` command lands at a slightly different point of the drive each
+run. Because the ingest server rejects GPX timestamps more
 than one day ahead of its own clock, New Year scenarios use the past New Year
 (`2025-12-31` → `2026-01-01` local), which exercises the same viewer split code
 path.
@@ -152,10 +157,10 @@ step = [
 |---|---|---|
 | `traffic_drive_through` | `routes/traffic_drive_through.route` | An 800 m approach followed by fifteen 6 m advances. Check that one uploaded trip includes the queue. |
 | `traffic_garage_loop` | `routes/traffic_garage_loop.route` | After stopping, drive two circles of radius 10 m. The route adds about 126 m while staying within 20 m of the stop. |
-| `traffic_crossing_295s` | `routes/traffic_crossing_295s.route` | Resume after 295 s with urban reception and keep both 800 m legs in one trip. `KNOWN-FAIL` on firmware v1.15: the 5-minute cooldown deadline arrives while the car is already pulling away, the held resume is discarded, and urban fixes never pass the start gate, so only the first leg is recorded (tracker #909). |
+| `traffic_crossing_295s` | `routes/traffic_crossing_295s.route` | Resume after 295 s with urban reception and keep both 800 m legs in one trip. The 5-minute cooldown deadline arrives while the car is already pulling away. Firmware v1.15 then dropped the second leg (tracker #909, fixed in v1.16). |
 | `stop_go_clear` | `routes/stop_and_go.route` | Two 800 m legs, 60 s stop; one trip within 0.96-1.03 mi of the 0.994 mi route. |
-| `stop_go_urban` | `routes/stop_and_go.route` | Urban sky from the stop through leg 2; in-trip-only accuracy must preserve both legs in one 0.96-1.03 mi trip. |
-| `stop_go_worst` | `routes/stop_and_go.route` | Worst sky from the stop through leg 2; 0.96-1.06 mi permits noise around v1.14's approximately 1.008 mi result without allowing a lost leg. |
+| `stop_go_urban` | `routes/stop_and_go_urban.route` | Urban sky from 8 s into the stop through leg 2; in-trip-only accuracy must preserve both legs in one 0.96-1.03 mi trip. |
+| `stop_go_worst` | `routes/stop_and_go_worst.route` | Worst sky from 8 s into the stop through leg 2; 0.96-1.06 mi permits noise around the 0.994 mi route without allowing a lost leg. `KNOWN-FAIL` on firmware v1.15 and v1.16: GPS recovers for only one or two moving fixes before the car parks, and the end of the drive is lost (tracker #922). |
 | `normal_drive` | `routes/quick_trip.route` | Boot with `--board-sim` (OLED lit), drive, HTTP 200 upload, GPX+JSON stored, snapshot accepted, no active faults, SD trip deleted. |
 | `card_pulled` | `routes/card_pulled.route` | `sd out` mid-trip fails write (`E4006`), marks SD unavailable (`E4001` active), and switches the next trip to LittleFS + upload. |
 | `server_down` | `routes/quick_trip.route` | `server down` at trip end gives `HTTP -1` (`E5003`) with trip kept queued; `server up` uploads (HTTP 200), deletes SD copy, clears `E5003`. |
@@ -180,9 +185,9 @@ step = [
 | `charge_hot` | `routes/parked.route` | Charge guard hot limits and hysteresis on board air (46 / 40 / 37 °C), PMU die with -9 °C offset (55 / 49 / 46 °C), and either-sensor pause/resume (`E2004`). |
 | `charge_sensor_startup` | `routes/parked.route` | `air fail` before power-on recovers on `air ok` after boot, and sustained `air fail` past 10 s falls back to PMU die-only protection without `E2006`. |
 | `charge_die_unreadable` | `routes/parked.route` | `die fail` (PMU die reads as an unready ADC): recovering inside the 10 s startup grace raises no `E2006`; failing during a cold pause keeps the pause (`E2006` raised, `E2005` stays active, no resume at a battery estimate between the pause and resume limits); failing past 10 s at power-on raises `E2006` with charging off until `die ok`. |
-| `garage_no_fix` | `routes/garage_trip.route` | Drive 800 m then `gps sky off` on stop; trip finalizes after 5 min (`E3005`), uploads exact driven distance, starts no phantom trip over ≥15 min parked or after `gps sky on`. |
-| `garage_noisy` | `routes/garage_trip.route` | Same drive ending in `gps sky weak` (typical concrete garage multipath); trip finalizes cleanly after 5 min cooldown with no added parked distance or phantom trips. |
-| `garage_noisy_worst` | `routes/garage_trip.route` | Same drive ending in `gps sky worst` (worst-plausible garage multipath with some trusted fixes >2 mph); tests whether cooldown finalizes without parked distance or phantom trips. Covers tracker #897 and #898, fixed in firmware v1.15. |
+| `garage_no_fix` | `routes/garage_off.route` | Drive 800 m, then no GPS fix from the moment the car stops; trip finalizes after 5 min (`E3005`), uploads exact driven distance, starts no phantom trip in 16 min parked or after the sky clears. |
+| `garage_noisy` | `routes/garage_weak.route` | Same drive ending in `weak` sky (typical concrete garage multipath); trip finalizes cleanly after 5 min cooldown with no added parked distance or phantom trips. |
+| `garage_noisy_worst` | `routes/garage_worst.route` | Same drive ending in `worst` sky (worst-plausible garage multipath with some trusted fixes >2 mph); tests whether cooldown finalizes without parked distance or phantom trips. Covers tracker #897 and #898, fixed in firmware v1.15. |
 | `upload_during_trip` | `routes/upload_during_trip.route` | Debug mode on; a large queued trip uploads while trip 2 records. Trip 2 spans upload completion with no trackpoint gap over 3 s, no UART drain stall report, and no active diagnostics. |
 | `upload_during_trip_slow` | `routes/upload_during_trip.route` | Same drive with a 1.5 s wall-time delay before local `/upload` replies; exercises a longer reply wait while recording. |
 | `long_trip_split` (`slow = true`) | `routes/long_trip.route` | ~20.2 h continuous drive splits past 8 MiB into two pieces strictly below 8 MiB, each uploaded separately; debug mode forbids UART drain stalls and the second piece has no trackpoint gap over 3 s. |

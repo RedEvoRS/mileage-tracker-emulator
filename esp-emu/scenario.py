@@ -41,7 +41,7 @@ YEAR_RE = re.compile(r"\d{4}")
 OLED_LIT = frozenset("▀▄█")
 TOP_KEYS = frozenset({
     "name", "description", "route", "board_sim", "fast", "sd", "defines",
-    "start_utc", "display_tz",
+    "start_utc", "display_tz", "gps_seed",
     "timeout", "build_timeout", "slow", "known_failure", "forbid_serial", "step",
 })
 ACTIONS = frozenset({"do", "wait", "sleep", "check", "restart"})
@@ -75,6 +75,7 @@ class Scenario:
     defines: list[str] = field(default_factory=list)
     start_utc: str | None = None
     display_tz: str | None = None
+    gps_seed: int = 0
 
     @property
     def board(self) -> str:
@@ -519,6 +520,7 @@ def load_scenario(path: Path, root: Path = ROOT) -> Scenario:
         defines=_defines(raw.get("defines", []), f"{path}: defines"),
         start_utc=_start_utc(raw["start_utc"], f"{path}: start_utc") if "start_utc" in raw else None,
         display_tz=_display_tz(raw["display_tz"], f"{path}: display_tz") if "display_tz" in raw else None,
+        gps_seed=_int(raw.get("gps_seed", 0), 0, f"{path}: gps_seed"),
     )
 
 
@@ -1100,6 +1102,8 @@ def build_runner_command(sc: Scenario, *, root: Path = ROOT, runner_script: Path
         cmd += ["--start-utc", sc.start_utc]
     if fresh and sc.display_tz:
         cmd += ["--display-tz", sc.display_tz]
+    if sc.gps_seed:
+        cmd += ["--gps-seed", str(sc.gps_seed)]
     for define in defines:
         cmd += ["--define", define]
     if tracker_dir is not None:
@@ -1238,14 +1242,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tracker-dir", type=Path, default=None)
     parser.add_argument("--server-python", type=Path, default=None, help="Override path to server venv Python")
     parser.add_argument("--runner", type=Path, default=None, help="Override path to esp-emu/run.py")
+    parser.add_argument("--gps-seed", type=int, default=None, metavar="N",
+                        help="Run with this GPS noise seed instead of each scenario's own")
     parser.add_argument("--validate-only", action="store_true", help="Validate scenario files without running")
     args = parser.parse_args(argv)
+    if args.gps_seed is not None and args.gps_seed < 0:
+        parser.error("--gps-seed must be 0 or greater")
     try:
         selected = select_scenarios(args.scenarios, run_all=args.all, include_slow=args.slow,
                                     scenarios_dir=args.scenarios_dir, root=ROOT)
     except ValidationError as exc:
         print(f"Scenario error: {exc}", file=sys.stderr)
         return 2
+    if args.gps_seed is not None:
+        for sc in selected:
+            sc.gps_seed = args.gps_seed
     if args.validate_only:
         for sc in selected:
             print(f"VALID      {sc.name} ({len(sc.steps)} steps)")

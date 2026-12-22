@@ -504,6 +504,18 @@ class FaultControlTests(unittest.TestCase):
         self.assertEqual(ctl.gps_state["sky"], "on")
         self.assertEqual(len(self.calls), 6)
 
+    def test_gps_sky_follows_the_route_until_a_command_overrides_it(self):
+        ctl = self.make_controller()
+        self.assertEqual(ctl.gps_state["sky"], "route")
+        self.assertEqual(ctl.snapshot()["gps_sky"], "on")
+        ctl.route_sky = "worst"  # the runner reads this from `gps status`
+        self.assertEqual(ctl.snapshot()["gps_sky"], "worst")
+        ctl.execute("gps sky off")
+        self.assertEqual(ctl.snapshot()["gps_sky"], "off")
+        self.assertEqual(ctl.execute("gps sky route"), "ok gps sky route")
+        self.assertEqual(self.calls[-1], ("gps", "sky route"))
+        self.assertEqual(ctl.snapshot()["gps_sky"], "worst")
+
         no_sd = runner.Controller(
             sd_path=Path("/tmp/sd.img"), has_board=False, emu_running=lambda: True,
             emu_control=lambda c: "ok", gps_control=lambda c: "ok", board_control=lambda c: "ok",
@@ -716,6 +728,11 @@ class FaultControlTests(unittest.TestCase):
         self.assertEqual(gps_cmd[gps_cmd.index("--sky") + 1], "off")
         self.assertEqual(gps_cmd[gps_cmd.index("--antenna") + 1], "off")
         self.assertEqual(gps_cmd[gps_cmd.index("--ack") + 1], "off")
+        self.assertNotIn("--seed", gps_cmd)
+        args.gps_seed = 7
+        seeded = runner.gps_command(args, Path("/tmp/st"), 1, 3, 5, {"sky": "route", "antenna": "on", "ack": "on"})
+        self.assertEqual(seeded[seeded.index("--seed") + 1], "7")
+        self.assertEqual(seeded[seeded.index("--sky") + 1], "route")
         self.assertEqual(gps_cmd[gps_cmd.index("--start-utc") + 1], "2025-12-31T23:57:27Z")
         self.assertEqual(Path(gps_cmd[gps_cmd.index("--backup-state") + 1]), Path("/tmp/st") / runner.GPS_BACKUP_NAME)
 

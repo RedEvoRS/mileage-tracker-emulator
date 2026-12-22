@@ -32,7 +32,12 @@ class TrafficTests(unittest.TestCase):
         routes = dict(campaign.routes())
         for case in ("drive_through", "garage_loop", "crossing_295s"):
             path = campaign.ROOT / "routes" / f"traffic_{case}.route"
-            self.assertEqual(path.read_text(encoding="utf-8").strip(), routes[case].strip())
+            board = campaign.RouteSchedule.from_file(path)
+            host = campaign.RouteSchedule.parse(case, routes[case])
+            # The board's route may cut a leg in two to place a `sky` line. The drive must stay the same.
+            self.assertEqual((board.total_ms, board.total_dist_m), (host.total_ms, host.total_dist_m), case)
+            for ms in range(0, host.total_ms + 1000, 1000):
+                self.assertEqual(board.progress(ms)["distance_m"], host.progress(ms)["distance_m"], (case, ms))
 
     def test_signed_delta_and_absolute_change_are_distinct(self):
         before = dict(server_m=102, error_m=2)

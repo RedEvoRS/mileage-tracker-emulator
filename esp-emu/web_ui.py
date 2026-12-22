@@ -70,7 +70,7 @@ class RouteSchedule:
         raw, cur_hdg = [], 0.0
         for line in text.splitlines():
             toks = line.split("#", 1)[0].split()
-            if not toks or toks[0].lower() == "origin":
+            if not toks or toks[0].lower() in ("origin", "sky"):  # `sky` lines take no time and no distance
                 continue
             cmd = toks[0].lower()
             if cmd == "park" and len(toks) == 2:
