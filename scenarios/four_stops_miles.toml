@@ -1,0 +1,19 @@
+name = "four_stops_miles"
+description = "After four stops, the tracker's own trip miles must match the route, not only the server's."
+route = "routes/four_stops.route"
+board_sim = true
+timeout = 480
+known_failure = "tracker #921: each resume after a stop leaves about 115 ft out of the tracker's own trip miles on firmware v1.15 and v1.16"
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+# The route is 1.243 mi. The server's miles are right on v1.16 too, so they are checked first.
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx', timeout = 90 },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 300 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 90 },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 1.22, max_distance_miles = 1.26 },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+  { check = "forbid", patterns = ['Trip finalized: /trips/t\d+\.gpx \((?!1\.2[2-6] mi)'] },
+]

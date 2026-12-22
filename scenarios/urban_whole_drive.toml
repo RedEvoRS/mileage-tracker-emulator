@@ -1,0 +1,20 @@
+name = "urban_whole_drive"
+description = "A drive that starts and stays in urban reception must be recorded."
+route = "routes/urban_drive.route"
+board_sim = true
+timeout = 420
+known_failure = "tracker #928: no trip starts while GPS accuracy stays between the limits for starting a trip and for continuing one"
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+# The same reception in the middle of a drive is recorded in full; see `stop_go_urban`.
+# A later start than under a clear sky is fine, so up to 0.15 mi may be missing.
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'GPS sky: on at route', stream = "gps", timeout = 120 },
+  { wait = 'Trip started: /trips/t\d+\.gpx', with_previous = true, timeout = 2 },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 240 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 90 },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.84, max_distance_miles = 1.03 },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]

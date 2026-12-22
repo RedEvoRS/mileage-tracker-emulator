@@ -167,6 +167,10 @@ step = [
 | `stop_go_clear` | `routes/stop_and_go.route` | Two 800 m legs, 60 s stop; one trip within 0.96-1.03 mi of the 0.994 mi route. |
 | `stop_go_urban` | `routes/stop_and_go_urban.route` | Urban sky from 8 s into the stop through leg 2; in-trip-only accuracy must preserve both legs in one 0.96-1.03 mi trip. |
 | `stop_go_worst` | `routes/stop_and_go_worst.route` | Worst sky from 8 s into the stop through leg 2; 0.96-1.06 mi permits noise around the 0.994 mi route without allowing a lost leg. `KNOWN-FAIL` on firmware v1.15 and v1.16: GPS recovers for only one or two moving fixes before the car parks, and the end of the drive is lost (tracker #922). |
+| `four_stops_miles` | `routes/four_stops.route` | A drive with four 60 s stops, 1.243 mi in all. The server's miles and the tracker's own must both match the route. `KNOWN-FAIL` on firmware v1.15 and v1.16: each resume leaves about 115 ft out of the tracker's miles (tracker #921). |
+| `missed_leg` | `routes/missed_leg.route` | A leg between two stops with no GPS fix on the way must still be counted, as a straight line. `KNOWN-FAIL` with firmware v1.16 or server v1.35 and older (tracker #923). |
+| `garage_idle_shutdown` | `routes/garage_idle.route` | Ignition off in a noisy garage. One false speed reading must not restart the 10-minute battery shutdown timer. `KNOWN-FAIL` on firmware v1.16 (tracker #925). |
+| `urban_whole_drive` | `routes/urban_drive.route` | A drive with urban reception from start to end must be recorded. `KNOWN-FAIL` on firmware v1.16: no trip starts (tracker #928). |
 | `normal_drive` | `routes/quick_trip.route` | Boot with `--board-sim` (OLED lit), drive, HTTP 200 upload, GPX+JSON stored, snapshot accepted, no active faults, SD trip deleted. |
 | `card_pulled` | `routes/card_pulled.route` | `sd out` mid-trip fails write (`E4006`), marks SD unavailable (`E4001` active), and switches the next trip to LittleFS + upload. |
 | `server_down` | `routes/quick_trip.route` | `server down` at trip end gives `HTTP -1` (`E5003`) with trip kept queued; `server up` uploads (HTTP 200), deletes SD copy, clears `E5003`. |

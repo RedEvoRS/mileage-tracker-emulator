@@ -1,0 +1,22 @@
+name = "garage_idle_shutdown"
+description = "One false speed reading in a noisy garage must not restart the 10-minute battery shutdown timer."
+route = "routes/garage_idle.route"
+gps_seed = 6
+board_sim = true
+timeout = 420
+known_failure = "tracker #925: one false speed reading while parked restarts the 10-minute shutdown timer"
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+# USB goes off within the first minute, so the board should power off before 700 s of the
+# route, when the sky clears. The false reading at 469 s puts that off to after 1,069 s.
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { do = "usb off" },
+  { do = "gps status", match = '"elapsed_ms":[1-5]?\d{4},' },
+  { wait = 'Preparing PMU power-off \(battery critical / idle\)\.', timeout = 360 },
+  { wait = '"event":\s*"power_off"', stream = "board" },
+  { do = "quit" },
+  { check = "forbid", patterns = ['Trip started:'] },
+  { check = "trips", count = 0 },
+  { check = "forbid", stream = "gps", patterns = ['GPS sky: on at route'] },
+]

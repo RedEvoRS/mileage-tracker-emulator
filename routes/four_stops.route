@@ -1,0 +1,15 @@
+# Synthetic drive with four 20 s stops under a clear sky: five 400 m legs, 2,000 m (~1.243 mi).
+# Whole-degree origin only; no real coordinates.
+origin 45 -93 260
+
+park 20
+drive 0 400m 30
+park 20
+drive 0 400m 30
+park 20
+drive 0 400m 30
+park 20
+drive 0 400m 30
+park 20
+drive 0 400m 30
+park 1
