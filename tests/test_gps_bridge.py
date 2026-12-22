@@ -131,7 +131,7 @@ class ClockTests(unittest.TestCase):
         self.assertIn(23, gps._decode_pb(claim))
 
     def test_apply_command_updates_settings_and_rejects_invalid_input(self):
-        model = Mock(settings=dict(powered=True, antenna=True, sky=True, ack=0, fix_ms=2000))
+        model = Mock(settings=dict(powered=True, antenna=True, sky=True, ack=0, fix_ms=2000, cold_fix_ms=33000))
         gps.apply_command(model, "sky off", (100, BASE))
         self.assertFalse(model.settings["sky"])
         gps.apply_command(model, "antenna off", (200, BASE))
@@ -156,7 +156,7 @@ class ClockTests(unittest.TestCase):
                 gps.apply_command(model, bad, (600, BASE))
 
     def test_control_socket_replies_and_applies_to_model(self):
-        model = Mock(settings=dict(powered=True, antenna=True, sky=True, ack=0, fix_ms=2000))
+        model = Mock(settings=dict(powered=True, antenna=True, sky=True, ack=0, fix_ms=2000, cold_fix_ms=33000))
         world = Mock()
         world.now.return_value = (1000, BASE)
         listener = socket.socket()
@@ -207,13 +207,42 @@ class BackupStateFileTests(unittest.TestCase):
                     gps.load_backup_lost(path)
 
     def test_backup_lose_command_reaches_the_model(self):
-        model = Mock(settings=dict(powered=True, antenna=True, sky=True, ack=0, fix_ms=2000))
+        model = Mock(settings=dict(powered=True, antenna=True, sky=True, ack=0, fix_ms=2000, cold_fix_ms=33000))
         gps.apply_command(model, "backup lose", (1000, BASE))
         model.lose_backup.assert_called_once_with()
         model.apply.assert_not_called()  # takes effect at the next receiver power-on
         for bad in ("backup keep", "backup", "backup lose now"):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "backup lose"):
                 gps.apply_command(model, bad, (1000, BASE))
+
+
+@unittest.skipIf(NO_LIBRARY, NO_LIBRARY)
+class ColdStartTests(unittest.TestCase):
+    def seconds_to_fix(self, backup_path, **settings):
+        """Start a model the way gps_sim does after a power cut, and count to the fix that restores the backup."""
+        model = gps.GpsModel(LIBRARY, ROOT / "routes/short_hop.route", BASE, backup_path)
+        try:
+            model.settings.update(settings)
+            model.apply(0, BASE)
+            for second in range(1, 61):
+                while model.to_firmware(second * 1000, BASE + second * 1000):
+                    pass
+                if not model.backup_lost():
+                    model.sync_backup()
+                    return second
+            return None
+        finally:
+            model.close()
+
+    def test_a_lost_backup_makes_the_next_power_on_a_cold_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gps_backup.json"
+            gps.save_backup_lost(path, True)
+            self.assertIsNone(self.seconds_to_fix(path, sky=gps.SKY_MODES["off"]))
+            self.assertEqual(self.seconds_to_fix(path), 33)  # still cold: there was no fix
+            self.assertFalse(gps.load_backup_lost(path))
+            gps.save_backup_lost(path, True)
+            self.assertEqual(self.seconds_to_fix(path, cold_fix_ms=5000), 5)
 
 
 @unittest.skipIf(NO_LIBRARY, NO_LIBRARY)
@@ -332,7 +361,7 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(gps.load_backup_lost(path))
             second.settings["sky"] = 1
             second.apply(6000, BASE + 16000)
-            stream = self.drain_model(second, 6025, 9000, BASE + 10000)
+            stream = self.drain_model(second, 6025, 40000, BASE + 10000)  # a cold start takes 33 s
             self.assertIn(b",A,", stream)
             self.assertFalse(second.backup_lost())
             second.sync_backup()

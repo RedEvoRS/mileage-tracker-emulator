@@ -41,10 +41,11 @@ YEAR_RE = re.compile(r"\d{4}")
 OLED_LIT = frozenset("▀▄█")
 TOP_KEYS = frozenset({
     "name", "description", "route", "board_sim", "fast", "sd", "defines",
-    "start_utc", "display_tz", "gps_seed",
+    "start_utc", "display_tz", "gps_seed", "gps_fix_seconds",
     "timeout", "build_timeout", "slow", "known_failure", "forbid_serial", "step",
 })
 MAX_GPS_SEED = 2**63 - 1  # the same limit as run.py
+MAX_GPS_FIX_SECONDS = 3600  # the same limit as run.py
 ACTIONS = frozenset({"do", "wait", "sleep", "check", "restart"})
 
 
@@ -77,6 +78,7 @@ class Scenario:
     start_utc: str | None = None
     display_tz: str | None = None
     gps_seed: int = 0
+    gps_fix_seconds: int | None = None
 
     @property
     def board(self) -> str:
@@ -119,6 +121,12 @@ def _gps_seed(v: object, where: str) -> int:
     if (seed := _int(v, 0, where)) > MAX_GPS_SEED:
         raise ValidationError(f"{where}: must be at most {MAX_GPS_SEED}")
     return seed
+
+
+def _gps_fix_seconds(v: object, where: str) -> int:
+    if (seconds := _int(v, 0, where)) > MAX_GPS_FIX_SECONDS:
+        raise ValidationError(f"{where}: must be at most {MAX_GPS_FIX_SECONDS}")
+    return seconds
 
 
 def _bool(v: object, where: str) -> bool:
@@ -531,6 +539,8 @@ def load_scenario(path: Path, root: Path = ROOT) -> Scenario:
         start_utc=_start_utc(raw["start_utc"], f"{path}: start_utc") if "start_utc" in raw else None,
         display_tz=_display_tz(raw["display_tz"], f"{path}: display_tz") if "display_tz" in raw else None,
         gps_seed=_gps_seed(raw.get("gps_seed", 0), f"{path}: gps_seed"),
+        gps_fix_seconds=_gps_fix_seconds(raw["gps_fix_seconds"], f"{path}: gps_fix_seconds")
+        if "gps_fix_seconds" in raw else None,
     )
 
 
@@ -1117,6 +1127,8 @@ def build_runner_command(sc: Scenario, *, root: Path = ROOT, runner_script: Path
         cmd += ["--display-tz", sc.display_tz]
     if sc.gps_seed:
         cmd += ["--gps-seed", str(sc.gps_seed)]
+    if sc.gps_fix_seconds is not None:
+        cmd += ["--gps-fix-seconds", str(sc.gps_fix_seconds)]
     for define in defines:
         cmd += ["--define", define]
     if tracker_dir is not None:

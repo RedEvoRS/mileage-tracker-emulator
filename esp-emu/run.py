@@ -594,6 +594,8 @@ def gps_command(args, state, uart, cosim, gps_control, gps_state, *, start_utc=N
         command += ["--fast"]
     if seed := getattr(args, "gps_seed", 0):
         command += ["--seed", str(seed)]
+    if (fix_seconds := getattr(args, "gps_fix_seconds", None)) is not None:
+        command += ["--fix-seconds", str(fix_seconds)]
     if start_utc:
         command += ["--start-utc", start_utc]
     return command
@@ -1459,6 +1461,9 @@ def main():
     parser.add_argument("--gps-seed", type=int, default=0, metavar="N",
                         help="GPS noise seed. The same route and seed give the same fixes; "
                              "another seed is the same drive with different noise (default: 0)")
+    parser.add_argument("--gps-fix-seconds", type=int, default=None, metavar="N",
+                        help="Seconds of open sky the GPS needs after every power-on before its first fix "
+                             "(default: 2, or 33 after `gps backup lose`)")
     parser.add_argument("--advance-to", default=None, metavar="ISO8601_Z",
                         help="Before booting, move this board's GPS world clock and RTC forward to this UTC, "
                              "as if it had sat powered off until then (existing board only)")
@@ -1479,6 +1484,8 @@ def main():
         parser.error("--checkpoint-seconds must be 0 or greater")
     if not 0 <= args.gps_seed <= gps_sim.MAX_SEED:
         parser.error("--gps-seed must be 0 or a positive 64-bit integer")
+    if args.gps_fix_seconds is not None and not 0 <= args.gps_fix_seconds <= gps_sim.MAX_FIX_SECONDS:
+        parser.error(f"--gps-fix-seconds must be 0 to {gps_sim.MAX_FIX_SECONDS}")
     for define in args.define:
         if not DEFINE_PATTERN.fullmatch(define):
             parser.error(f"--define {define!r}: use NAME or NAME=NUMBER (capital letters, digits, underscores)")

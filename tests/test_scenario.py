@@ -209,6 +209,19 @@ class ValidationAndSelectionTests(unittest.TestCase):
             self.assertEqual(scenario.main([str(path), "--gps-seed", "0"]), 0)
         self.assertEqual(seen, [3, 9, 0])
 
+    def test_gps_fix_seconds_reaches_every_boot(self):
+        body = 'name = "fix"\ndescription = "d"\n{}\n[[step]]\nsleep = 1\n'
+        sc = scenario.load_scenario(self.write_toml("fix.toml", body.format("gps_fix_seconds = 0")), root=self.root)
+        for fresh in (True, False):
+            cmd = scenario.build_runner_command(sc, root=self.root, fresh=fresh)
+            self.assertEqual(cmd[cmd.index("--gps-fix-seconds") + 1], "0")
+        sc = scenario.load_scenario(self.write_toml("fix.toml", body.format("")), root=self.root)
+        self.assertNotIn("--gps-fix-seconds", scenario.build_runner_command(sc, root=self.root))
+        for bad in ("-1", "3601", "1.5", "true"):
+            path = self.write_toml("fix.toml", body.format(f"gps_fix_seconds = {bad}"))
+            with self.subTest(bad=bad), self.assertRaisesRegex(scenario.ValidationError, "gps_fix_seconds"):
+                scenario.load_scenario(path, root=self.root)
+
     def test_start_utc_display_tz_and_viewer_check_validation_and_commands(self):
         path = self.write_toml("ny.toml", (
             'name = "ny_sample"\ndescription = "New Year"\n'

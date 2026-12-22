@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # "route" follows the `sky` lines in the route file (clear sky if it has none); the others override them.
 SKY_MODES = {"off": 0, "on": 1, "weak": 2, "worst": 3, "urban": 4, "route": 5}
 SKY_NAMES = {code: name for name, code in SKY_MODES.items()}
+MAX_FIX_SECONDS = 3600
 MAX_SEED = 2**63 - 1
 COMMAND_HELP = "expected: sky on|off|weak|worst|urban|route | antenna|ack on|off | backup lose"
 BACKUP_STATE_VERSION = 1
@@ -98,7 +99,7 @@ class GpsModel:
             "create": ([], ct.c_void_p), "destroy": ([ct.c_void_p], None),
             "error": ([ct.c_void_p], ct.c_char_p),
             "load_route": ([ct.c_void_p, ct.c_char_p, ct.c_int64], ct.c_int),
-            "apply": ([ct.c_void_p, *([ct.c_int] * 4), ct.c_uint32, ct.c_uint64, ct.c_int64], ct.c_int),
+            "apply": ([ct.c_void_p, *([ct.c_int] * 4), ct.c_uint32, ct.c_uint32, ct.c_uint64, ct.c_int64], ct.c_int),
             "rebase": ([ct.c_void_p, ct.c_uint64, ct.c_int64], ct.c_int),
             "set_seed": ([ct.c_void_p, ct.c_uint64], ct.c_int), "sky_at": ([ct.c_void_p, ct.c_int64], ct.c_int),
             "lose_backup": ([ct.c_void_p], ct.c_int), "backup_lost": ([ct.c_void_p], ct.c_int),
@@ -113,7 +114,7 @@ class GpsModel:
         self.handle = self.lib.gps_create()
         if not self.handle:
             raise RuntimeError("Cannot allocate GPS model")
-        self.settings = dict(powered=True, antenna=True, sky=SKY_MODES["route"], ack=0, fix_ms=2000)
+        self.settings = dict(powered=True, antenna=True, sky=SKY_MODES["route"], ack=0, fix_ms=2000, cold_fix_ms=33000)
         self.buffer = ct.create_string_buffer(4096)
         self.backup_path = Path(backup_path) if backup_path else None
         self.backup_saved = False
@@ -133,7 +134,8 @@ class GpsModel:
 
     def apply(self, mono_ms, utc_ms):
         s = self.settings
-        self.check(self.lib.gps_apply(self.handle, int(s["powered"]), int(s["antenna"]), int(s["sky"]), s["ack"], s["fix_ms"], mono_ms, utc_ms))
+        self.check(self.lib.gps_apply(self.handle, int(s["powered"]), int(s["antenna"]), int(s["sky"]), s["ack"], s["fix_ms"], s["cold_fix_ms"],
+                                       mono_ms, utc_ms))
 
     def sky_now(self, utc_ms):
         """The reception in effect at this moment: the route's, or a typed override."""
@@ -143,7 +145,7 @@ class GpsModel:
         self.check(self.lib.gps_rebase(self.handle, mono_ms, utc_ms))
 
     def lose_backup(self):
-        """The backup supply goes too: the next receiver power-on has no UTC until a fix."""
+        """The backup supply goes too: the next receiver power-on is a cold start, with no UTC until a fix."""
         self.check(self.lib.gps_lose_backup(self.handle))
         self.sync_backup()
 
@@ -415,6 +417,9 @@ def serve(args):
     sky_arg = getattr(args, "sky", None)
     if sky_arg in SKY_MODES:
         model.settings["sky"] = SKY_MODES[sky_arg]
+    fix_seconds = getattr(args, "fix_seconds", None)
+    if isinstance(fix_seconds, int):
+        model.settings["fix_ms"] = model.settings["cold_fix_ms"] = fix_seconds * 1000
     if getattr(args, "antenna", None) == "off":
         model.settings["antenna"] = False
     if getattr(args, "ack", None) == "off":
@@ -540,6 +545,9 @@ def main():
     parser.add_argument("--sky", choices=tuple(SKY_MODES), default="route",
                         help="override the route's own `sky` lines (default: follow the route)")
     parser.add_argument("--seed", type=int, default=0, help="GPS noise seed: the same drive with different noise")
+    parser.add_argument("--fix-seconds", type=int, metavar="N",
+                        help="seconds of open sky from every power-on to the first fix "
+                             "(default: 2, or 33 after losing the backup)")
     parser.add_argument("--antenna", choices=("on", "off"), default="on")
     parser.add_argument("--ack", choices=("on", "off"), default="on")
     parser.add_argument("--start-utc", help="Initial world UTC (ISO-8601 with Z; fresh board only)")

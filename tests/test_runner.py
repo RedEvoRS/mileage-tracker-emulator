@@ -731,6 +731,10 @@ class FaultControlTests(unittest.TestCase):
         self.assertNotIn("--seed", gps_cmd)
         args.gps_seed = 7
         seeded = runner.gps_command(args, Path("/tmp/st"), 1, 3, 5, {"sky": "route", "antenna": "on", "ack": "on"})
+        self.assertNotIn("--fix-seconds", seeded)
+        args.gps_fix_seconds = 0
+        timed = runner.gps_command(args, Path("/tmp/st"), 1, 3, 5, {"sky": "route", "antenna": "on", "ack": "on"})
+        self.assertEqual(timed[timed.index("--fix-seconds") + 1], "0")
         self.assertEqual(seeded[seeded.index("--seed") + 1], "7")
         self.assertEqual(seeded[seeded.index("--sky") + 1], "route")
         self.assertEqual(gps_cmd[gps_cmd.index("--start-utc") + 1], "2025-12-31T23:57:27Z")

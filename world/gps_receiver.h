@@ -27,7 +27,9 @@ struct GpsSettings {
     GpsSkyQuality skyQuality = GpsSkyQuality::Clear; // Degraded modes retain a valid, noisy fix
     bool followRouteSky = false;  // true = the route's `sky` lines decide, instead of the two fields above
     GpsAckMode ackMode = GpsAckMode::Ack;
-    uint32_t timeToFixMs = 2000;  // hot start ~2 s; cold start ~33 s
+    // How long the receiver needs an open sky after power-on before its first fix.
+    uint32_t timeToFixMs = 2000;  // hot start, with the backup kept
+    uint32_t coldFixMs = 33000;   // cold start, after losing the backup
 };
 
 class GpsRoute {
@@ -59,7 +61,8 @@ private:
 // UTC is modelled apart from position. The board feeds the receiver's backup
 // domain (V_BCKP) from the battery, so by default its RTC keeps UTC across a
 // power cut and NMEA/NAV-PVT carry time before the first fix. loseBackup()
-// models that supply also going: the next power-on has no UTC until a fix.
+// models that supply also going: the next power-on has no UTC until a fix, and
+// that fix takes a cold start.
 class GpsReceiver {
 public:
     GpsReceiver();
@@ -110,6 +113,8 @@ private:
     bool utcValid_ = false;          // receiver knows UTC: from backup at power-on, or from a fix
     bool backupUtc_ = true;          // backup RTC holds UTC (retained by default, as on the board)
     bool backupLossPending_ = false; // loseBackup() takes effect at the next power-on
+    bool coldStart_ = false;         // this power-on began without the backup
+    uint64_t searchMs_ = 0, lastEpochAgeMs_ = 0; // time since power-on with a sky to search; age at the last epoch
     uint64_t powerOnMonoMs_ = 0, powerAgeMs_ = 0, lastMonoMs_ = 0, epochIndex_ = 0, txWireFreeUnits_ = 0;
     size_t txQueuedBytes_ = 0;
     std::deque<TxBurst> txQueue_;

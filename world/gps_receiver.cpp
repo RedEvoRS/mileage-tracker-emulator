@@ -328,6 +328,7 @@ void GpsReceiver::setRoute(const GpsRoute* route, int64_t routeStartUtcMs) { rou
 void GpsReceiver::initPowerOn(const WorldClock& now) {
     clockSynced_ = true;
     if (backupLossPending_) { backupUtc_ = false; backupLossPending_ = false; }
+    coldStart_ = !backupUtc_; searchMs_ = lastEpochAgeMs_ = 0;
     utcValid_ = backupUtc_; // hot start with backup: UTC before the first fix; lost backup: none until a fix
     powerOnMonoMs_ = lastMonoMs_ = now.monoMs; lastUtcMs_ = now.utcMs; powerAgeMs_ = 0;
     nextEpochUtcMs_ = (floorDiv(now.utcMs, 1000) + 1) * 1000;
@@ -494,8 +495,11 @@ void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
     startNoise(Noise::Fix, epochUtcMs);
     const GpsSky sky = skyAt(epochUtcMs);
     if (sky.quality == GpsSkyQuality::Clear) skyNoise_ = weakSpeedMps_ = 0.0;
-    const bool hasFix = settings_.antennaConnected && sky.visible &&
-                        (powerAgeMs_ + epochMonoMs - powerOnMonoMs_ >= settings_.timeToFixMs);
+    const bool searching = settings_.antennaConnected && sky.visible;
+    const uint64_t ageMs = powerAgeMs_ + epochMonoMs - powerOnMonoMs_;
+    if (searching) searchMs_ += ageMs - lastEpochAgeMs_;
+    lastEpochAgeMs_ = ageMs;
+    const bool hasFix = searching && searchMs_ >= (coldStart_ ? settings_.coldFixMs : settings_.timeToFixMs);
     if (hasFix) utcValid_ = backupUtc_ = true;
 
     GpsRoute::Sample s{kDefaultLat, kDefaultLon, 0.0, 0.0, kDefaultAltM};
