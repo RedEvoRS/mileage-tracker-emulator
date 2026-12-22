@@ -64,7 +64,7 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(clock.route_start_ns, BASE * 1_000_000)
 
     def test_time_before_the_startup_reset_is_left_out(self):
-        for attached_ns, before_reset_ns in ((0, 38_000_000), (2_000_000, 10_000_000), (7_000_000, 7_000_000)):
+        for attached_ns, before_reset_ns in ((0, 38_000_000), (2_000_000, 10_000_000), (7_000_000, 1_050_000_000)):
             with self.subTest(before_reset_ns=before_reset_ns):
                 self.path.unlink(missing_ok=True)
                 clock = self.clock(board_sim=True)
@@ -75,6 +75,23 @@ class ClockTests(unittest.TestCase):
                 clock.tick(500_000_000)
                 clock.tick(3_000_000, reset=True)  # a second early reset is the firmware's own
                 self.assertEqual(clock.now(), (3, BASE + 503))
+
+    def test_a_startup_reset_before_any_time_has_passed_counts_too(self):
+        clock = self.clock(board_sim=True)
+        clock.tick(0, reset=True)
+        clock.tick(500_000_000)
+        clock.tick(0, reset=True)  # the firmware's own
+        self.assertEqual(clock.now(), (0, BASE + 500))
+
+    def test_a_board_that_starts_powered_off_leaves_out_only_the_time_before_it_is_held(self):
+        clock = self.clock(board_sim=True)
+        clock.tick(2_000_000)
+        self.assertTrue(clock.tick(38_000_000, held=True))
+        self.assertEqual(clock.now(), (38, BASE))
+        clock.tick(60_038_000_000)
+        self.assertTrue(clock.tick(0, reset=True))  # powered on a minute later
+        self.assertEqual(clock.now(), (0, BASE + 60_000))
+        self.assertFalse(clock.tick(500_000_000, held=True))  # a later power-off is just time
 
     def test_without_the_board_simulator_an_early_reset_is_the_firmwares(self):
         clock = self.clock()
