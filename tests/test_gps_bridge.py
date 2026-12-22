@@ -49,8 +49,8 @@ class ClockTests(unittest.TestCase):
         self.route.write_text("origin 0 0\npark 1\n")
         self.wall = BASE * 1_000_000
 
-    def clock(self):
-        return gps.WorldClock(self.path, self.route, lambda: self.wall)
+    def clock(self, **options):
+        return gps.WorldClock(self.path, self.route, lambda: self.wall, **options)
 
     def test_reset_reanchors_without_rewinding_world_or_route(self):
         clock = self.clock()
@@ -67,7 +67,7 @@ class ClockTests(unittest.TestCase):
         for attached_ns, before_reset_ns in ((0, 38_000_000), (2_000_000, 10_000_000), (7_000_000, 7_000_000)):
             with self.subTest(before_reset_ns=before_reset_ns):
                 self.path.unlink(missing_ok=True)
-                clock = self.clock()
+                clock = self.clock(board_sim=True)
                 clock.tick(attached_ns)
                 clock.tick(before_reset_ns)
                 self.assertTrue(clock.tick(0, reset=True))
@@ -75,6 +75,13 @@ class ClockTests(unittest.TestCase):
                 clock.tick(500_000_000)
                 clock.tick(3_000_000, reset=True)  # a second early reset is the firmware's own
                 self.assertEqual(clock.now(), (3, BASE + 503))
+
+    def test_without_the_board_simulator_an_early_reset_is_the_firmwares(self):
+        clock = self.clock()
+        clock.tick(0)
+        clock.tick(500_000_000)
+        self.assertTrue(clock.tick(0, reset=True))
+        self.assertEqual(clock.now(), (0, BASE + 500))
 
     def test_reopen_advances_only_host_downtime(self):
         clock = self.clock()
@@ -302,6 +309,20 @@ class ColdStartTests(unittest.TestCase):
                                 self.assertEqual(self.first_fix(model, 0, start), expected)
                         finally:
                             model.close()
+
+    def test_a_fix_before_the_startup_reset_does_not_restore_the_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gps_backup.json"
+            gps.save_backup_lost(path, True)
+            start = BASE + 990
+            model = gps.GpsModel(LIBRARY, ROOT / "routes/short_hop.route", start, path)
+            self.addCleanup(model.close)
+            model.settings["cold_fix_ms"] = 0
+            model.apply(0, start)
+            model.to_firmware(38, start + 38)
+            self.assertFalse(model.backup_lost())  # a fix came 10 ms in
+            model.rebase(0, start)
+            self.assertTrue(model.backup_lost())
 
 
 @unittest.skipIf(NO_LIBRARY, NO_LIBRARY)

@@ -592,6 +592,8 @@ def gps_command(args, state, uart, cosim, gps_control, gps_state, *, start_utc=N
                "--world-state", str(state / "world.json"), "--backup-state", str(state / GPS_BACKUP_NAME)]
     if args.fast:
         command += ["--fast"]
+    if args.board_sim:
+        command += ["--board-sim"]
     if seed := getattr(args, "gps_seed", 0):
         command += ["--seed", str(seed)]
     if (fix_seconds := getattr(args, "gps_fix_seconds", None)) is not None:

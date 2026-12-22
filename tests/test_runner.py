@@ -724,6 +724,7 @@ class FaultControlTests(unittest.TestCase):
                                      {"sky": "off", "antenna": "off", "ack": "off"},
                                      start_utc="2025-12-31T23:57:27Z")
         self.assertIn("--control", gps_cmd)
+        self.assertIn("--board-sim", gps_cmd)
         self.assertEqual(gps_cmd[gps_cmd.index("--control") + 1], "127.0.0.1:5")
         self.assertEqual(gps_cmd[gps_cmd.index("--sky") + 1], "off")
         self.assertEqual(gps_cmd[gps_cmd.index("--antenna") + 1], "off")

@@ -181,7 +181,7 @@ def whole_second(ns):
 
 
 # board_sim.py resets the chip once, just after every part has attached, and the
-# firmware only starts after that. A first reset this early is that one.
+# firmware only starts after that. With it running, a first reset this early is that one.
 STARTUP_RESET_NS = 1_000_000_000
 
 
@@ -191,7 +191,7 @@ class WorldClock:
     Fixes come on whole UTC seconds, so a route starts on one too. Otherwise the
     fraction of a second the PC happened to be at would move every fix along the road.
     """
-    def __init__(self, path, route, wall_ns=time.time_ns, start_utc_ns=None):
+    def __init__(self, path, route, wall_ns=time.time_ns, start_utc_ns=None, board_sim=False):
         self.path, self.wall_ns = Path(path), wall_ns
         wall = wall_ns()
         key = hashlib.sha256(Path(route).read_bytes()).hexdigest()
@@ -208,7 +208,7 @@ class WorldClock:
             self.utc_ns, self.route_start_ns = origin, origin
         self.route_key = key
         self.last_sim_ns = None
-        self.starting = True  # until the first reset
+        self.starting = board_sim  # until the first reset
         self.save()
 
     def tick(self, sim_ns, reset=False):
@@ -409,7 +409,7 @@ def connect_with_retry(host, port, timeout_s, on_wait=None):
 def serve(args):
     start_utc = getattr(args, "start_utc", None)
     start_utc_ns = viewer_sim.parse_start_utc(start_utc) if isinstance(start_utc, str) and start_utc else None
-    world = WorldClock(args.world_state, args.route, start_utc_ns=start_utc_ns)
+    world = WorldClock(args.world_state, args.route, start_utc_ns=start_utc_ns, board_sim=args.board_sim)
     backup_state = getattr(args, "backup_state", None)
     backup_path = backup_state if isinstance(backup_state, (str, Path)) and str(backup_state) else None
     seed = getattr(args, "seed", 0)
@@ -536,6 +536,8 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--cosim", required=True, help="ESP-EMU HOST:PORT (also used at normal speed)")
     parser.add_argument("--fast", action="store_true")
+    parser.add_argument("--board-sim", action="store_true",
+                        help="board_sim.py is running: leave the time before its one start-up reset out of world UTC")
     parser.add_argument("--quantum-ms", type=float, default=25)
     parser.add_argument("--connect-timeout", type=float, default=60)
     parser.add_argument("--route", type=Path, default=ROOT / "routes/quick_trip.route")

@@ -387,9 +387,14 @@ void GpsReceiver::loseBackup() { backupLossPending_ = true; }
 void GpsReceiver::rebaseClock(const WorldClock& now) {
     if (settings_.powered && clockSynced_ && now.utcMs < lastUtcMs_) {
         // The world clock only goes back when it leaves out the start-up before the
-        // first reset. The receiver leaves it out too: it powers on now.
+        // first reset. The receiver leaves it out too: it powers on now, with its
+        // backup as it was before. A loss since then still waits for the next power-on.
+        const bool lossPending = backupLossPending_;
+        backupUtc_ = !coldStart_;
+        backupLossPending_ = false;
         resetOnPowerOff();
         initPowerOn(now);
+        backupLossPending_ = lossPending;
         return;
     }
     // Pending UART bytes keep their remaining wire delay; UTC epochs and RAM

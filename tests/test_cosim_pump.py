@@ -359,7 +359,7 @@ class ServeTests(PumpCase):
             route.write_text("origin 0 0\npark 3\n")
             args = argparse.Namespace(world_state=Path(tmp) / "world.json", route=route, library=LIBRARY,
                                       host="127.0.0.1", port=ports[0], cosim=f"127.0.0.1:{ports[1]}",
-                                      control=f"127.0.0.1:{ports[2]}", connect_timeout=5, fast=True, quantum_ms=25,
+                                      control=f"127.0.0.1:{ports[2]}", connect_timeout=5, fast=True, quantum_ms=25, board_sim=True,
                                       start_utc="2025-06-01T00:00:00Z")
             thread, output = threading.Thread(target=emulator), io.StringIO()
             thread.start()
