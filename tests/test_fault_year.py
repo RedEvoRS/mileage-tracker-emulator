@@ -130,13 +130,13 @@ class FakeDriver:
 
 
 class SessionTests(unittest.TestCase):
-    def run_first(self, *drives):
+    def run_first(self, *drives, driver=FakeDriver):
         plan = fault_year.plan_day("2026-07-08T08:00", list(drives), TZ)
         with tempfile.TemporaryDirectory() as temp:
             runner = fault_year.FaultRunner(Namespace(board="b", tracker_dir=None, server_python=None,
                                                       display_tz="UTC", build_timeout=5))
             runner.state = Path(temp)
-            runner.scenario = Namespace(RunnerDriver=FakeDriver, StepFailure=RuntimeError)
+            runner.scenario = Namespace(RunnerDriver=driver, StepFailure=RuntimeError)
             with mock.patch.object(fault_year.time, "monotonic", side_effect=iter(n / 50 for n in range(10**6))):
                 session = runner.run_session(plan, 0, Path("r.route"), {"sessions": []}, fresh_start="x")
             cold = (Path(temp) / "gps_backup.json").exists()
@@ -156,8 +156,34 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(FakeDriver.last.sent, ["usb off", "usb on", "usb off", "quit"])
         self.assertEqual(session["power_offs"], 2)
 
+    def test_a_power_off_just_before_the_car_returns_does_not_end_the_session(self):
+        class LateLine(FakeDriver):
+            """The chip stops while "usb on" is on its way, so its line is read after the command."""
+            def send_command(self, command, *args, **kwargs):
+                if command == "usb on":
+                    self.events.append(("runner", year_sim.CHIP_STOPPED))
+                return super().send_command(command, *args, **kwargs)
+
+        _plan, session, _cold = self.run_first(*fault_year.car_returns(595), driver=LateLine)
+        self.assertEqual(session["power_offs"], 2)
+        self.assertEqual([c[2] for c in session["commands"] if c[1] is not None], ["usb off", "usb on", "usb off"])
+
     def test_a_cold_drive_loses_the_gps_backup_before_the_boot(self):
         self.assertTrue(self.run_first(drive(10, cold=True))[2])
+
+
+class GroupTests(unittest.TestCase):
+    def test_a_leftover_stop_file_is_an_error_and_keeps_the_results(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(fault_year, "ROOT", Path(temp)), \
+                mock.patch.object(year_sim, "delete_board") as delete, \
+                mock.patch.object(fault_year.subprocess, "Popen") as popen:
+            stop = Path(temp) / "work/year/faults/stop"
+            stop.parent.mkdir(parents=True)
+            stop.touch()
+            with self.assertRaisesRegex(SystemExit, "remove it"):
+                fault_year.main(["--fresh"])
+        delete.assert_not_called()
+        popen.assert_not_called()
 
 
 class ReviewTests(unittest.TestCase):
@@ -209,7 +235,8 @@ class ReviewTests(unittest.TestCase):
             {"date": "2026-04-06", "anomalies": [], "drives": self.drives, "windows": self.windows,
              "sessions": sessions}) + "\n")
         with mock.patch.object(fault_review, "viewer_miles", return_value=viewer):
-            result = fault_review.review_board("faults-idle", root=self.root, viewer=None if viewer is None else ("a", "b"))
+            result = fault_review.review_board("faults-idle", ["2026-04-06"], root=self.root,
+                                               viewer=None if viewer is None else ("a", "b"))
         fault_review.format_board(result, [])  # must not fail on any of these
         return result, [d for s in result["sessions"] for d in s["drives"]]
 
@@ -254,6 +281,27 @@ class ReviewTests(unittest.TestCase):
         miles = 5000 / year_sim.MI
         _result, drives = self.review(viewer={names[0]: miles, names[1]: miles - 0.01})
         self.assertEqual([d["flags"] for d in drives], [[], ["viewer"]])
+
+    def report(self, *options, planned=("2026-04-06",)):
+        groups = {"idle": [(f"{date}T08:00", []) for date in planned], "mix-1": [("2026-05-01T08:00", [])]}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(fault_review, "GROUPS", groups):
+            status = fault_review.main(["--root", str(self.root), "--no-viewer", *options])
+        return status, out.getvalue()
+
+    def test_days_and_groups_without_results_are_flagged(self):
+        self.full(0), self.full(1)
+        self.review()
+        self.assertEqual(self.report("--group", "idle")[0], 0)
+        status, text = self.report()
+        self.assertEqual(status, 1)
+        self.assertIn("no results for faults-mix-1", text)
+        with (self.work / "days.jsonl").open("a") as log:
+            log.write(json.dumps({"date": "2026-04-07", "skipped": "already past"}) + "\n")
+        status, text = self.report("--group", "idle", planned=("2026-04-06", "2026-04-07", "2026-04-08"))
+        self.assertEqual(status, 1)
+        self.assertIn("PROBLEM 2026-04-07: skipped, already past", text)
+        self.assertIn("PROBLEM 2026-04-08: not driven yet", text)
 
     def test_the_report_ends_with_status_1_when_a_drive_is_flagged(self):
         self.full(0)

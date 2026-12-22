@@ -681,7 +681,7 @@ every time. Poor reception is written into the generated routes as `sky` lines
 ([world/GPS.md](world/GPS.md)), so it comes at the same point of the drive each run;
 the ignition and the server are switched by timed console commands, a second or two
 either way. Run the same command again without `--fresh` to carry on after a stop. Creating
-`work/year/<board>/stop` stops all the groups between days.
+`work/year/<board>/stop` stops all the groups between days; remove it before you carry on.
 
 The dates are in 2026, and the clock changes are the ones in the United States.
 `--tracker-dir` picks the tracker checkout, so you can compare a fix with the version
@@ -695,8 +695,9 @@ or miles that are off by 0.05 or more. For each drive it also shows:
 - every gap in the track, with the road miles driven during it
 - uploads, failed tries, and how long after ignition off the board powered itself off
 
-After the drives come trips that belong to no drive, duplicates, and the warnings the
-board sent to the server. Some drives lose miles for a good reason: nothing can be
+After the drives come planned days that were skipped or not driven yet, trips that
+belong to no drive, duplicates, and the warnings the board sent to the server. Groups
+without results are named at the end; use `--group` to review only the ones you ran. Some drives lose miles for a good reason: nothing can be
 recorded without a GPS fix. The review only shows what is missing, so read the note on
 the drive before you call it a bug. Use `--no-viewer` to skip the viewer. Exit status is
 0 when nothing is marked, 1 when something is, and 2 when the results can't be read.

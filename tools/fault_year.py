@@ -399,6 +399,7 @@ class FaultRunner(year_sim.YearRunner):
                 reply = driver.send_command(command, "ok", None, 30, deadline, label)
                 session["commands"].append([at, current, command, reply[:60]])
                 if command == IGNITION_ON:
+                    scan()  # a power-off just before this belongs to the boot that has ended
                     session["powered_off"] = False
             end = time.monotonic() + IDLE_LIMIT_S
             while not session["powered_off"]:
@@ -456,8 +457,11 @@ def run_groups(args, names):
     """Run each group in its own process and wait for them all."""
     logs = ROOT / "work/year" / args.board
     logs.mkdir(parents=True, exist_ok=True)
+    stop = logs / "stop"
+    if stop.exists():  # before --fresh deletes anything
+        raise SystemExit(f"{stop} is still there from an earlier stop; remove it and run the command again")
     options = ["--board", args.board, "--display-tz", args.display_tz, "--origin", args.origin,
-               "--build-timeout", str(args.build_timeout), "--stop-file", str(logs / "stop")]
+               "--build-timeout", str(args.build_timeout), "--stop-file", str(stop)]
     for flag, value in (("--tracker-dir", args.tracker_dir), ("--server-python", args.server_python)):
         if value:
             options += [flag, str(value)]
@@ -485,8 +489,11 @@ def run_groups(args, names):
     if failed:
         print(f"Groups that stopped with an error: {', '.join(failed)} "
               f"(see work/year/{args.board}/<group>.console.log)")
+    if stop.exists():
+        print(f"Stopped between days. Remove {stop} and run without --fresh to continue.")
     print("Compare the drives with what was recorded: python3 tools/fault_review.py"
-          + (f" --board {args.board}" if args.board != "faults" else ""))
+          + (f" --board {args.board}" if args.board != "faults" else "")
+          + "".join(f" --group {name}" for name in names if len(names) < len(GROUPS)))
     return int(bool(failed))
 
 

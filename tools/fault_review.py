@@ -5,7 +5,7 @@ Reads `work/year/<board>-<group>/` and `state/<board>-<group>/` and changes noth
 opens a temporary copy of the trips. A drive is flagged when it has no trip or more than one, when its
 miles are off by 0.05 or more, or when the viewer shows other miles than the server stored. For each
 drive it also lists the miles driven before the recording started and after it ended, and every gap in
-the track with the road miles driven during it.
+the track with the road miles driven during it. Planned days and groups that have no result are flagged too.
 
     python3 tools/fault_review.py                  # every group of the default board name
     python3 tools/fault_review.py --group gps-a    # one group
@@ -138,16 +138,24 @@ def review_drive(drive, session, route, trips, exports):
     return row
 
 
-def review_board(board, *, root=ROOT, viewer=None):
-    """Every saved drive of one board. `viewer` is (tracker_dir, server_python), or None to skip the viewer."""
+def review_board(board, planned, *, root=ROOT, viewer=None):
+    """Every saved drive of one board. `planned` has the dates it should have driven.
+
+    `viewer` is (tracker_dir, server_python), or None to skip the viewer.
+    """
     work, state = root / "work/year" / board, root / "state" / board
     tz = json.loads((work / "settings.json").read_text(encoding="utf-8"))["display_tz"]
     trips = load_trips(state / "data")
     exports = viewer_miles(state, trips, tz, *viewer) if viewer else None
     result = {"board": board, "tz": tz, "sessions": [], "problems": [], "trips": len(trips)}
     used = set()
-    days = [d for d in year_sim.load_records(work) if "skipped" not in d]
+    days = year_sim.load_records(work)
+    done = {day["date"] for day in days}
+    result["problems"] += [f"{date}: not driven yet" for date in planned if date not in done]
     for day in days:
+        if "skipped" in day:
+            result["problems"].append(f"{day['date']}: skipped, {day['skipped']}")
+            continue
         route = RouteSchedule.from_file(work / "routes" / f"{day['date']}.route")
         result["problems"] += [f"{day['date']}: {a}" for a in day["anomalies"]]
         for session, (on, off) in zip(day["sessions"], day["windows"], strict=True):
@@ -252,15 +260,16 @@ def main(argv=None):
                         default=os.environ.get("SERVER_PYTHON", Path.home() / "venv-mileage/bin/python"))
     parser.add_argument("--no-viewer", action="store_true", help="Skip the viewer check")
     args = parser.parse_args(argv)
-    boards = [f"{args.board}-{name}" for name in dict.fromkeys(args.group or GROUPS)]
-    boards = [b for b in boards if (args.root / "work/year" / b / "days.jsonl").exists()]
+    planned = {f"{args.board}-{name}": [local[:10] for local, _drives in GROUPS[name]]
+               for name in dict.fromkeys(args.group or GROUPS)}
+    boards = [b for b in planned if (args.root / "work/year" / b / "days.jsonl").exists()]
     if not boards:
         parser.error(f"no results for {args.board}: run tools/fault_year.py first")
     viewer = None if args.no_viewer else (args.tracker_dir, args.server_python)
     results = []
     try:
         for board in boards:
-            result = review_board(board, root=args.root, viewer=viewer)
+            result = review_board(board, planned[board], root=args.root, viewer=viewer)
             results.append(result)
             print("\n".join(format_board(result, warning_events(args.root / "state" / board))), flush=True)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, ET.ParseError, subprocess.TimeoutExpired) as exc:
@@ -271,7 +280,10 @@ def main(argv=None):
     print("\n" + "\n".join(year_sim.format_diagnostics(found, len(sessions))))
     print(f"\n{len(drives)} drives, {sum(d['route_mi'] for d in drives):.2f} mi; server "
           f"{sum(d['server_mi'] for d in drives):.2f} mi; {sum(bool(d['flags']) for d in drives)} drives flagged")
-    return int(any(map(flagged, results)))
+    missing = [b for b in planned if b not in boards]
+    if missing:
+        print(f"PROBLEM no results for {', '.join(missing)}")
+    return int(bool(missing) or any(map(flagged, results)))
 
 
 if __name__ == "__main__":
