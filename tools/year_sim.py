@@ -885,8 +885,8 @@ def stop_on_signals():
     board's process is told twice: by the terminal and by the parent.
     """
     numbers = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)]
-    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) == signal.SIG_IGN:
-        numbers.remove(signal.SIGHUP)  # started with nohup
+    # nohup ignores SIGHUP, and a script ignores SIGINT for what it starts with "&"; both mean to keep it running
+    numbers = [number for number in numbers if signal.getsignal(number) != signal.SIG_IGN]
 
     def interrupt(_signum, _frame):
         global stop_requested
@@ -947,7 +947,7 @@ def run_parallel(args, plans):
             log.close()
     except KeyboardInterrupt:
         for _name, proc, _log in children:
-            proc.send_signal(signal.SIGINT)
+            proc.terminate()  # not SIGINT, which may be ignored
         for _name, proc, log in children:
             proc.wait()
             log.close()

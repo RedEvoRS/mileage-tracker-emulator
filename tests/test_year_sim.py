@@ -620,8 +620,10 @@ class ErrorLineTests(unittest.TestCase):
 class StopTests(unittest.TestCase):
     # A tool with the drive itself replaced by one that takes a moment to shut down
     STUB = """
-import sys, time
+import signal, sys, time
 from pathlib import Path
+for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+    signal.signal(getattr(signal, name), signal.SIG_IGN if name == {ignored!r} else signal.SIG_DFL)
 import signal
 sys.path[:0] = [{tools!r}]
 import fault_year, year_sim
@@ -644,8 +646,13 @@ sys.exit({tool}.main({options!r}))
             board = year_sim.YearRunner(Namespace(board="b", origin="45 -93 260"))
             board.routes.mkdir(parents=True)
 
+            for number in (signal.SIGINT, signal.SIGTERM, *([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])):
+                self.addCleanup(signal.signal, number, signal.getsignal(number))
+            year_sim.stop_on_signals()
+
             def dropped(*_args, **_kwargs):
-                year_sim.stop_requested = True
+                with contextlib.suppress(KeyboardInterrupt):
+                    signal.raise_signal(signal.SIGTERM)
             with mock.patch.object(board, "run_session", side_effect=dropped) as session, \
                     mock.patch.object(year_sim, "world_state", return_value={
                         "utc_ns": 0, "saved_wall_ns": time.time_ns(), "route_start_ns": 0}), \
@@ -654,13 +661,22 @@ sys.exit({tool}.main({options!r}))
         self.assertGreater(len(plan.windows), 1)
         session.assert_called_once()
 
+    def test_a_stop_while_one_board_is_deleted_ends_cleanly(self):
+        with mock.patch.object(year_sim, "delete_board", side_effect=KeyboardInterrupt), \
+                mock.patch.object(year_sim, "stop_on_signals"), mock.patch.object(year_sim, "YearRunner") as board, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(year_sim.main(["--fresh"]), 130)
+        self.assertIn("Stopped", out.getvalue())
+        board.assert_not_called()
+
     OPTIONS = {"year_sim": ["--stop-file", "x"], "fault_year": ["--group", "idle", "--stop-file", "x"]}
 
-    def stopped_by(self, tool, *signals, command=(sys.executable,)):
+    def stopped_by(self, tool, *signals, ignored=None):
         """A drive that gets these signals 0.2 s apart: its status, its output, and if it still ran before the last."""
         with tempfile.TemporaryDirectory() as temp:
-            stub = self.STUB.format(tools=str(ROOT / "tools"), root=temp, tool=tool, options=self.OPTIONS[tool])
-            with subprocess.Popen([*command, "-c", stub], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stub = self.STUB.format(tools=str(ROOT / "tools"), root=temp, tool=tool, options=self.OPTIONS[tool],
+                                    ignored=ignored)
+            with subprocess.Popen([sys.executable, "-c", stub], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   text=True) as process:
                 self.assertEqual(process.stdout.readline(), "driving\n")
                 for number in signals:
@@ -679,13 +695,14 @@ sys.exit({tool}.main({options!r}))
                     self.assertIn("shut down", rest)
                     self.assertIn("Stopped", rest)
 
-    def test_a_run_started_with_nohup_outlives_the_terminal(self):
-        code = "import signal, sys; signal.signal(signal.SIGHUP, signal.SIG_IGN); import os; os.execv(sys.argv[1], sys.argv[1:])"
-        status, rest, running = self.stopped_by("year_sim", *[signal.SIGHUP] * 5, signal.SIGINT,
-                                                command=(sys.executable, "-c", code, sys.executable))
-        self.assertTrue(running)  # a shutdown takes half a second, and the hang-ups lasted a second
-        self.assertEqual(status, 130)
-        self.assertIn("shut down", rest)
+    def test_a_signal_ignored_at_the_start_stays_ignored(self):
+        for ignored in ("SIGHUP", "SIGINT"):  # nohup, and a script's background job
+            with self.subTest(ignored=ignored):
+                status, rest, running = self.stopped_by("year_sim", *[getattr(signal, ignored)] * 5, signal.SIGTERM,
+                                                        ignored=ignored)
+                self.assertTrue(running)  # a shutdown takes half a second, and the signals lasted a second
+                self.assertEqual(status, 130)
+                self.assertIn("shut down", rest)
 
 
 if __name__ == "__main__":

@@ -29,7 +29,6 @@ import os
 from pathlib import Path
 import random
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -486,7 +485,7 @@ def run_groups(args, names):
         failed = [name for name, process in children if process.wait()]
     except KeyboardInterrupt:
         for _name, process in children:
-            process.send_signal(signal.SIGINT)
+            process.terminate()  # not SIGINT, which may be ignored
         for _name, process in children:
             process.wait()
         if args.fresh:  # it may have stopped part-way through the deleting
