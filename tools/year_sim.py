@@ -867,15 +867,22 @@ def delete_board(board):
     shutil.rmtree(ROOT / "state" / board, ignore_errors=True)
 
 
-def interrupt_once():
-    """Ctrl-C stops a run, and pressing it again doesn't cut the shutdown short.
+def stop_on_signals():
+    """Ctrl-C, `kill` and a closed terminal all stop a run, and only the first one counts.
 
-    In a parallel run each board's process gets it twice: from the terminal and from the parent.
+    Ending at once would leave the emulator running, as it has its own session. In a parallel run each
+    board's process is told twice: by the terminal and by the parent.
     """
+    numbers = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)]
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) == signal.SIG_IGN:
+        numbers.remove(signal.SIGHUP)  # started with nohup
+
     def interrupt(_signum, _frame):
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        for number in numbers:
+            signal.signal(number, signal.SIG_IGN)
         raise KeyboardInterrupt
-    signal.signal(signal.SIGINT, interrupt)
+    for number in numbers:
+        signal.signal(number, interrupt)
 
 
 def print_stopped(args):
@@ -1015,7 +1022,7 @@ def main(argv=None):
     if args.report:
         write_combined(args, plans)
         return 0
-    interrupt_once()
+    stop_on_signals()
     if args.parallel > 1:
         return run_parallel(args, plans)
     if args.fresh:

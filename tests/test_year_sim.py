@@ -600,7 +600,7 @@ class ErrorLineTests(unittest.TestCase):
 
 
 @unittest.skipIf(os.name == "nt", "POSIX signals")
-class CtrlCTests(unittest.TestCase):
+class StopTests(unittest.TestCase):
     # A tool with the drive itself replaced by one that takes a moment to shut down
     STUB = """
 import sys, time
@@ -620,19 +620,38 @@ year_sim.YearRunner.run = run
 sys.exit({tool}.main({options!r}))
 """
 
-    def test_a_second_ctrl_c_does_not_cut_the_shutdown_short(self):
-        for tool, options in (("year_sim", ["--stop-file", "x"]), ("fault_year", ["--group", "idle", "--stop-file", "x"])):
-            with self.subTest(tool=tool), tempfile.TemporaryDirectory() as temp:
-                stub = self.STUB.format(tools=str(ROOT / "tools"), root=temp, tool=tool, options=options)
-                with subprocess.Popen([sys.executable, "-c", stub], stdout=subprocess.PIPE, text=True) as process:
-                    self.assertEqual(process.stdout.readline(), "driving\n")
-                    process.send_signal(signal.SIGINT)
+    OPTIONS = {"year_sim": ["--stop-file", "x"], "fault_year": ["--group", "idle", "--stop-file", "x"]}
+
+    def stopped_by(self, tool, *signals, command=(sys.executable,)):
+        """A drive that gets these signals 0.2 s apart: its status, its output, and if it still ran before the last."""
+        with tempfile.TemporaryDirectory() as temp:
+            stub = self.STUB.format(tools=str(ROOT / "tools"), root=temp, tool=tool, options=self.OPTIONS[tool])
+            with subprocess.Popen([*command, "-c", stub], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  text=True) as process:
+                self.assertEqual(process.stdout.readline(), "driving\n")
+                for number in signals:
+                    running = process.poll() is None
+                    process.send_signal(number)
                     time.sleep(0.2)
-                    process.send_signal(signal.SIGINT)
-                    rest = process.stdout.read()
-                self.assertEqual(process.returncode, 130)
-                self.assertIn("shut down", rest)
-                self.assertIn("Stopped", rest)
+                rest = process.stdout.read()
+        return process.returncode, rest, running
+
+    def test_every_stop_finishes_the_shutdown_even_when_it_is_repeated(self):
+        for tool in self.OPTIONS:
+            for first in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                with self.subTest(tool=tool, first=first.name):
+                    status, rest, _running = self.stopped_by(tool, first, signal.SIGINT)
+                    self.assertEqual(status, 130)
+                    self.assertIn("shut down", rest)
+                    self.assertIn("Stopped", rest)
+
+    def test_a_run_started_with_nohup_outlives_the_terminal(self):
+        code = "import signal, sys; signal.signal(signal.SIGHUP, signal.SIG_IGN); import os; os.execv(sys.argv[1], sys.argv[1:])"
+        status, rest, running = self.stopped_by("year_sim", *[signal.SIGHUP] * 5, signal.SIGINT,
+                                                command=(sys.executable, "-c", code, sys.executable))
+        self.assertTrue(running)  # a shutdown takes half a second, and the hang-ups lasted a second
+        self.assertEqual(status, 130)
+        self.assertIn("shut down", rest)
 
 
 if __name__ == "__main__":
