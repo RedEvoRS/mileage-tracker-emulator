@@ -10,6 +10,7 @@ from pathlib import Path
 import signal
 import sqlite3
 import struct
+import subprocess
 import sys
 from types import SimpleNamespace
 import tempfile
@@ -269,6 +270,44 @@ class RunnerTests(unittest.TestCase):
             self.assertIsNotNone(runner.DEFINE_PATTERN.fullmatch(good), good)
         for bad in ("lower", "X=abc", "X=1 -DY", "X;rm", "_X", "X=", "-DX", "X=\"1\""):
             self.assertIsNone(runner.DEFINE_PATTERN.fullmatch(bad), bad)
+
+
+class PortTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        for name, value in (("ROOT", self.root), ("claimed_ports", set()), ("PORTS", range(20000, 20004))):
+            patcher = patch.object(runner, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_ports_are_free_and_not_picked_twice_or_saved_by_another_board(self):
+        board = self.root / "state/other"
+        board.mkdir(parents=True)
+        (board / "run.json").write_text('{"port": 20001}')
+        with runner.socket.socket() as busy, patch.object(runner, "claim_port", side_effect=lambda port: not runner.claimed_ports.add(port)):
+            busy.bind(("127.0.0.1", 20002))
+            self.assertEqual({runner.free_port(), runner.free_port()}, {20000, 20003})
+            with self.assertRaisesRegex(RuntimeError, "no free port"):
+                runner.free_port()
+
+    @unittest.skipIf(os.name == "nt", "port claims use fcntl")
+    def test_another_runner_cannot_pick_a_port_until_the_first_one_ends(self):
+        script = "import runpy, sys; m = runpy.run_path(sys.argv[1]); print(m['claim_port'](20000), flush=True); input()"
+        with patch.dict(os.environ, TMPDIR=str(self.root)), patch.object(tempfile, "tempdir", None), \
+                patch.object(runner, "port_claims", None):
+            other = subprocess.Popen([sys.executable, "-c", script, runner.__file__],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            self.addCleanup(other.stdout.close)
+            self.addCleanup(other.wait)
+            self.addCleanup(other.kill)
+            self.assertEqual(other.stdout.readline(), "True\n")
+            self.assertFalse(runner.claim_port(20000))
+            self.assertTrue(runner.claim_port(20001))
+            other.communicate("\n")
+            self.assertTrue(runner.claim_port(20000))
+            runner.port_claims.close()
 
 
 class ShutdownSignalTests(unittest.TestCase):
