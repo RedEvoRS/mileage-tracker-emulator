@@ -1593,6 +1593,8 @@ def main():
         for flag, port in (("--web", args.web), ("--viewer", args.viewer)):
             if port and not claim_port(port):
                 parser.error(f"{flag} port {port} belongs to another running board; choose another one")
+        if args.web == 0:
+            args.web = free_port()
         path = state / "run.json"
         if path.exists():
             config = json.loads(path.read_text())

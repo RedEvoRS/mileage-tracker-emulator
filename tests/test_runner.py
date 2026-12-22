@@ -1090,10 +1090,12 @@ class TimeTzAndViewerTests(unittest.TestCase):
             (state / "world.json").unlink()
             seen_configs = []
 
-            def fake_run(_args, _state, cfg, _m, _e, lock_fd=None):
+            def fake_run(args, _state, cfg, _m, _e, lock_fd=None):
                 seen_configs.append(dict(cfg))
+                if args.web is not None:
+                    self.assertIn(args.web, runner.claimed_ports)  # a bare --web picks its port like the others
 
-            for extra in (["--display-tz", "America/New_York"], [], ["--display-tz", "Europe/Berlin"]):
+            for extra in (["--display-tz", "America/New_York"], ["--web"], ["--display-tz", "Europe/Berlin"]):
                 argv = ["run.py", "--board", "tz-01", "--route", str(route), *extra]
                 with patch.object(runner, "ROOT", root), patch("sys.argv", argv), \
                         patch.object(runner.shutil, "which", return_value="compiler"), \
