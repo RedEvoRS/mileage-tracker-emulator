@@ -55,6 +55,8 @@ def load_trips(data):
             continue
         for path in folder.glob("*.json"):
             info = json.loads(path.read_text(encoding="utf-8"))
+            if not (info["start_time"] and info["end_time"]):  # the server found a track point without a time
+                raise ValueError(f"trip {path.name} has no start or end time")
             trips.append({"id": info["trip_id"], "start": seconds(info["start_time"]), "end": seconds(info["end_time"]),
                           "mi": float(info["distance_miles"]), "sha": info.get("gpx_sha256"),
                           "gpx": path.with_name(info["gpx_file"])})
@@ -197,12 +199,9 @@ def warning_events(state):
     path = state / "data/diagnostics/events.db"
     if not path.is_file():
         return []
-    try:
-        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
-            rows = db.execute("SELECT code, severity, boot_id, canonical_json FROM events "
-                              "ORDER BY received_at, sequence").fetchall()
-    except sqlite3.Error as exc:
-        return [f"can't read the diagnostics database: {exc}"]
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
+        rows = db.execute("SELECT code, severity, boot_id, canonical_json FROM events "
+                          "ORDER BY received_at, sequence").fetchall()
     events = [(code, severity, boot, json.loads(text)) for code, severity, boot, text in rows]
     order = {}
     for code, _severity, boot, event in events:
@@ -272,7 +271,10 @@ def main(argv=None):
             result = review_board(board, planned[board], root=args.root, viewer=viewer)
             results.append(result)
             print("\n".join(format_board(result, warning_events(args.root / "state" / board))), flush=True)
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, ET.ParseError, subprocess.TimeoutExpired) as exc:
+    except SystemExit as exc:  # a damaged days.jsonl; the message names the line
+        parser.error(str(exc))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, ET.ParseError, sqlite3.Error,
+            subprocess.TimeoutExpired) as exc:
         parser.error(f"{board}: {type(exc).__name__}: {exc}")
     sessions = [s for r in results for s in r["sessions"]]
     drives = [d for s in sessions for d in s["drives"]]
@@ -283,6 +285,8 @@ def main(argv=None):
     missing = [b for b in planned if b not in boards]
     if missing:
         print(f"PROBLEM no results for {', '.join(missing)}")
+    if any(why.startswith("can't read") for why in found["problems"].values()):
+        return 2  # part of a diagnostics database is damaged; the report above says so
     return int(bool(missing) or any(map(flagged, results)))
 
 
