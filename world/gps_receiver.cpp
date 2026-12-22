@@ -491,9 +491,6 @@ void GpsReceiver::advanceEpochs(const WorldClock& now) {
 void GpsReceiver::emitEpoch(uint64_t epochMonoMs, int64_t epochUtcMs) {
     const uint64_t idx = epochIndex_;
     auto due = [idx](uint8_t r) { return r > 0 && (idx % r) == 0; };
-    if (!due(config_.rateRmc) && !due(config_.rateGga) && !due(config_.rateGsv) && !due(config_.rateGsa) &&
-        !due(config_.rateVtg) && !due(config_.rateGll) && !due(config_.rateNavPvt)) return;
-
     startNoise(Noise::Fix, epochUtcMs);
     const GpsSky sky = skyAt(epochUtcMs);
     if (sky.quality == GpsSkyQuality::Clear) skyNoise_ = weakSpeedMps_ = 0.0;

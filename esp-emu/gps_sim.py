@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # "route" follows the `sky` lines in the route file (clear sky if it has none); the others override them.
 SKY_MODES = {"off": 0, "on": 1, "weak": 2, "worst": 3, "urban": 4, "route": 5}
 SKY_NAMES = {code: name for name, code in SKY_MODES.items()}
-MAX_SEED = 2**64 - 1
+MAX_SEED = 2**63 - 1
 COMMAND_HELP = "expected: sky on|off|weak|worst|urban|route | antenna|ack on|off | backup lose"
 BACKUP_STATE_VERSION = 1
 
@@ -433,6 +433,7 @@ def serve(args):
     shown_sky = "on"
     saved_at = time.monotonic()
     try:
+        model.apply(*world.now())  # before the control socket opens, so `status` is right from the start
         control = getattr(args, "control", None)
         if isinstance(control, str) and control:
             listener = socket.socket()
@@ -446,7 +447,6 @@ def serve(args):
         cosim = connect_with_retry(host, int(port), args.connect_timeout, on_wait)
         cosim.settimeout(None)
         clock = CosimClock(cosim, args.fast)
-        model.apply(*world.now())
         duration = model.lib.gps_duration_ms(model.handle)
         print(f"C++ GPS: route={args.route.name}, moving={model.lib.gps_distance_m(model.handle):.1f} m, duration={duration/1000:.1f}s; world UTC={utc_text(world.utc_ns)}; noise seed={seed}", flush=True)
         while True:

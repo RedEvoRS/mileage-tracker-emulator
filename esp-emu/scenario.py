@@ -44,6 +44,7 @@ TOP_KEYS = frozenset({
     "start_utc", "display_tz", "gps_seed",
     "timeout", "build_timeout", "slow", "known_failure", "forbid_serial", "step",
 })
+MAX_GPS_SEED = 2**63 - 1  # the same limit as run.py
 ACTIONS = frozenset({"do", "wait", "sleep", "check", "restart"})
 
 
@@ -112,6 +113,12 @@ def _int(v: object, minimum: int, where: str) -> int:
     if isinstance(v, bool) or not isinstance(v, int) or v < minimum:
         raise ValidationError(f"{where}: must be an integer >= {minimum}")
     return v
+
+
+def _gps_seed(v: object, where: str) -> int:
+    if (seed := _int(v, 0, where)) > MAX_GPS_SEED:
+        raise ValidationError(f"{where}: must be at most {MAX_GPS_SEED}")
+    return seed
 
 
 def _bool(v: object, where: str) -> bool:
@@ -523,7 +530,7 @@ def load_scenario(path: Path, root: Path = ROOT) -> Scenario:
         defines=_defines(raw.get("defines", []), f"{path}: defines"),
         start_utc=_start_utc(raw["start_utc"], f"{path}: start_utc") if "start_utc" in raw else None,
         display_tz=_display_tz(raw["display_tz"], f"{path}: display_tz") if "display_tz" in raw else None,
-        gps_seed=_int(raw.get("gps_seed", 0), 0, f"{path}: gps_seed"),
+        gps_seed=_gps_seed(raw.get("gps_seed", 0), f"{path}: gps_seed"),
     )
 
 
@@ -1253,9 +1260,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="Run with this GPS noise seed instead of each scenario's own")
     parser.add_argument("--validate-only", action="store_true", help="Validate scenario files without running")
     args = parser.parse_args(argv)
-    if args.gps_seed is not None and args.gps_seed < 0:
-        parser.error("--gps-seed must be 0 or greater")
     try:
+        if args.gps_seed is not None:
+            _gps_seed(args.gps_seed, "--gps-seed")
         selected = select_scenarios(args.scenarios, run_all=args.all, include_slow=args.slow,
                                     scenarios_dir=args.scenarios_dir, root=ROOT)
     except ValidationError as exc:

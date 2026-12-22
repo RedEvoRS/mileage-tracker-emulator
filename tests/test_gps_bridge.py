@@ -364,6 +364,22 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(clock.grant.call_count, 2)
             self.assertGreater(len(uart.sendall.call_args.args[0]), 0)
 
+    def test_status_shows_the_override_before_the_emulator_connects(self):
+        models, seen, real = [], [], gps.GpsModel
+
+        def connect(*_):
+            seen.append(models[0].sky_now(BASE))
+            raise RuntimeError("not there yet")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = Mock(world_state=Path(tmp) / "world.json", route=ROOT / "routes/quick_trip.route",
+                        library=LIBRARY, cosim="127.0.0.1:2", sky="worst", seed=0)
+            with patch.object(gps, "GpsModel", side_effect=lambda *a: models.append(real(*a)) or models[0]), \
+                    patch.object(gps, "connect_with_retry", side_effect=connect), \
+                    self.assertRaisesRegex(RuntimeError, "not there yet"):
+                gps.serve(args)
+        self.assertEqual(seen, ["worst"])
+
     def test_initial_fault_flags_apply_and_control_changes_live_output(self):
         self.model.settings.update(sky=False, antenna=False, ack=2)
         self.model.apply(0, BASE)

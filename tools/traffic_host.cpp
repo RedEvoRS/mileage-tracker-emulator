@@ -39,7 +39,7 @@ static bool parseOptions(int argc, char** argv, Options& options) {
         else if (name == "--sky-until") options.skyUntil = value;
         else if (name == "--power-off-after") options.powerOffAfter = value;
         else if (name == "--epoch") options.epoch = value;
-        else if (name == "--seed") options.seed = value;
+        else if (name == "--seed" && value >= 0) options.seed = value;
         else return false;
     }
     return true;

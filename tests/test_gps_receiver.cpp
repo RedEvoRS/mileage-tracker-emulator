@@ -1167,7 +1167,7 @@ void testRouteSkyAndRepeatableNoise() {
     }
 
     // Every NAV-PVT payload by UTC second, for a firmware that behaves in a given way.
-    struct Firmware { uint64_t configMs; uint8_t gsvRate; uint64_t rfEveryMs; int64_t powerOnMs; };
+    struct Firmware { uint64_t configMs; uint8_t gsvRate; uint64_t rfEveryMs; int64_t powerOnMs; uint8_t fixRate = 1; };
     auto fixes = [](const GpsRoute& r, const Firmware& fw, uint64_t seed) {
         GpsReceiver rx;
         rx.setRoute(&r, kBaseUtcMs);
@@ -1177,6 +1177,7 @@ void testRouteSkyAndRepeatableNoise() {
         s.followRouteSky = true;
         auto valset = sketchValset();
         valset[6 + 4 + 5 * 3 + 4] = fw.gsvRate;
+        for (int item : {4, 5, 6}) valset[6 + 4 + 5 * item + 4] = fw.fixRate; // RMC, GGA, NAV-PVT
         valset = buildUbx(0x06, 0x8A, std::vector<uint8_t>(valset.begin() + 6, valset.end() - 2));
         const auto poll = buildUbx(0x0A, 0x38, {});
         rx.apply(s, {0, kBaseUtcMs + fw.powerOnMs});
@@ -1203,6 +1204,8 @@ void testRouteSkyAndRepeatableNoise() {
     // Asking for GSV more often or polling the antenna at other times leaves every fix alone.
     assert(base == fixes(drive, {500, 1, 7000, 0}, 0));
     assert(base == fixes(drive, {500, 5, 0, 0}, 0));
+    // Position drift also moves on in the seconds when no message is due.
+    assert(fixes(drive, {500, 1, 0, 0, 2}, 0) == fixes(drive, {500, 0, 0, 0, 2}, 0));
     // A later power-on converges on the same noise, because it comes from the route second.
     const auto late = fixes(drive, {500, 5, 30000, 40000}, 0);
     size_t same = 0, compared = 0;

@@ -193,7 +193,7 @@ class ValidationAndSelectionTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--gps-seed") + 1], "3")
         sc.gps_seed = 0
         self.assertNotIn("--gps-seed", scenario.build_runner_command(sc, root=self.root))
-        for bad in ("-1", '"3"', "1.5", "true"):
+        for bad in ("-1", '"3"', "1.5", "true", str(2**63)):
             path = self.write_toml("bad.toml", f'name = "seed"\ndescription = "d"\ngps_seed = {bad}\n[[step]]\nsleep = 1\n')
             with self.subTest(bad=bad), self.assertRaisesRegex(scenario.ValidationError, "gps_seed"):
                 scenario.load_scenario(path, root=self.root)
