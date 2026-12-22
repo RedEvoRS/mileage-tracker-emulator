@@ -548,6 +548,9 @@ def run(args):
     def emit(event):
         print(json.dumps(event, separators=(",", ":")), flush=True)
 
+    library = getattr(args, "library", None)
+    if library:
+        cosim_pump.Pump(library).close()  # a bad library must stop here, not look like a lost connection
     start_utc = getattr(args, "start_utc", None)
     start_utc_ns = viewer_sim.parse_start_utc(start_utc) if isinstance(start_utc, str) and start_utc else None
     board = Board(args.state, emit, start_utc_ns=start_utc_ns)
@@ -560,7 +563,6 @@ def run(args):
     selector.register(listener, selectors.EVENT_READ, "listener")
     peers = {}
     cosim = None
-    library = getattr(args, "library", None)
     retry_at = 0
     saved_at = time.monotonic()
     emit({"event": "ready"})

@@ -4,6 +4,7 @@ import contextlib
 import ctypes as ct
 import io
 import os
+import random
 from pathlib import Path
 import signal
 import socket
@@ -195,6 +196,28 @@ class GpsPumpTests(PumpCase):
                         self.assertEqual(chip.recv(65536), expected, f"at {ms} ms")
                 self.assertGreater(total, 1000)
 
+    def test_many_uneven_broadcasts_in_one_call_match_the_model_called_at_each(self):
+        for seed in range(12):
+            with self.subTest(seed=seed):
+                rng = random.Random(seed)
+                plain, pumped, pump = self.model("weak"), self.model("weak"), self.pump()
+                (cosim, emu), (uart, chip) = self.pair(), self.pair()
+                offset = rng.randrange(MS)  # UTC and the chip's clock pass a millisecond at different moments
+                utc, sent = ct.c_int64(BASE + offset), ct.c_uint64(0)
+                expected = received = b""
+                for start in range(1, 5000, 25):
+                    times = [ms * MS + rng.randrange(MS) for ms in range(start, start + 25)]
+                    for ns in times:
+                        while chunk := plain.to_firmware(ns // MS, (BASE + offset + ns) // MS):
+                            expected += chunk
+                    emu.sendall(b"".join(map(clock, times)) + MARK)
+                    self.assertEqual(pump.gps(pumped.handle, cosim, uart, [], 1000, None, FOREVER, utc, sent),
+                                     cosim_pump.FRAME)
+                    while len(received) < sent.value:
+                        received += chip.recv(65536)
+                    self.assertEqual(received, expected, f"at {start + 24} ms")
+                self.assertGreater(len(expected), 500)
+
     def test_a_reset_keeps_the_receivers_time_to_fix(self):
         plain, pumped, pump = self.model("on"), self.model("on"), self.pump()
         (cosim, emu), (uart, chip) = self.pair(), self.pair()
@@ -362,6 +385,10 @@ class BoardTests(PumpCase):
         with patch.object(cosim_pump, "Pump") as pump, self.assertRaises(BrokenPipeError):
             board_sim.Cosim(sock, Mock(), library=LIBRARY)
         pump.assert_not_called()
+
+    def test_a_bad_library_stops_the_board_at_once(self):
+        with self.assertRaises(OSError):
+            board_sim.run(argparse.Namespace(library="/nonexistent.so"))
 
     def test_pump_and_python_reader_leave_the_board_in_the_same_state(self):
         def request(ns, seq, address, data, count=0):
