@@ -62,6 +62,19 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(clock.now(), (2000, BASE + 22000))
         self.assertEqual(clock.route_start_ns, BASE * 1_000_000)
 
+    def test_time_before_the_startup_reset_is_left_out(self):
+        for attached_ns, before_reset_ns in ((0, 38_000_000), (2_000_000, 10_000_000), (7_000_000, 7_000_000)):
+            with self.subTest(before_reset_ns=before_reset_ns):
+                self.path.unlink(missing_ok=True)
+                clock = self.clock()
+                clock.tick(attached_ns)
+                clock.tick(before_reset_ns)
+                self.assertTrue(clock.tick(0, reset=True))
+                self.assertEqual(clock.now(), (0, BASE))
+                clock.tick(500_000_000)
+                clock.tick(3_000_000, reset=True)  # a second early reset is the firmware's own
+                self.assertEqual(clock.now(), (3, BASE + 503))
+
     def test_reopen_advances_only_host_downtime(self):
         clock = self.clock()
         clock.tick(9_000_000_000)

@@ -121,6 +121,11 @@ ESP-EMU does; Windows builds the library without it, for the model tests.
 An ESP reset rebases pending byte deadlines and time-to-fix age, retaining
 the external receiver's configuration and route position.
 
+The board's one start-up reset (see `esp-emu/BOARD_SIM.md`) is the exception.
+How much emulated time passes before it depends only on how quickly the parts
+attach, so that time is left out of world UTC. The fixes then fall at the same
+point of the firmware's own timers in every run.
+
 `state/<board>/world.json` saves world UTC, host save time and route start,
 once per host second and on clean exit. Between runs it adds nonnegative host
 elapsed time, like the board RTC. It never uses a reset's zero timestamp as

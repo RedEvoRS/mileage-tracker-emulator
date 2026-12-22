@@ -178,6 +178,11 @@ def whole_second(ns):
     return ns - ns % 1_000_000_000
 
 
+# board_sim.py resets the chip once, just after every part has attached, and the
+# firmware only starts after that. A first reset this early is that one.
+STARTUP_RESET_NS = 1_000_000_000
+
+
 class WorldClock:
     """Emulated time while attached; nonnegative host elapsed time between runs.
 
@@ -201,10 +206,17 @@ class WorldClock:
             self.utc_ns, self.route_start_ns = origin, origin
         self.route_key = key
         self.last_sim_ns = None
+        self.starting = True  # until the first reset
         self.save()
 
     def tick(self, sim_ns, reset=False):
         rebased = self.last_sim_ns is not None and (reset or sim_ns < self.last_sim_ns)
+        if rebased and self.starting:
+            self.starting = False
+            if self.last_sim_ns < STARTUP_RESET_NS:
+                # How long the parts took to attach depends on the PC. Leave it out, or
+                # the fixes would sit a little differently against the firmware's timers.
+                self.utc_ns -= self.last_sim_ns
         if self.last_sim_ns is None or rebased:
             self.utc_ns += sim_ns
         else:
