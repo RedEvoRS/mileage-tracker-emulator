@@ -272,6 +272,8 @@ def main(argv=None):
             result = review_board(board, planned[board], root=args.root, viewer=viewer)
             results.append(result)
             print("\n".join(format_board(result, warning_events(args.root / "state" / board))), flush=True)
+    except SystemExit as exc:  # a damaged days.jsonl; the message names the line
+        parser.error(str(exc))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, ET.ParseError, subprocess.TimeoutExpired) as exc:
         parser.error(f"{board}: {type(exc).__name__}: {exc}")
     sessions = [s for r in results for s in r["sessions"]]

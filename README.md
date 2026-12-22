@@ -681,7 +681,8 @@ every time. Poor reception is written into the generated routes as `sky` lines
 ([world/GPS.md](world/GPS.md)), so it comes at the same point of the drive each run;
 the ignition and the server are switched by timed console commands, a second or two
 either way. Run the same command again without `--fresh` to carry on after a stop. Creating
-`work/year/<board>/stop` stops all the groups between days; remove it before you carry on.
+`work/year/<board>/stop` stops all the groups between days, and `work/year/<board>-<group>/stop`
+only that one; remove the file before you carry on.
 
 The dates are in 2026, and the clock changes are the ones in the United States.
 `--tracker-dir` picks the tracker checkout, so you can compare a fix with the version

@@ -129,6 +129,19 @@ class FakeDriver:
         return f"ok {command}"
 
 
+class LateStop(FakeDriver):
+    """The chip stops just before "usb on" arrives, and the runner reports that after its reply."""
+    late = ()
+
+    def send_command(self, command, *args, **kwargs):
+        self.events += self.late
+        self.late = ()
+        if command == "usb on":
+            self.late = [("board", '{"event":"power_off","reason":"pmu_shutdown"}'),
+                         ("runner", year_sim.CHIP_STOPPED), ("board", '{"event":"power_on","reason":"usb"}')]
+        return super().send_command(command, *args, **kwargs)
+
+
 class SessionTests(unittest.TestCase):
     def run_first(self, *drives, driver=FakeDriver):
         plan = fault_year.plan_day("2026-07-08T08:00", list(drives), TZ)
@@ -168,22 +181,66 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(session["power_offs"], 2)
         self.assertEqual([c[2] for c in session["commands"] if c[1] is not None], ["usb off", "usb on", "usb off"])
 
+    def test_a_power_off_reported_after_the_reply_does_not_end_the_session(self):
+        _plan, session, _cold = self.run_first(*fault_year.car_returns(595), driver=LateStop)
+        self.assertEqual(session["power_offs"], 2)
+        self.assertEqual([c[2] for c in session["commands"] if c[1] is not None], ["usb off", "usb on", "usb off"])
+
     def test_a_cold_drive_loses_the_gps_backup_before_the_boot(self):
         self.assertTrue(self.run_first(drive(10, cold=True))[2])
 
 
 class GroupTests(unittest.TestCase):
-    def test_a_leftover_stop_file_is_an_error_and_keeps_the_results(self):
+    def main(self, *options, stop=None, during=None):
+        """The status and output of a run without boards, with `stop` left over or made `during` the run."""
+        def run(*_args, **_kwargs):
+            if during:
+                (root / during).parent.mkdir(parents=True, exist_ok=True)
+                (root / during).touch()
+            return mock.DEFAULT
+
+        out = io.StringIO()
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(fault_year, "ROOT", Path(temp)), \
-                mock.patch.object(year_sim, "delete_board") as delete, \
-                mock.patch.object(fault_year.subprocess, "Popen") as popen:
-            stop = Path(temp) / "work/year/faults/stop"
-            stop.parent.mkdir(parents=True)
-            stop.touch()
+                mock.patch.object(year_sim, "delete_board") as self.delete, \
+                mock.patch.object(fault_year, "FaultRunner") as self.runner, \
+                mock.patch.object(fault_year.subprocess, "Popen", side_effect=run) as self.popen, \
+                contextlib.redirect_stdout(out):
+            self.popen.return_value.wait.return_value = 0
+            root = Path(temp)
+            if stop:
+                (root / stop).parent.mkdir(parents=True)
+                (root / stop).touch()
+            return fault_year.main(["--stagger", "0", *options]), out.getvalue()
+
+    def assert_refused(self, *options, stop):
+        with self.subTest(options=options, stop=stop):
             with self.assertRaisesRegex(SystemExit, "remove it"):
-                fault_year.main(["--fresh"])
-        delete.assert_not_called()
-        popen.assert_not_called()
+                self.main(*options, stop=stop)
+            for started in (self.delete, self.runner, self.popen):
+                started.assert_not_called()
+
+    def test_a_leftover_stop_file_is_an_error_and_keeps_the_results(self):
+        shared, own = "work/year/faults/stop", "work/year/faults-idle/stop"
+        for groups in ((), ("--group", "idle")):
+            self.assert_refused(*groups, stop=shared)
+            self.assert_refused(*groups, "--fresh", stop=shared)
+            self.assert_refused(*groups, stop=own)
+            self.main(*groups, "--fresh", stop=own)  # deleted with the group's results
+            self.assertTrue(self.delete.called)
+        self.assertEqual(self.main("--group", "gps-a", stop=own)[0], 0)  # not a group of this run
+
+    def test_one_group_watches_the_shared_stop_file(self):
+        self.main("--group", "idle")
+        self.assertEqual(Path(self.runner.call_args.args[0].stop_file).parts[-4:], ("work", "year", "faults", "stop"))
+
+    def test_a_group_started_with_others_stops_quietly(self):
+        """A stop file made during the staggered start is a stop, not one left over from before."""
+        self.assertEqual(self.main("--group", "idle", "--stop-file", "s", stop="work/year/faults/stop")[0], 0)
+        self.assertEqual(self.runner.call_args.args[0].stop_file, "s")
+
+    def test_a_group_stopped_by_its_own_file_is_named_at_the_end(self):
+        _status, text = self.main("--group", "idle", "--group", "server", during="work/year/faults-idle/stop")
+        self.assertRegex(text, r"Stopped between days\. Remove \S*faults-idle\Sstop")
 
 
 class ReviewTests(unittest.TestCase):
@@ -302,6 +359,17 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("PROBLEM 2026-04-07: skipped, already past", text)
         self.assertIn("PROBLEM 2026-04-08: not driven yet", text)
+
+    def test_a_damaged_line_ends_with_status_2(self):
+        self.full(0), self.full(1)
+        self.review()
+        path = self.work / "days.jsonl"
+        path.write_text('{"date":\n' + path.read_text())
+        errors = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(errors):
+            self.report("--group", "idle")
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("days.jsonl line 1 is damaged", errors.getvalue())
 
     def test_the_report_ends_with_status_1_when_a_drive_is_flagged(self):
         self.full(0)

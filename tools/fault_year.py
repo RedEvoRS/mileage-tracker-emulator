@@ -43,6 +43,7 @@ import gps_sim  # esp-emu/, which year_sim puts on the path
 OFF, ON, WEAK, WORST, URBAN = "sky off", "sky on", "sky weak", "sky worst", "sky urban"
 DOWN, UP = "server down", "server up"
 IGNITION_OFF, IGNITION_ON = "usb off", "usb on"
+POWER_ON = '"event":"power_on"'  # the board line that boots the chip again
 IDLE_LIMIT_S = 1500  # wall seconds for the ten-minute idle power-off
 POLL_DIVISOR = 20    # wait 1/20 of the emulated time left: safe up to 20x real time
 MARKS = ("Idle on battery", "Preparing PMU power-off", "VBUS off for 10 s", "VBUS returned", "VBUS dipped", "RTC: ")
@@ -355,6 +356,9 @@ class FaultRunner(year_sim.YearRunner):
                     session["powered_off"] = True
                     session["power_offs"] += 1
                     session["marks"].append([elapsed, "chip stopped"])
+                elif stream == "board" and POWER_ON in text:
+                    # The chip can stop just before "usb on" arrives, and the runner reports that after its reply.
+                    session["powered_off"] = False
 
         def spend(seconds):
             end = time.monotonic() + seconds
@@ -453,15 +457,17 @@ def run_group(args, name, tz):
     return 0
 
 
+def stop_files(board, names):
+    """The file that stops every group, then each group's own."""
+    return [ROOT / "work/year" / folder / "stop" for folder in (board, *(f"{board}-{name}" for name in names))]
+
+
 def run_groups(args, names):
     """Run each group in its own process and wait for them all."""
     logs = ROOT / "work/year" / args.board
     logs.mkdir(parents=True, exist_ok=True)
-    stop = logs / "stop"
-    if stop.exists():  # before --fresh deletes anything
-        raise SystemExit(f"{stop} is still there from an earlier stop; remove it and run the command again")
     options = ["--board", args.board, "--display-tz", args.display_tz, "--origin", args.origin,
-               "--build-timeout", str(args.build_timeout), "--stop-file", str(stop)]
+               "--build-timeout", str(args.build_timeout), "--stop-file", args.stop_file]
     for flag, value in (("--tracker-dir", args.tracker_dir), ("--server-python", args.server_python)):
         if value:
             options += [flag, str(value)]
@@ -489,7 +495,7 @@ def run_groups(args, names):
     if failed:
         print(f"Groups that stopped with an error: {', '.join(failed)} "
               f"(see work/year/{args.board}/<group>.console.log)")
-    if stop.exists():
+    for stop in filter(Path.exists, stop_files(args.board, names)):
         print(f"Stopped between days. Remove {stop} and run without --fresh to continue.")
     print("Compare the drives with what was recorded: python3 tools/fault_review.py"
           + (f" --board {args.board}" if args.board != "faults" else "")
@@ -522,6 +528,12 @@ def main(argv=None):
         for name in names:
             print_plan(name, plan_group(name, tz), tz)
         return 0
+    if not args.stop_file:  # a group started by run_groups has one, and was checked there
+        shared, *own = stop_files(args.board, names)
+        for stop in [shared] if args.fresh else [shared, *own]:  # --fresh deletes the groups' own folders
+            if stop.exists():
+                raise SystemExit(f"{stop} is still there from an earlier stop; remove it and run the command again")
+        args.stop_file = str(shared)
     if len(names) == 1:
         return run_group(args, names[0], tz)
     return run_groups(args, names)
