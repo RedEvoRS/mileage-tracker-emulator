@@ -48,6 +48,7 @@ TOP_KEYS = frozenset({
 })
 MAX_GPS_SEED = 2**63 - 1  # the same limit as run.py
 MAX_GPS_FIX_SECONDS = 3600  # the same limit as run.py
+MAX_SD_FREE_KIB = 200 * 1024  # the same limit as run.py
 ACTIONS = frozenset({"do", "wait", "sleep", "check", "restart"})
 
 
@@ -125,6 +126,12 @@ def _gps_seed(v: object, where: str) -> int:
     if (seed := _int(v, 0, where)) > MAX_GPS_SEED:
         raise ValidationError(f"{where}: must be at most {MAX_GPS_SEED}")
     return seed
+
+
+def _sd_free_kib(v: object, where: str) -> int:
+    if (kib := _int(v, 0, where)) > MAX_SD_FREE_KIB:
+        raise ValidationError(f"{where}: must be at most {MAX_SD_FREE_KIB}")
+    return kib
 
 
 def _gps_fix_seconds(v: object, where: str) -> int:
@@ -551,7 +558,7 @@ def load_scenario(path: Path, root: Path = ROOT) -> Scenario:
         gps_seed=_gps_seed(raw.get("gps_seed", 0), f"{path}: gps_seed"),
         gps_fix_seconds=_gps_fix_seconds(raw["gps_fix_seconds"], f"{path}: gps_fix_seconds")
         if "gps_fix_seconds" in raw else None,
-        sd_free_kib=_int(raw["sd_free_kib"], 0, f"{path}: sd_free_kib") if "sd_free_kib" in raw else None,
+        sd_free_kib=_sd_free_kib(raw["sd_free_kib"], f"{path}: sd_free_kib") if "sd_free_kib" in raw else None,
         gdb_wifi=_bool(raw.get("gdb_wifi", False), f"{path}: gdb_wifi"),
     )
 
