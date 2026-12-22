@@ -54,7 +54,7 @@ file names no issue numbers on purpose. File every finding as its own issue.
   project. No dated test-result blurbs in the README; evidence goes in issues
   and PRs.
 
-## Known ESP-EMU behaviour (v1.5.0)
+## Known ESP-EMU behaviour (v1.6.0)
 
 - Arduino's USB serial needs `--console usb-jtag`.
 - A real watchdog reset needs `--no-panic-intercept` together with `--elf`.
