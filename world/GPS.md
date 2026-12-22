@@ -48,7 +48,11 @@ Route files are plain UTF-8 text (LF or CRLF). Blank lines and `#` comments
 - **Power & boot:** While `!powered`, the receiver emits nothing, ignores
   incoming UART bytes, and clears RAM configuration. On power-on, it resets to
   MAX-M10S defaults, emits four `$GNTXT` boot lines, and outputs no-fix epochs
-  until `timeToFixMs` has elapsed since power-on (hot start ~2 s, cold ~33 s).
+  until it has had an open sky and an antenna for long enough: `timeToFixMs`
+  (2 s) for a hot start, `coldFixMs` (33 s) after losing its backup supply. The
+  time without a sky doesn't count. The 33 s is what the tracker's
+  `firmware/README.md` records outdoors after the battery was out.
+  `--gps-fix-seconds` on the runner sets both.
 - **UTC before a fix:** UTC is modelled apart from position. The board feeds
   the receiver's backup domain (V_BCKP) from the battery, so by default its RTC
   keeps UTC through a power cut: void `GNRMC` (time and date), `GNGGA` and
@@ -120,6 +124,11 @@ ESP-EMU does; Windows builds the library without it, for the model tests.
 
 An ESP reset rebases pending byte deadlines and time-to-fix age, retaining
 the external receiver's configuration and route position.
+
+The board's one start-up reset (see `esp-emu/BOARD_SIM.md`) is the exception.
+How much emulated time passes before it depends only on how quickly the parts
+attach, so that time is left out of world UTC. The fixes then fall at the same
+point of the firmware's own timers in every run.
 
 `state/<board>/world.json` saves world UTC, host save time and route start,
 once per host second and on clean exit. Between runs it adds nonnegative host

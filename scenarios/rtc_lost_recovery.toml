@@ -4,13 +4,13 @@ route = "routes/rtc_lost_drive.route"
 board_sim = true
 start_utc = "2026-06-15T12:00:00Z"
 display_tz = "America/New_York"
-timeout = 360
+timeout = 420
 forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:", "Trip split at"]
 
 # Boot 1 sets the PCF8563 from GPS so the board starts like a deployed unit.
 # Then simulate a cut of all power, backup supplies included, under no sky
 # (`gps sky off` + `gps backup lose` + `rtc lose-backup` + `power cut`). The
-# GPS then has no UTC until a fix, so Boot 2 logs invalid RTC, raises E3008
+# GPS then has no UTC until a fix, which takes 33 s of open sky, so Boot 2 logs invalid RTC, raises E3008
 # (stopped) and E3006 (after 120 s without UTC), then recovers on
 # `gps sky on`, drives 1 mile, uploads a cleanly timed trip, clears both
 # faults, and boots with a valid RTC after a soft reset.

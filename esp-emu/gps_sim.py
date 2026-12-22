@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # "route" follows the `sky` lines in the route file (clear sky if it has none); the others override them.
 SKY_MODES = {"off": 0, "on": 1, "weak": 2, "worst": 3, "urban": 4, "route": 5}
 SKY_NAMES = {code: name for name, code in SKY_MODES.items()}
+MAX_FIX_SECONDS = 3600
 MAX_SEED = 2**63 - 1
 COMMAND_HELP = "expected: sky on|off|weak|worst|urban|route | antenna|ack on|off | backup lose"
 BACKUP_STATE_VERSION = 1
@@ -98,7 +99,7 @@ class GpsModel:
             "create": ([], ct.c_void_p), "destroy": ([ct.c_void_p], None),
             "error": ([ct.c_void_p], ct.c_char_p),
             "load_route": ([ct.c_void_p, ct.c_char_p, ct.c_int64], ct.c_int),
-            "apply": ([ct.c_void_p, *([ct.c_int] * 4), ct.c_uint32, ct.c_uint64, ct.c_int64], ct.c_int),
+            "apply": ([ct.c_void_p, *([ct.c_int] * 4), ct.c_uint32, ct.c_uint32, ct.c_uint64, ct.c_int64], ct.c_int),
             "rebase": ([ct.c_void_p, ct.c_uint64, ct.c_int64], ct.c_int),
             "set_seed": ([ct.c_void_p, ct.c_uint64], ct.c_int), "sky_at": ([ct.c_void_p, ct.c_int64], ct.c_int),
             "lose_backup": ([ct.c_void_p], ct.c_int), "backup_lost": ([ct.c_void_p], ct.c_int),
@@ -113,7 +114,7 @@ class GpsModel:
         self.handle = self.lib.gps_create()
         if not self.handle:
             raise RuntimeError("Cannot allocate GPS model")
-        self.settings = dict(powered=True, antenna=True, sky=SKY_MODES["route"], ack=0, fix_ms=2000)
+        self.settings = dict(powered=True, antenna=True, sky=SKY_MODES["route"], ack=0, fix_ms=2000, cold_fix_ms=33000)
         self.buffer = ct.create_string_buffer(4096)
         self.backup_path = Path(backup_path) if backup_path else None
         self.backup_saved = False
@@ -133,7 +134,8 @@ class GpsModel:
 
     def apply(self, mono_ms, utc_ms):
         s = self.settings
-        self.check(self.lib.gps_apply(self.handle, int(s["powered"]), int(s["antenna"]), int(s["sky"]), s["ack"], s["fix_ms"], mono_ms, utc_ms))
+        self.check(self.lib.gps_apply(self.handle, int(s["powered"]), int(s["antenna"]), int(s["sky"]), s["ack"], s["fix_ms"], s["cold_fix_ms"],
+                                       mono_ms, utc_ms))
 
     def sky_now(self, utc_ms):
         """The reception in effect at this moment: the route's, or a typed override."""
@@ -143,7 +145,7 @@ class GpsModel:
         self.check(self.lib.gps_rebase(self.handle, mono_ms, utc_ms))
 
     def lose_backup(self):
-        """The backup supply goes too: the next receiver power-on has no UTC until a fix."""
+        """The backup supply goes too: the next receiver power-on is a cold start, with no UTC until a fix."""
         self.check(self.lib.gps_lose_backup(self.handle))
         self.sync_backup()
 
@@ -184,7 +186,7 @@ class WorldClock:
     Fixes come on whole UTC seconds, so a route starts on one too. Otherwise the
     fraction of a second the PC happened to be at would move every fix along the road.
     """
-    def __init__(self, path, route, wall_ns=time.time_ns, start_utc_ns=None):
+    def __init__(self, path, route, wall_ns=time.time_ns, start_utc_ns=None, board_sim=False):
         self.path, self.wall_ns = Path(path), wall_ns
         wall = wall_ns()
         key = hashlib.sha256(Path(route).read_bytes()).hexdigest()
@@ -201,10 +203,29 @@ class WorldClock:
             self.utc_ns, self.route_start_ns = origin, origin
         self.route_key = key
         self.last_sim_ns = None
+        # board_sim.py waits until this process is attached, then resets the chip once.
+        # The firmware only starts after that, so with it running the first reset is that one.
+        self.starting = board_sim
+        self.starts_off = False  # the board's power is off: it holds the chip in reset instead
+        self.attached = False
         self.save()
 
-    def tick(self, sim_ns, reset=False):
+    def tick(self, sim_ns, reset=False, held=False):
+        """Move on to emulated time sim_ns. True if the chip's clock or the world clock went back.
+
+        held: the reset pin is low. That is the start-up itself for a board that starts off, and
+        otherwise only the first half of the reset.
+        """
+        held = held and self.starts_off
         rebased = self.last_sim_ns is not None and (reset or sim_ns < self.last_sim_ns)
+        if self.starting and (reset or rebased or held):
+            self.starting = False
+            # How long the parts took to attach depends on the PC. Leave it out, or
+            # the fixes would sit a little differently against the firmware's timers.
+            self.utc_ns -= self.last_sim_ns or 0
+            if held:
+                self.last_sim_ns = sim_ns
+                return True
         if self.last_sim_ns is None or rebased:
             self.utc_ns += sim_ns
         else:
@@ -365,6 +386,9 @@ def service_control(listener, peers, model, world, timeout=0):
                     line = raw.decode("utf-8")
                     if line.strip().lower() == "status":
                         reply = status_reply(model, world) + "\n"
+                    elif line in ("attached on", "attached off"):  # board_sim.py asks before it connects
+                        world.starts_off = line == "attached off"
+                        reply = f"ok {'yes' if world.attached else 'no'}\n"
                     else:
                         apply_command(model, line, world.now())
                         reply = "ok\n"
@@ -395,7 +419,7 @@ def connect_with_retry(host, port, timeout_s, on_wait=None):
 def serve(args):
     start_utc = getattr(args, "start_utc", None)
     start_utc_ns = viewer_sim.parse_start_utc(start_utc) if isinstance(start_utc, str) and start_utc else None
-    world = WorldClock(args.world_state, args.route, start_utc_ns=start_utc_ns)
+    world = WorldClock(args.world_state, args.route, start_utc_ns=start_utc_ns, board_sim=args.board_sim)
     backup_state = getattr(args, "backup_state", None)
     backup_path = backup_state if isinstance(backup_state, (str, Path)) and str(backup_state) else None
     seed = getattr(args, "seed", 0)
@@ -403,6 +427,9 @@ def serve(args):
     sky_arg = getattr(args, "sky", None)
     if sky_arg in SKY_MODES:
         model.settings["sky"] = SKY_MODES[sky_arg]
+    fix_seconds = getattr(args, "fix_seconds", None)
+    if isinstance(fix_seconds, int):
+        model.settings["fix_ms"] = model.settings["cold_fix_ms"] = fix_seconds * 1000
     if getattr(args, "antenna", None) == "off":
         model.settings["antenna"] = False
     if getattr(args, "ack", None) == "off":
@@ -442,8 +469,10 @@ def serve(args):
                 service_control(listener, peers, model, world)
             elif stop == cosim_pump.FRAME:
                 message = _decode_pb(pump.message())
-                if 1 in message or 41 in message or 9 in message:
-                    if world.tick(int(message.get(1, 0)), reset=9 in message):
+                world.attached = world.attached or 5 in message  # the answer to CosimClock's registration
+                held = 35 in message and not _decode_pb(message[35]).get(1, 0)
+                if 1 in message or 41 in message or 9 in message or held:  # at time 0 the time itself is left out
+                    if world.tick(int(message.get(1, 0)), reset=9 in message, held=held):
                         model.rebase(*world.now())
                         print(f"GPS timeline rebased; world UTC={utc_text(world.utc_ns)}", flush=True)
                     if not exchange_uart(uart, model, world.now(), sent):
@@ -519,6 +548,8 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--cosim", required=True, help="ESP-EMU HOST:PORT (also used at normal speed)")
     parser.add_argument("--fast", action="store_true")
+    parser.add_argument("--board-sim", action="store_true",
+                        help="board_sim.py is running with --gps: leave the time before its start-up reset out of world UTC")
     parser.add_argument("--quantum-ms", type=float, default=25)
     parser.add_argument("--connect-timeout", type=float, default=60)
     parser.add_argument("--route", type=Path, default=ROOT / "routes/quick_trip.route")
@@ -528,6 +559,9 @@ def main():
     parser.add_argument("--sky", choices=tuple(SKY_MODES), default="route",
                         help="override the route's own `sky` lines (default: follow the route)")
     parser.add_argument("--seed", type=int, default=0, help="GPS noise seed: the same drive with different noise")
+    parser.add_argument("--fix-seconds", type=int, metavar="N",
+                        help="seconds of open sky from every power-on to the first fix "
+                             "(default: 2, or 33 after losing the backup)")
     parser.add_argument("--antenna", choices=("on", "off"), default="on")
     parser.add_argument("--ack", choices=("on", "off"), default="on")
     parser.add_argument("--start-utc", help="Initial world UTC (ISO-8601 with Z; fresh board only)")
@@ -543,6 +577,8 @@ def main():
         parser.error("--control must bind 127.0.0.1")
     if not 0 <= args.seed <= MAX_SEED:
         parser.error("--seed must be 0 or a positive 64-bit integer")
+    if args.fix_seconds is not None and not 0 <= args.fix_seconds <= MAX_FIX_SECONDS:
+        parser.error(f"--fix-seconds must be 0 to {MAX_FIX_SECONDS}")
     if not 0 < args.quantum_ms <= 1000:
         parser.error("--quantum-ms must be greater than 0 and at most 1000")
     serve(args)

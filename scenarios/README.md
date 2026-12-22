@@ -49,8 +49,10 @@ compiled into the first run's build, passed to `run.py` as `--define`; each is
 `NAME` or `NAME=NUMBER` in capitals, digits and underscores), `start_utc`
 (optional ISO-8601 UTC timestamp with trailing `Z` passed to `run.py --start-utc`
 on the initial fresh boot), `display_tz` (optional IANA timezone name passed
-to `run.py --display-tz`), and `gps_seed` (`0`; GPS noise seed, passed to `run.py --gps-seed`
-on every boot. The command line's `--gps-seed` wins). For poor reception, put `sky` lines in
+to `run.py --display-tz`), `gps_seed` (`0`; GPS noise seed, passed to `run.py --gps-seed`
+on every boot. The command line's `--gps-seed` wins), and `gps_fix_seconds` (seconds of
+open sky before the first fix after every power-on, passed to `run.py --gps-fix-seconds`;
+default 2, or 33 after `gps backup lose`). For poor reception, put `sky` lines in
 the route file ([world/GPS.md](../world/GPS.md)) and wait for `GPS sky: <mode> at route` on the
 `gps` stream. A typed `gps sky` command lands at a slightly different point of the drive each
 run. Because the ingest server rejects GPX timestamps more

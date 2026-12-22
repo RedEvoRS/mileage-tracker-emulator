@@ -36,7 +36,7 @@ GPS_API int gps_load_route(Model* model, const char* path, int64_t startUtcMs) n
     });
 }
 GPS_API int gps_apply(Model* model, int powered, int antenna, int sky, int ack,
-                      uint32_t fixMs, uint64_t monoMs, int64_t utcMs) noexcept {
+                      uint32_t fixMs, uint32_t coldFixMs, uint64_t monoMs, int64_t utcMs) noexcept {
     return guarded(model, [&] {
         if (ack < 0 || ack > 2) throw std::runtime_error("Invalid GPS ACK mode");
         if (sky < 0 || sky > 5) throw std::runtime_error("Invalid GPS sky mode");
@@ -49,6 +49,7 @@ GPS_API int gps_apply(Model* model, int powered, int antenna, int sky, int ack,
                             : sky == 3 ? emu::GpsSkyQuality::Worst
                             : emu::GpsSkyQuality::Clear;
         settings.ackMode = static_cast<emu::GpsAckMode>(ack); settings.timeToFixMs = fixMs;
+        settings.coldFixMs = coldFixMs;
         model->receiver.apply(settings, {monoMs, utcMs});
     });
 }

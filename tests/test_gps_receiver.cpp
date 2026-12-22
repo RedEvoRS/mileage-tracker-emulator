@@ -805,7 +805,7 @@ void testUtcBeforeFixAndBackupLoss() {
         0xC0, 0x00, 0x91, 0x20, 0, // GSA off
         0x07, 0x00, 0x91, 0x20, 1, // NAV-PVT every epoch
     });
-    GpsSettings on; on.timeToFixMs = 3000;
+    GpsSettings on; on.timeToFixMs = on.coldFixMs = 3000;
     GpsSettings onNoSky = on; onNoSky.skyVisible = false;
     GpsSettings off; off.powered = false;
     uint64_t mono = 0;
@@ -885,9 +885,9 @@ void testUtcBeforeFixAndBackupLoss() {
     assert(seen.rmc == 4 && seen.gll == 4 && seen.pvt == 4);
     assert(rx.backupLost());
 
-    // 9) Sky returns: the first fix brings UTC and refills the backup.
+    // 9) Sky returns: the first fix, after 3 s of it, brings UTC and refills the backup.
     rx.apply(on, {mono, utc});
-    drainFor(rx, 2000, stillLost);
+    drainFor(rx, 3000, stillLost);
     seen = window(rx, 3000, stillLost, true, 'A');
     assert(seen.rmc == 3 && seen.pvt == 3);
     assert(rx.utcValid() && !rx.backupLost());
@@ -911,6 +911,49 @@ void testUtcBeforeFixAndBackupLoss() {
     seen = window(cold, 2000, coldSv, true, 'A');
     assert(seen.rmc == 2 && !cold.backupLost());
     std::puts("PASS: UTC before a fix with GPS backup kept or lost, sky loss, reset and power cycles");
+}
+
+void testColdStart() {
+    GpsSettings on, off, noSky, noAntenna; // default times: 2 s with the backup, 33 s without
+    off.powered = noSky.skyVisible = noAntenna.antennaConnected = false;
+    uint64_t mono = 0;
+    int64_t utc = kBaseUtcMs;
+    GpsReceiver rx;
+    // Seconds until the first fix, at most `limit`; a fix sets utcValid() after a lost backup.
+    auto secondsToFix = [&](int limit) {
+        for (int s = 1; s <= limit; ++s) {
+            uint8_t bytes[4096];
+            mono += 1000; utc += 1000;
+            while (rx.toFirmware(bytes, sizeof(bytes), {mono, utc})) {}
+            if (rx.utcValid()) return s;
+        }
+        return 0;
+    };
+    auto coldPowerOn = [&] { rx.loseBackup(); rx.apply(off, {mono, utc}); rx.apply(on, {mono, utc}); };
+
+    coldPowerOn();
+    assert(secondsToFix(60) == 33);
+
+    // Only time with a sky and an antenna counts, and an ESP reset doesn't start it over.
+    coldPowerOn();
+    assert(secondsToFix(10) == 0);
+    rx.apply(noSky, {mono, utc});
+    assert(secondsToFix(100) == 0);
+    rx.apply(noAntenna, {mono, utc});
+    assert(secondsToFix(100) == 0);
+    rx.apply(on, {mono, utc});
+    mono = 0;
+    rx.rebaseClock({mono, utc});
+    assert(secondsToFix(60) == 23);
+
+    // A power cut before the fix is another cold start. One after it is a hot start.
+    coldPowerOn();
+    assert(secondsToFix(20) == 0);
+    rx.apply(off, {mono, utc}); rx.apply(on, {mono, utc});
+    assert(secondsToFix(60) == 33);
+    rx.apply(off, {mono, utc}); rx.apply(on, {mono, utc});
+    assert(rx.utcValid() && !rx.backupLost());
+    std::puts("PASS: cold start after losing the backup, counted only with a sky to search");
 }
 
 void testExampleRouteThroughTinyGps(const std::string& path, double minDurSec, double maxDurSec) {
@@ -1253,6 +1296,7 @@ int main(int argc, char** argv) {
     testMonRfSkyVisibleAndAntennaCheck();
     testPacingPowerOffAndMidDriveReboot();
     testUtcBeforeFixAndBackupLoss();
+    testColdStart();
     testDegradedSkyModes();
     testRouteSkyAndRepeatableNoise();
     testExampleRouteThroughTinyGps(routeDir + "/town_drive.route", 900.0, 1050.0);

@@ -652,8 +652,12 @@ def gps_command(args, state, uart, cosim, gps_control, gps_state, *, start_utc=N
                "--world-state", str(state / "world.json"), "--backup-state", str(state / GPS_BACKUP_NAME)]
     if args.fast:
         command += ["--fast"]
+    if args.board_sim:
+        command += ["--board-sim"]
     if seed := getattr(args, "gps_seed", 0):
         command += ["--seed", str(seed)]
+    if (fix_seconds := getattr(args, "gps_fix_seconds", None)) is not None:
+        command += ["--fix-seconds", str(fix_seconds)]
     if start_utc:
         command += ["--start-utc", start_utc]
     return command
@@ -685,9 +689,9 @@ def advance_clocks(state, target_ns, *, wall_ns=time.time_ns):
         atomic_json(board_path, board)
 
 
-def board_command(args, state, cosim, board_control, *, start_utc=None):
+def board_command(args, state, cosim, board_control, gps_control, *, start_utc=None):
     command = [sys.executable, "-u", str(ROOT / "esp-emu/board_sim.py"),
-               "--cosim", address(cosim), "--control", address(board_control),
+               "--cosim", address(cosim), "--control", address(board_control), "--gps", address(gps_control),
                "--library", str(args.gps_library), "--state", str(state / "board.json")]
     if start_utc:
         command += ["--start-utc", start_utc]
@@ -1380,7 +1384,7 @@ def run(args, state, config, merged, elf, lock_fd=None):
             session.write("runner", f"World clock and RTC advanced to {args.advance_to}.")
         if args.board_sim:
             board_start_utc = getattr(args, "start_utc", None) if not (state / "board.json").exists() else None
-            board = session.start("board", board_command(args, state, cosim, board_control, start_utc=board_start_utc))
+            board = session.start("board", board_command(args, state, cosim, board_control, gps_control, start_utc=board_start_utc))
         emu, gps = boot()
         push_web_state()
         poll_web_route()
@@ -1519,6 +1523,9 @@ def main():
     parser.add_argument("--gps-seed", type=int, default=0, metavar="N",
                         help="GPS noise seed. The same route and seed give the same fixes; "
                              "another seed is the same drive with different noise (default: 0)")
+    parser.add_argument("--gps-fix-seconds", type=int, default=None, metavar="N",
+                        help="Seconds of open sky the GPS needs after every power-on before its first fix "
+                             "(default: 2, or 33 after `gps backup lose`)")
     parser.add_argument("--advance-to", default=None, metavar="ISO8601_Z",
                         help="Before booting, move this board's GPS world clock and RTC forward to this UTC, "
                              "as if it had sat powered off until then (existing board only)")
@@ -1539,6 +1546,8 @@ def main():
         parser.error("--checkpoint-seconds must be 0 or greater")
     if not 0 <= args.gps_seed <= gps_sim.MAX_SEED:
         parser.error("--gps-seed must be 0 or a positive 64-bit integer")
+    if args.gps_fix_seconds is not None and not 0 <= args.gps_fix_seconds <= gps_sim.MAX_FIX_SECONDS:
+        parser.error(f"--gps-fix-seconds must be 0 to {gps_sim.MAX_FIX_SECONDS}")
     for define in args.define:
         if not DEFINE_PATTERN.fullmatch(define):
             parser.error(f"--define {define!r}: use NAME or NAME=NUMBER (capital letters, digits, underscores)")
