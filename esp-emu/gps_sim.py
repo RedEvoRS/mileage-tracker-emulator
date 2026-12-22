@@ -206,14 +206,17 @@ class WorldClock:
         # board_sim.py waits until this process is attached, then resets the chip once.
         # The firmware only starts after that, so with it running the first reset is that one.
         self.starting = board_sim
+        self.starts_off = False  # the board's power is off: it holds the chip in reset instead
         self.attached = False
         self.save()
 
     def tick(self, sim_ns, reset=False, held=False):
         """Move on to emulated time sim_ns. True if the chip's clock or the world clock went back.
 
-        held: the board keeps the chip in reset instead, because its power is off.
+        held: the reset pin is low. That is the start-up itself for a board that starts off, and
+        otherwise only the first half of the reset.
         """
+        held = held and self.starts_off
         rebased = self.last_sim_ns is not None and (reset or sim_ns < self.last_sim_ns)
         if self.starting and (reset or rebased or held):
             self.starting = False
@@ -383,7 +386,8 @@ def service_control(listener, peers, model, world, timeout=0):
                     line = raw.decode("utf-8")
                     if line.strip().lower() == "status":
                         reply = status_reply(model, world) + "\n"
-                    elif line.strip().lower() == "attached":  # board_sim.py asks before it connects
+                    elif line in ("attached on", "attached off"):  # board_sim.py asks before it connects
+                        world.starts_off = line == "attached off"
                         reply = f"ok {'yes' if world.attached else 'no'}\n"
                     else:
                         apply_command(model, line, world.now())

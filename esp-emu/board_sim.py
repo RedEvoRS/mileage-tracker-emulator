@@ -544,12 +544,12 @@ def address(value):
     return host, int(port)
 
 
-def gps_attached(control):
-    """Whether the GPS process has joined ESP-EMU yet."""
+def gps_attached(control, powered):
+    """Ask whether the GPS process has joined ESP-EMU yet, and tell it if the board starts with its power on."""
     try:
         with socket.create_connection(control, timeout=0.1) as sock:
             sock.settimeout(1.0)
-            sock.sendall(b"attached\n")
+            sock.sendall(b"attached on\n" if powered else b"attached off\n")
             return sock.recv(64) == b"ok yes\n"
     except OSError:
         return False
@@ -593,7 +593,7 @@ def run(args):
     try:
         while True:
             now = time.monotonic()
-            if cosim is None and gps and now >= retry_at and not gps_attached(gps):
+            if cosim is None and gps and now >= retry_at and not gps_attached(gps, board.pmu.powered):
                 retry_at = now + 0.02
             if cosim is None and now >= retry_at:
                 try:

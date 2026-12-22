@@ -291,6 +291,7 @@ class PortTests(unittest.TestCase):
             self.assertEqual({runner.free_port(), runner.free_port()}, {20000, 20003})
             with self.assertRaisesRegex(RuntimeError, "no free port"):
                 runner.free_port()
+            self.assertEqual(runner.claimed_ports, {20000, 20003})  # not the busy one
 
     @unittest.skipIf(os.name == "nt", "run.py runs in WSL or Linux; its board lock uses fcntl")
     def test_a_chosen_web_or_viewer_port_is_claimed_before_the_build(self):
@@ -320,6 +321,9 @@ class PortTests(unittest.TestCase):
             self.assertTrue(runner.claim_port(20001))
             other.communicate("\n")
             self.assertTrue(runner.claim_port(20000))
+            runner.release_port(20000)
+            again = subprocess.run([sys.executable, "-c", script, runner.__file__], input="\n", capture_output=True, text=True)
+            self.assertEqual(again.stdout, "True\n")
             runner.port_claims.close()
 
 
