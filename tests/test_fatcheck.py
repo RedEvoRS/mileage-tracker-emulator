@@ -87,7 +87,9 @@ class FatCheckTests(unittest.TestCase):
                         fat = struct.unpack(f"<{clusters + 2}I", reader.f.read((clusters + 2) * 4))
                         free = fat.count(0)
                         self.assertEqual(free, free_kib * 1024 // reader.cluster_bytes)
-                        self.assertEqual(struct.unpack_from("<I", reader._read_sector(1), 488)[0], free)
+                        first_free = fat.index(0) if free else 0xFFFFFFFF  # that means unknown
+                        for sector in (1, 7):  # FSInfo and its backup
+                            self.assertEqual(struct.unpack_from("<II", reader._read_sector(sector), 488), (free, first_free))
                         self.assertEqual([(p, s) for p, _d, _c, s in reader.walk()],
                                          [("/FILLER.BIN", (clusters - 1 - free) * reader.cluster_bytes)])
                     finally:

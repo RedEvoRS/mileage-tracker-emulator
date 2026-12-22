@@ -216,8 +216,10 @@ class ValidationAndSelectionTests(unittest.TestCase):
         first, later = (scenario.build_runner_command(sc, root=self.root, fresh=fresh) for fresh in (True, False))
         self.assertEqual(first[first.index("--sd-free-kib") + 1], "100")
         self.assertNotIn("--sd-free-kib", later)  # the card exists by then
+        most = self.write_toml("opt.toml", body.format("sd_free_kib = 204800"))
+        self.assertEqual(scenario.load_scenario(most, root=self.root).sd_free_kib, 204800)
         self.assertTrue("--gdb-wifi" in first and "--gdb-wifi" in later)
-        for bad, field in (("sd_free_kib = -1", "sd_free_kib"), ("gdb_wifi = 1", "gdb_wifi")):
+        for bad, field in (("sd_free_kib = -1", "sd_free_kib"), ("sd_free_kib = 204801", "at most 204800"), ("gdb_wifi = 1", "gdb_wifi")):
             with self.subTest(bad=bad), self.assertRaisesRegex(scenario.ValidationError, field):
                 scenario.load_scenario(self.write_toml("opt.toml", body.format(bad)), root=self.root)
 

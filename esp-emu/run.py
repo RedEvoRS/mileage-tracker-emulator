@@ -1607,6 +1607,8 @@ def main():
             shutil.rmtree(state)
         if args.start_utc is not None and (state / "world.json").exists():
             parser.error("--start-utc can only be used on a fresh board (world.json already exists); use --fresh or another --board")
+        if args.sd_free_kib is not None and (state / "sd.img").exists():
+            parser.error("--sd-free-kib only applies to a new card (sd.img already exists); use --fresh or another --board")
         if args.advance_to is not None and not (state / "world.json").exists():
             parser.error("--advance-to needs a board that has run before (no world.json yet); use --start-utc on a fresh board")
         (state / "logs").mkdir(parents=True, exist_ok=True)
