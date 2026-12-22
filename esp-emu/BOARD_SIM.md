@@ -43,6 +43,10 @@ The board retries connection every 200 ms. An ESP-EMU disconnect saves state
 and returns to waiting without exiting. Registration refusal is fatal and is
 reported on stderr, rather than silently booting without peripherals.
 
+With `--gps HOST:PORT` (as `run.py` starts it) the board first waits until the
+GPS process says it is attached. The GPS then always sees the pulse below, and
+can leave the time before it out of world UTC.
+
 After each accepted connection the board pulses EN low/high once. This starts
 the chip with all peripheral claims in place and reports a power-on reset.
 ESP-EMU (checked up to v1.6.0) has a late-attachment problem: registering after the firmware has

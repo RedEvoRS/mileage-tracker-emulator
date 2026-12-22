@@ -749,6 +749,7 @@ class FaultControlTests(unittest.TestCase):
                                      {"sky": "off", "antenna": "off", "ack": "off"},
                                      start_utc="2025-12-31T23:57:27Z")
         self.assertIn("--control", gps_cmd)
+        self.assertIn("--board-sim", gps_cmd)
         self.assertEqual(gps_cmd[gps_cmd.index("--control") + 1], "127.0.0.1:5")
         self.assertEqual(gps_cmd[gps_cmd.index("--sky") + 1], "off")
         self.assertEqual(gps_cmd[gps_cmd.index("--antenna") + 1], "off")
@@ -765,10 +766,11 @@ class FaultControlTests(unittest.TestCase):
         self.assertEqual(gps_cmd[gps_cmd.index("--start-utc") + 1], "2025-12-31T23:57:27Z")
         self.assertEqual(Path(gps_cmd[gps_cmd.index("--backup-state") + 1]), Path("/tmp/st") / runner.GPS_BACKUP_NAME)
 
-        board_cmd = runner.board_command(args, Path("/tmp/st"), 3, 4, start_utc="2025-12-31T23:57:27Z")
+        board_cmd = runner.board_command(args, Path("/tmp/st"), 3, 4, 5, start_utc="2025-12-31T23:57:27Z")
         self.assertEqual(board_cmd[board_cmd.index("--start-utc") + 1], "2025-12-31T23:57:27Z")
         self.assertEqual(Path(board_cmd[board_cmd.index("--library") + 1]), args.gps_library)
-        self.assertNotIn("--start-utc", runner.board_command(args, Path("/tmp/st"), 3, 4))
+        self.assertEqual(board_cmd[board_cmd.index("--gps") + 1], "127.0.0.1:5")
+        self.assertNotIn("--start-utc", runner.board_command(args, Path("/tmp/st"), 3, 4, 5))
 
         cfg = dict(port=8123, token="secret-fixture")
         self.assertEqual(runner.server_payload(cfg, Path("/tmp/d"), Path("/tmp/a"), token_ok=False, error_status=503),
