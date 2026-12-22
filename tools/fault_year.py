@@ -534,6 +534,7 @@ def main(argv=None):
                 raise SystemExit(f"{stop} is still there from an earlier stop; remove it and run the command again")
         shared.parent.mkdir(parents=True, exist_ok=True)  # so the file can be made there
         args.stop_file = str(shared)
+    year_sim.interrupt_once()
     if len(names) == 1:
         return run_group(args, names[0], tz)
     return run_groups(args, names)

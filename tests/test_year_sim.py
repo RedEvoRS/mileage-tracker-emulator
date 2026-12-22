@@ -7,8 +7,11 @@ from datetime import date, datetime, timezone
 import io
 import json
 import math
+import os
 from pathlib import Path
+import signal
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -594,6 +597,42 @@ class ErrorLineTests(unittest.TestCase):
                 session = runner.run_session(plan, 0, Path("r"), record, fresh_start=fresh_start)
                 self.assertEqual((session["error_count"], len(session["errors"])), (expected, 20))
         self.assertTrue(session["powered_off"])
+
+
+@unittest.skipIf(os.name == "nt", "POSIX signals")
+class CtrlCTests(unittest.TestCase):
+    # A tool with the drive itself replaced by one that takes a moment to shut down
+    STUB = """
+import sys, time
+from pathlib import Path
+import signal
+sys.path[:0] = [{tools!r}]
+import fault_year, year_sim
+fault_year.ROOT = year_sim.ROOT = Path({root!r})
+def run(self, plans, limit=0):
+    try:
+        print("driving", flush=True)
+        time.sleep(30)
+    finally:
+        time.sleep(0.5)
+        print("shut down", flush=True)
+year_sim.YearRunner.run = run
+sys.exit({tool}.main({options!r}))
+"""
+
+    def test_a_second_ctrl_c_does_not_cut_the_shutdown_short(self):
+        for tool, options in (("year_sim", ["--stop-file", "x"]), ("fault_year", ["--group", "idle", "--stop-file", "x"])):
+            with self.subTest(tool=tool), tempfile.TemporaryDirectory() as temp:
+                stub = self.STUB.format(tools=str(ROOT / "tools"), root=temp, tool=tool, options=options)
+                with subprocess.Popen([sys.executable, "-c", stub], stdout=subprocess.PIPE, text=True) as process:
+                    self.assertEqual(process.stdout.readline(), "driving\n")
+                    process.send_signal(signal.SIGINT)
+                    time.sleep(0.2)
+                    process.send_signal(signal.SIGINT)
+                    rest = process.stdout.read()
+                self.assertEqual(process.returncode, 130)
+                self.assertIn("shut down", rest)
+                self.assertIn("Stopped", rest)
 
 
 if __name__ == "__main__":

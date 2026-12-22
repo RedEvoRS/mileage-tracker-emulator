@@ -867,6 +867,17 @@ def delete_board(board):
     shutil.rmtree(ROOT / "state" / board, ignore_errors=True)
 
 
+def interrupt_once():
+    """Ctrl-C stops a run, and pressing it again doesn't cut the shutdown short.
+
+    In a parallel run each board's process gets it twice: from the terminal and from the parent.
+    """
+    def interrupt(_signum, _frame):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGINT, interrupt)
+
+
 def print_stopped(args):
     again = "again without --fresh" if args.fresh else "again"
     print(f"Stopped; run the same command {again} to continue.", flush=True)
@@ -1004,6 +1015,7 @@ def main(argv=None):
     if args.report:
         write_combined(args, plans)
         return 0
+    interrupt_once()
     if args.parallel > 1:
         return run_parallel(args, plans)
     if args.fresh:
