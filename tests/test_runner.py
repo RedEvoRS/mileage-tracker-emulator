@@ -10,12 +10,13 @@ from pathlib import Path
 import signal
 import sqlite3
 import struct
+import subprocess
 import sys
 from types import SimpleNamespace
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SPEC = importlib.util.spec_from_file_location("emu_runner", Path(__file__).resolve().parents[1] / "esp-emu/run.py")
 runner = importlib.util.module_from_spec(SPEC)
@@ -231,6 +232,31 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn(text, saved)
                 self.assertIn(text, out.getvalue())
 
+    @unittest.skipIf(os.name == "nt", "process groups are POSIX only")
+    def test_stopping_a_build_stops_the_compilers_too(self):
+        script = ("import subprocess, sys, time\n"
+                  "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                  "print(child.pid, flush=True)\ntime.sleep(60)\n")
+        pids = []
+
+        def interrupt(text):
+            pids.append(int(text))
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as tmp, patch("sys.stdout", Mock(write=interrupt)):
+            with self.assertRaises(KeyboardInterrupt):
+                runner.run_logged([sys.executable, "-c", script], Path(tmp) / "compile.log")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                state = Path(f"/proc/{pids[0]}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except OSError:
+                return
+            if state == "Z":  # dead, waiting for init to collect it
+                return
+            time.sleep(0.05)
+        self.fail("the compiler outlived its runner")
+
     def test_cli_query_failure_reports_cli_output(self):
         error = runner.subprocess.CalledProcessError(1, ["arduino-cli", "core", "list"],
                                                      output=b"Error: could not lock cache directory\n")
@@ -244,6 +270,61 @@ class RunnerTests(unittest.TestCase):
             self.assertIsNotNone(runner.DEFINE_PATTERN.fullmatch(good), good)
         for bad in ("lower", "X=abc", "X=1 -DY", "X;rm", "_X", "X=", "-DX", "X=\"1\""):
             self.assertIsNone(runner.DEFINE_PATTERN.fullmatch(bad), bad)
+
+
+class PortTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        for name, value in (("ROOT", self.root), ("claimed_ports", set()), ("PORTS", range(20000, 20004))):
+            patcher = patch.object(runner, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_ports_are_free_and_not_picked_twice_or_saved_by_another_board(self):
+        board = self.root / "state/other"
+        board.mkdir(parents=True)
+        (board / "run.json").write_text('{"port": 20001}')
+        with runner.socket.socket() as busy, patch.object(runner, "claim_port", side_effect=lambda port: not runner.claimed_ports.add(port)):
+            busy.bind(("127.0.0.1", 20002))
+            self.assertEqual({runner.free_port(), runner.free_port()}, {20000, 20003})
+            with self.assertRaisesRegex(RuntimeError, "no free port"):
+                runner.free_port()
+            self.assertEqual(runner.claimed_ports, {20000, 20003})  # not the busy one
+
+    @unittest.skipIf(os.name == "nt", "run.py runs in WSL or Linux; its board lock uses fcntl")
+    def test_a_chosen_web_or_viewer_port_is_claimed_before_the_build(self):
+        route = self.root / "r.route"
+        route.write_text("origin 45 -93\npark 1\n", encoding="utf-8")
+        for flag in ("--web", "--viewer"):
+            argv = ["run.py", "--board", "ports-01", "--route", str(route), flag, "26825"]
+            with self.subTest(flag=flag), patch("sys.argv", argv), patch("sys.stderr", new_callable=StringIO) as err, \
+                    patch.object(runner.shutil, "which", return_value="compiler"), \
+                    patch.object(runner, "claim_port", return_value=False) as claim, self.assertRaises(SystemExit):
+                runner.main()
+            claim.assert_called_once_with(26825)
+            self.assertIn(f"{flag} port 26825 belongs to another running board", err.getvalue())
+
+    @unittest.skipIf(os.name == "nt", "port claims use fcntl")
+    def test_another_runner_cannot_pick_a_port_until_the_first_one_ends(self):
+        script = "import runpy, sys; m = runpy.run_path(sys.argv[1]); print(m['claim_port'](20000), flush=True); input()"
+        with patch.dict(os.environ, TMPDIR=str(self.root)), patch.object(tempfile, "tempdir", None), \
+                patch.object(runner, "port_claims", None):
+            other = subprocess.Popen([sys.executable, "-c", script, runner.__file__],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            self.addCleanup(other.stdout.close)
+            self.addCleanup(other.wait)
+            self.addCleanup(other.kill)
+            self.assertEqual(other.stdout.readline(), "True\n")
+            self.assertFalse(runner.claim_port(20000))
+            self.assertTrue(runner.claim_port(20001))
+            other.communicate("\n")
+            self.assertTrue(runner.claim_port(20000))
+            runner.release_port(20000)
+            again = subprocess.run([sys.executable, "-c", script, runner.__file__], input="\n", capture_output=True, text=True)
+            self.assertEqual(again.stdout, "True\n")
+            runner.port_claims.close()
 
 
 class ShutdownSignalTests(unittest.TestCase):
@@ -1019,10 +1100,12 @@ class TimeTzAndViewerTests(unittest.TestCase):
             (state / "world.json").unlink()
             seen_configs = []
 
-            def fake_run(_args, _state, cfg, _m, _e, lock_fd=None):
+            def fake_run(args, _state, cfg, _m, _e, lock_fd=None):
                 seen_configs.append(dict(cfg))
+                if args.web is not None:
+                    self.assertIn(args.web, runner.claimed_ports)  # a bare --web picks its port like the others
 
-            for extra in (["--display-tz", "America/New_York"], [], ["--display-tz", "Europe/Berlin"]):
+            for extra in (["--display-tz", "America/New_York"], ["--web"], ["--display-tz", "Europe/Berlin"]):
                 argv = ["run.py", "--board", "tz-01", "--route", str(route), *extra]
                 with patch.object(runner, "ROOT", root), patch("sys.argv", argv), \
                         patch.object(runner.shutil, "which", return_value="compiler"), \

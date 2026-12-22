@@ -255,10 +255,10 @@ day's drive can follow the previous evening without emulating the night.
 To start over, add `--fresh`. It asks before deleting this board's flash, SD,
 token, logs and server data. `--fresh --yes` skips the question. To keep several
 independent runs, use `--board experiment-01`; each has its own state, build
-and OS-selected ports. The firmware device ID remains `emu-01` inside each
-isolated local server. A second process cannot use the same board state. If
-another program takes a saved server port, the runner refuses to start; use
-another board name or free that port.
+and ports, and boards running at once never pick the same port. The firmware
+device ID remains `emu-01` inside each isolated local server. A second process
+cannot use the same board state. If another program takes a saved server port,
+the runner refuses to start; use another board name or free that port.
 
 Configuration for other installations:
 
@@ -486,7 +486,18 @@ viewer exports/year review, diagnostics, SD image and OLED. It prints `PASS` or
 ```bash
 python3 esp-emu/scenario.py --all          # the fast ones, about 2 minutes each
 python3 esp-emu/scenario.py --all --slow   # adds the ~3-hour 8 MiB split drive
+python3 esp-emu/scenario.py --all --jobs 6 # six at once; see the note below
 ```
+
+`--jobs N` runs up to N scenarios at once and is much quicker on a PC with many
+cores. Firmware builds wait for each other, one at a time for every 8 CPU
+threads. Results print in the usual order, with a summary at the end.
+
+Each scenario keeps a core or two busy, `--fast` slows down when the PC is
+overloaded, and server replies always take real time. Too many jobs can
+therefore make a wait time out in a scenario that has nothing wrong with it.
+Start with a quarter of your PC's threads, and rerun a surprising failure alone
+before you trust it.
 
 The format and every check are described in [scenarios/README.md](scenarios/README.md).
 
