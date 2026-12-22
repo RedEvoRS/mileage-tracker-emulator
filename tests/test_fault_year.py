@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import io
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -236,14 +237,14 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(Path(self.runner.call_args.args[0].stop_file).parts[-4:], ("work", "year", "faults", "stop"))
 
     def test_the_stop_message_never_suggests_deleting_the_results(self):
-        for fresh, advice in ((True, "run again without --fresh to continue"), (False, "run again to continue")):
+        for fresh in (True, False):  # a group started with others isn't told about --fresh
             with tempfile.TemporaryDirectory() as temp, mock.patch.object(year_sim, "ROOT", Path(temp)), \
                     mock.patch.object(year_sim, "write_summary"), contextlib.redirect_stdout(io.StringIO()) as out:
                 stop = Path(temp) / "stop"
                 stop.touch()
                 fault_year.FaultRunner(Namespace(board="b", end=None, fresh=fresh, stop_file=str(stop))).run(
                     [fault_year.plan_day("2026-07-08T08:00", [drive(10)], TZ)])
-            self.assertIn(advice, out.getvalue())
+            self.assertIn("run again without --fresh to continue", out.getvalue())
 
     def test_a_group_started_with_others_stops_quietly(self):
         """A stop file made during the staggered start is a stop, not one left over from before."""
@@ -399,6 +400,14 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.report("--group", "idle")[0], 0)
         events.write_bytes(b"not a database")
         self.assert_unreadable("file is not a database")
+
+        events.unlink()
+        with contextlib.closing(sqlite3.connect(events)) as db:  # one table can't be read
+            db.executescript("CREATE TABLE boots (device_id, boot_id); CREATE TABLE events (device_id, boot_id, "
+                             "code, severity, canonical_json, received_at, sequence)")
+        status, text = self.report("--group", "idle")
+        self.assertEqual(status, 2)
+        self.assertIn("can't read all of the diagnostics database", text)
 
     def test_the_report_ends_with_status_1_when_a_drive_is_flagged(self):
         self.full(0)

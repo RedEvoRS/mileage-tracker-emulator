@@ -572,8 +572,8 @@ class YearRunner:
         self.log(f"{len(plans)} driving days planned, {len(remaining)} to go on board {self.args.board}")
         for n, plan in enumerate(remaining, 1):
             if (self.work / "stop").exists() or (self.args.stop_file and Path(self.args.stop_file).exists()):
-                again = "again without --fresh" if self.args.fresh else "again"
-                self.log(f"Stop file found; stopping between days. Remove it and run {again} to continue.")
+                self.log("Stop file found; stopping between days. "
+                         "Remove it and run again without --fresh to continue.")
                 break
             world = world_state(self.state)
             if world:

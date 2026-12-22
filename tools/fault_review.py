@@ -285,6 +285,8 @@ def main(argv=None):
     missing = [b for b in planned if b not in boards]
     if missing:
         print(f"PROBLEM no results for {', '.join(missing)}")
+    if any(why.startswith("can't read") for why in found["problems"].values()):
+        return 2  # part of a diagnostics database is damaged; the report above says so
     return int(bool(missing) or any(map(flagged, results)))
 
 
