@@ -1145,9 +1145,24 @@ def build_slot(slots: threading.Semaphore, interrupted: threading.Event):
         if interrupted.is_set():
             raise StepFailure("interrupted", "a free build slot")
     try:
+        if interrupted.is_set():  # the slot came free because its build was stopped
+            raise StepFailure("interrupted", "a free build slot")
         yield
     finally:
         slots.release()
+
+
+def launch(driver, slot, build_timeout: float, label: str = "startup") -> float:
+    """Build and start a runner inside a build slot; returns when it began. A failed start is stopped in the slot too."""
+    with slot():
+        started = time.monotonic()  # leaves out the wait for other builds
+        try:
+            driver.start()
+            driver.wait_ready(build_timeout, label)
+        except BaseException:
+            driver.stop()
+            raise
+    return started
 
 
 def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None = None,
@@ -1168,10 +1183,7 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
         "viewer": lambda st, sp, lbl: check_viewer(st, sp, lbl, tracker_dir=tracker_dir, server_python=server_python),
     }
     try:
-        with slot():
-            started = time.monotonic()  # leave the wait for other builds out of the elapsed time
-            driver.start()
-            driver.wait_ready(sc.build_timeout)
+        started = launch(driver, slot, sc.build_timeout)
         deadline = time.monotonic() + sc.timeout
         for idx, step in enumerate(sc.steps, 1):
             action = step["action"]
@@ -1213,9 +1225,7 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
                 )
                 driver = driver_factory(restart_cmd, root)
                 wait_started = time.monotonic()
-                with slot():
-                    driver.start()
-                    driver.wait_ready(sc.build_timeout, label=label)
+                launch(driver, slot, sc.build_timeout, label)
                 deadline += time.monotonic() - wait_started
             elif step["check"] == "forbid":
                 driver.pump()

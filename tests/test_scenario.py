@@ -1,6 +1,6 @@
 """Unit tests for esp-emu/scenario.py (no ESP-EMU, compiler or network required)."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import importlib.util
 import io
 import json
@@ -884,6 +884,32 @@ class FakeRunnerEngineTests(unittest.TestCase):
         self.assertLess(len(seen["drivers"]), 4)
         self.assertEqual([d.proc.returncode for d in seen["drivers"][:2]], [0, 0], "ready runners must quit cleanly")
         self.assertTrue(all(d.proc.returncode is not None for d in seen["drivers"]))
+
+    def test_a_failed_start_is_stopped_before_its_build_slot_is_free(self):
+        order = []
+
+        class Driver:
+            def start(self): order.append("start")
+            def wait_ready(self, *_args): raise scenario.StepFailure("startup", "ready")
+            def stop(self): order.append("stopped")
+
+        @contextmanager
+        def slot():
+            try:
+                yield
+            finally:
+                order.append("slot free")
+
+        with self.assertRaises(scenario.StepFailure):
+            scenario.launch(Driver(), slot, 1)
+        self.assertEqual(order, ["start", "stopped", "slot free"])
+
+    def test_no_build_starts_after_an_interrupt(self):
+        slots, interrupted = threading.Semaphore(1), threading.Event()
+        interrupted.set()
+        with self.assertRaises(scenario.StepFailure), scenario.build_slot(slots, interrupted):
+            self.fail("got a slot after the interrupt")
+        self.assertTrue(slots.acquire(blocking=False), "the slot must be free again")
 
     def test_jobs_validation(self):
         path = str(self.write_sc("one", 'name="one"\ndescription="d"\n[[step]]\nsleep=1\n').path)

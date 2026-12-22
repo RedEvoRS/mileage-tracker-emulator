@@ -2,7 +2,7 @@
 """Build a disposable Stage 4 copy and run it locally (Linux or WSL)."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -200,13 +200,32 @@ def cli_output(command):
 def run_logged(command, log):
     """Run command, echoing its combined output live and saving all of it to log."""
     log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("wb") as saved, subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
-        for raw in process.stdout:
-            saved.write(raw)
-            saved.flush()
-            sys.stdout.write(raw.decode("utf-8", "replace"))
-            sys.stdout.flush()
-        return process.wait()
+    # Its own process group, so stopping the runner can stop the compilers it started too.
+    with log.open("wb") as saved, subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                                   start_new_session=True) as process:
+        try:
+            for raw in process.stdout:
+                saved.write(raw)
+                saved.flush()
+                sys.stdout.write(raw.decode("utf-8", "replace"))
+                sys.stdout.flush()
+            return process.wait()
+        except BaseException:
+            stop_group(process)
+            raise
+
+
+def stop_group(process):
+    """End a process started in its own group, and everything still running in that group."""
+    if not hasattr(os, "killpg"):  # Windows, where only the tests run this
+        process.kill()
+        process.wait()
+        return
+    for number in (signal.SIGTERM, signal.SIGKILL):
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, number)
+        with suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=5)
 
 
 def first_build_error(log):
