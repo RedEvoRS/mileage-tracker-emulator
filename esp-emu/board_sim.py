@@ -18,6 +18,7 @@ import time
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cosim_pump
 from sh1106 import FrameOutput, SH1106
 import viewer_sim
 
@@ -428,7 +429,7 @@ def registration(hold_clock):
 
 
 class Cosim:
-    def __init__(self, sock, board, quantum_ns=0):
+    def __init__(self, sock, board, quantum_ns=0, library=None):
         self.sock, self.board, self.quantum_ns = sock, board, quantum_ns
         self.buffer = bytearray()
         self.accepted = False
@@ -436,6 +437,7 @@ class Cosim:
         self.boot_level = None
         self.en_held = False
         self.send(registration(bool(quantum_ns)))
+        self.pump = cosim_pump.Pump(library) if library else None
 
     def send(self, payload):
         self.sock.sendall(struct.pack("<I", len(payload)) + payload)
@@ -449,6 +451,26 @@ class Cosim:
         if self.accepted and self.irq_level != level:
             self.send(uint(1, self.board.last_ns) + blob(6, uint(1, 40) + uint(2, int(level))))
             self.irq_level = level
+
+    def close(self):
+        self.sock.close()
+        if self.pump:
+            self.pump.close()
+
+    def wait(self, others, limit_ms):
+        """Like receive(), but the compiled pump waits and takes the clock broadcasts."""
+        stop = cosim_pump.FRAME
+        while stop == cosim_pump.FRAME:
+            try:
+                stop = self.pump.wait(self.sock, others, limit_ms)
+            finally:
+                self.board.tick(self.pump.view.sim_ns)
+            if stop == cosim_pump.CLOSED:
+                raise ConnectionError("emulator disconnected")
+            if stop == cosim_pump.FRAME:
+                self.message(decode(self.pump.message()))
+                self.pump.view.sim_ns = self.board.last_ns  # a chip reset puts time back to 0
+                limit_ms = 0  # then only what has already arrived
 
     def receive(self):
         data = self.sock.recv(65536)
@@ -526,6 +548,9 @@ def run(args):
     def emit(event):
         print(json.dumps(event, separators=(",", ":")), flush=True)
 
+    library = getattr(args, "library", None)
+    if library:
+        cosim_pump.Pump(library).close()  # a bad library must stop here, not look like a lost connection
     start_utc = getattr(args, "start_utc", None)
     start_utc_ns = viewer_sim.parse_start_utc(start_utc) if isinstance(start_utc, str) and start_utc else None
     board = Board(args.state, emit, start_utc_ns=start_utc_ns)
@@ -541,6 +566,18 @@ def run(args):
     retry_at = 0
     saved_at = time.monotonic()
     emit({"event": "ready"})
+
+    def lost(reason=None):
+        nonlocal cosim, retry_at
+        if reason:
+            print(f"board: {reason}; waiting for next boot", file=sys.stderr, flush=True)
+        if not library:
+            selector.unregister(cosim.sock)
+        cosim.close()
+        cosim = None
+        board.disconnected()
+        retry_at = time.monotonic() + 0.2
+
     try:
         while True:
             now = time.monotonic()
@@ -549,13 +586,20 @@ def run(args):
                     sock = socket.create_connection(address(args.cosim), timeout=0.1)
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     sock.settimeout(1.0)
-                    cosim = Cosim(sock, board, round(args.clock_quantum_ms * 1_000_000))
-                    selector.register(sock, selectors.EVENT_READ, "cosim")
+                    cosim = Cosim(sock, board, round(args.clock_quantum_ms * 1_000_000), library)
+                    if not library:  # the pump waits for its own socket
+                        selector.register(sock, selectors.EVENT_READ, "cosim")
                 except OSError:
                     if 'sock' in locals():
                         sock.close()
                     retry_at = now + 0.2
-            for key, _ in selector.select(0.05):
+            pumped = library and cosim is not None
+            if pumped:
+                try:
+                    cosim.wait([listener, *peers], 50)
+                except (OSError, ConnectionError) as exc:
+                    lost(exc)
+            for key, _ in selector.select(0 if pumped else 0.05):
                 if key.data == "listener":
                     peer, _ = listener.accept()
                     peer.settimeout(1.0)
@@ -565,12 +609,7 @@ def run(args):
                     try:
                         cosim.receive()
                     except (OSError, ConnectionError) as exc:
-                        print(f"board: {exc}; waiting for next boot", file=sys.stderr, flush=True)
-                        selector.unregister(cosim.sock)
-                        cosim.sock.close()
-                        cosim = None
-                        board.disconnected()
-                        retry_at = time.monotonic() + 0.2
+                        lost(exc)
                 else:
                     peer = key.fileobj
                     try:
@@ -598,16 +637,15 @@ def run(args):
                 try:
                     cosim.drive_irq()
                 except OSError:
-                    selector.unregister(cosim.sock)
-                    cosim.sock.close()
-                    cosim = None
-                    board.disconnected()
+                    lost()
             if now - saved_at >= 1:
                 board.save()
                 saved_at = now
             board.publish()
     finally:
         board.save()
+        if cosim is not None:
+            cosim.close()
         for key in list(selector.get_map().values()):
             key.fileobj.close()
         selector.close()
@@ -620,6 +658,8 @@ def main():
     parser.add_argument("--state", required=True, help="persistent board JSON path")
     parser.add_argument("--clock-quantum-ms", type=float, default=0,
                         help="hold the clock; 0 leaves it to GPS or ESP-EMU")
+    parser.add_argument("--library", type=Path,
+                        help="compiled library from gps_sim.build_library(); without it, Python reads every clock message")
     parser.add_argument("--start-utc", help="Initial PCF8563 UTC on a fresh board (ISO-8601 with Z)")
     args = parser.parse_args()
     if args.start_utc:

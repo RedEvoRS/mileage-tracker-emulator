@@ -20,6 +20,7 @@ import time
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cosim_pump
 import viewer_sim
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,7 +66,8 @@ def compiler(tools_python=None):
 
 def build_library(tools_python=None):
     cxx = compiler(tools_python)
-    sources = [ROOT / "world" / name for name in ("gps_receiver.h", "gps_receiver.cpp", "gps_capi.cpp")]
+    sources = [ROOT / "world" / name for name in ("gps_receiver.h", "cosim_pump.h",
+                                                  "gps_receiver.cpp", "cosim_pump.cpp", "gps_capi.cpp")]
     flags = ["-std=c++20", "-O2", "-shared"] + ([] if os.name == "nt" else ["-fPIC"])
     identity = subprocess.check_output([*cxx, "--version"], stderr=subprocess.STDOUT)
     digest = hashlib.sha256(identity + repr((cxx, flags)).encode())
@@ -78,7 +80,7 @@ def build_library(tools_python=None):
     if not target.exists():
         temporary = target.with_name(target.stem + f".{os.getpid()}.tmp" + target.suffix)
         print("Building C++ GPS shared library.", flush=True)
-        subprocess.run([*cxx, *flags, *(str(p) for p in sources[1:]), "-o", str(temporary)], check=True)
+        subprocess.run([*cxx, *flags, *(str(p) for p in sources if p.suffix == ".cpp"), "-o", str(temporary)], check=True)
         temporary.replace(target)
     return target
 
@@ -300,28 +302,11 @@ class CosimClock:
     def send(self, msg: bytes) -> None:
         self.sock.sendall(struct.pack("<I", len(msg)) + msg)
 
-    def grant(self, advance_ns: int) -> None:
-        self.send(_ld(40, _field(1, _varint(advance_ns))))
 
-    def recv_frame(self) -> tuple[str | None, bytes | None]:
-        head = self._recv_exact(4)
-        if not head:
-            return None, None
-        (n,) = struct.unpack("<I", head)
-        body = self._recv_exact(n)
-        if not body or len(body) < 2:
-            return None, None
-        (tl,) = struct.unpack("<H", body[:2])
-        return body[2:2 + tl].decode(errors="replace"), body[2 + tl:]
-
-    def _recv_exact(self, n: int) -> bytes:
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
-            if not chunk:
-                return b""
-            buf.extend(chunk)
-        return bytes(buf)
+def grant_frame(advance_ns: int) -> bytes:
+    """Lets a held chip run on for this much emulated time."""
+    message = _ld(40, _field(1, _varint(advance_ns)))
+    return struct.pack("<I", len(message)) + message
 
 
 def apply_command(model, line, now):
@@ -358,12 +343,9 @@ def parse_control_address(value):
     return host, int(port)
 
 
-def service_control(listener, peers, model, world, cosim=None, timeout=0):
-    watched = ([cosim] if cosim is not None else []) + [listener, *peers]
-    readable, _, _ = select.select(watched, [], [], timeout)
+def service_control(listener, peers, model, world, timeout=0):
+    readable, _, _ = select.select([listener, *peers], [], [], timeout)
     for sock in readable:
-        if sock is cosim:
-            continue
         if sock is listener:
             peer, _ = listener.accept()
             peer.settimeout(1.0)
@@ -392,7 +374,6 @@ def service_control(listener, peers, model, world, cosim=None, timeout=0):
         except (OSError, ConnectionError):
             peers.pop(sock, None)
             sock.close()
-    return cosim is not None and cosim in readable
 
 
 def connect_with_retry(host, port, timeout_s, on_wait=None):
@@ -426,9 +407,9 @@ def serve(args):
         model.settings["antenna"] = False
     if getattr(args, "ack", None) == "off":
         model.settings["ack"] = 2
-    uart = cosim = listener = None
+    uart = cosim = listener = pump = None
     peers = {}
-    sent = 0
+    sent = ct.c_uint64(0)
     parked_at = -1
     shown_sky = "on"
     saved_at = time.monotonic()
@@ -446,50 +427,68 @@ def serve(args):
         host, port = args.cosim.rsplit(":", 1)
         cosim = connect_with_retry(host, int(port), args.connect_timeout, on_wait)
         cosim.settimeout(None)
-        clock = CosimClock(cosim, args.fast)
+        pump = cosim_pump.Pump(args.library)
+        grant = grant_frame(int(args.quantum_ms * 1_000_000)) if args.fast else None
+        CosimClock(cosim, args.fast)
         duration = model.lib.gps_duration_ms(model.handle)
         print(f"C++ GPS: route={args.route.name}, moving={model.lib.gps_distance_m(model.handle):.1f} m, duration={duration/1000:.1f}s; world UTC={utc_text(world.utc_ns)}; noise seed={seed}", flush=True)
         while True:
-            if listener is not None:
-                while not service_control(listener, peers, model, world, cosim=cosim, timeout=0.1):
-                    pass
-            _, payload = clock.recv_frame()
-            if payload is None:
+            # The compiled pump runs the UART and the clock. It stops on time for both reports below.
+            report_ns = world.route_start_ns + max(duration, (parked_at + 1) * 30000) * 1_000_000
+            stop = run_pump(pump, model, world, cosim, uart, [listener, *peers] if listener else [], grant, report_ns, sent)
+            if stop == cosim_pump.CLOSED:
                 break
-            message = _decode_pb(payload)
-            if 1 not in message and 41 not in message and 9 not in message:
-                continue
-            sim_ns = int(message.get(1, 0))
-            if world.tick(sim_ns, reset=9 in message):
-                model.rebase(*world.now())
-                print(f"GPS timeline rebased; world UTC={utc_text(world.utc_ns)}", flush=True)
-            now = world.now()
-            while select.select([uart], [], [], 0)[0]:
-                incoming = uart.recv(4096)
-                if not incoming:
-                    return
-                model.from_firmware(incoming, *now)
-            while True:
-                outgoing = model.to_firmware(*now)
-                if not outgoing:
-                    break
-                uart.sendall(outgoing)
-                sent += len(outgoing)
+            if stop == cosim_pump.OTHER:
+                service_control(listener, peers, model, world)
+            elif stop == cosim_pump.FRAME:
+                message = _decode_pb(pump.message())
+                if 1 in message or 41 in message or 9 in message:
+                    if world.tick(int(message.get(1, 0)), reset=9 in message):
+                        model.rebase(*world.now())
+                        print(f"GPS timeline rebased; world UTC={utc_text(world.utc_ns)}", flush=True)
+                    if not exchange_uart(uart, model, world.now(), sent):
+                        break
+                    if 41 in message and grant:
+                        cosim.sendall(grant)
             route_ms = (world.utc_ns - world.route_start_ns) // 1_000_000
-            if (sky := model.sky_now(now[1])) != shown_sky:
+            if (sky := model.sky_now(world.now()[1])) != shown_sky:
                 shown_sky = sky
                 print(f"GPS sky: {sky} at route {route_ms/1000:.1f} s", flush=True)
             if route_ms >= duration and route_ms // 30000 != parked_at:
                 parked_at = route_ms // 30000
-                print(f"Parked GPS continues: sim={sim_ns/1e9:.1f}s, UART sent={sent} B, world UTC={utc_text(world.utc_ns)}; clock {'held' if args.fast else 'observed'}", flush=True)
+                print(f"Parked GPS continues: sim={(world.last_sim_ns or 0)/1e9:.1f}s, UART sent={sent.value} B, world UTC={utc_text(world.utc_ns)}; clock {'held' if args.fast else 'observed'}", flush=True)
             if time.monotonic() - saved_at >= 1:
                 world.save()
                 model.sync_backup()
                 saved_at = time.monotonic()
-            if 41 in message and args.fast:
-                clock.grant(int(args.quantum_ms * 1_000_000))
     finally:
-        shutdown(world, model, (uart, cosim, listener, *list(peers)), sent)
+        shutdown(world, model, (uart, cosim, listener, *list(peers)), sent.value)
+        if pump:
+            pump.close()
+
+
+def exchange_uart(uart, model, now, sent):
+    """What the pump does at every timestamp, for one that came in a frame of its own. False if closed."""
+    while select.select([uart], [], [], 0)[0]:
+        if not (incoming := uart.recv(4096)):
+            return False
+        model.from_firmware(incoming, *now)
+    while outgoing := model.to_firmware(*now):
+        uart.sendall(outgoing)
+        sent.value += len(outgoing)
+    return True
+
+
+def run_pump(pump, model, world, cosim, uart, others, grant, report_ns, sent):
+    """One stretch of the compiled pump, keeping `world` right even if a signal ends it."""
+    pump.view.sim_ns = world.last_sim_ns or 0
+    utc_ns = ct.c_int64(world.utc_ns)
+    try:
+        return pump.gps(model.handle, cosim, uart, others, 100, grant, report_ns, utc_ns, sent)
+    finally:
+        if pump.view.sim_ns:
+            world.last_sim_ns = pump.view.sim_ns
+        world.utc_ns = utc_ns.value
 
 
 def shutdown(world, model, socks, sent):

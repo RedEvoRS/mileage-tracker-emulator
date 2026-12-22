@@ -346,24 +346,6 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 gps.GpsModel(LIBRARY, bad, BASE)
 
-    def test_zero_timestamp_waiting_frame_is_granted_and_bytes_keep_flowing(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            args = Mock(world_state=Path(tmp) / "world.json", route=ROOT / "routes/quick_trip.route",
-                        library=LIBRARY, host="127.0.0.1", port=1, cosim="127.0.0.1:2",
-                        connect_timeout=1, fast=True, quantum_ms=25, seed=0)
-            clock, uart, cosim = Mock(), Mock(), Mock()
-            clock.recv_frame.side_effect = [
-                ("", gps._ld(41, b"")),
-                ("", gps._field(1, gps._varint(25_000_000)) + gps._ld(41, b"")),
-                (None, None),
-            ]
-            with patch.object(gps, "CosimClock", return_value=clock), \
-                    patch.object(gps, "connect_with_retry", side_effect=[uart, cosim]), \
-                    patch.object(gps.select, "select", return_value=([], [], [])):
-                gps.serve(args)
-            self.assertEqual(clock.grant.call_count, 2)
-            self.assertGreater(len(uart.sendall.call_args.args[0]), 0)
-
     def test_status_shows_the_override_before_the_emulator_connects(self):
         models, seen, real = [], [], gps.GpsModel
 
