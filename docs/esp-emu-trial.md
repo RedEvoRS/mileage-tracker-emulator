@@ -4,6 +4,8 @@
 > `gps_sim.py`. The old `--schedule` / `--cosim-clock` helper commands below
 > describe the original trial. For current commands and persistent world time,
 > use [the README](../README.md#getting-started) and [GPS guide](../world/GPS.md).
+> The runner now uses a newer ESP-EMU than this trial did; the README has the
+> steps to install it.
 
 This is the report from a time-boxed trial, with the commands it used. The
 trial checked whether Espressif's
