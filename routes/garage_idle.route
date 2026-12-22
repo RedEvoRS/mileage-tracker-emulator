@@ -1,0 +1,9 @@
+# Parked in the noisiest plausible garage for 11.5 minutes, then a clear sky.
+# With `gps_seed = 6` one fix, 469 s in, reads over 5 mph and passes the trip-start check.
+# Whole-degree origin only; no real coordinates.
+origin 45 -93 260
+
+park 5
+sky worst
+park 695
+sky on

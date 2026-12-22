@@ -1,0 +1,26 @@
+name = "wifi_missing_same_boot"
+description = "Home WiFi disappears and returns while the firmware runs: the queued trip uploads in the same boot, with the missed scans counted (E5001)."
+route = "routes/quick_trip.route"
+board_sim = true
+gdb_wifi = true
+slow = true
+timeout = 300
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+# Marked slow to keep it out of `--all`: `gdb_wifi` makes ESP-EMU open its debugger port on
+# every network interface. It takes about as long as the other scenarios.
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { do = "wifi off" },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 120 },
+  { wait = 'home WiFi not found', timeout = 120 },
+  { check = "trips", count = 0 },
+  { do = "wifi on" },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 120 },
+  # The count starts at 0 in every boot, so it also shows that the chip didn't restart
+  { check = "events", within = 60, snapshot_accepted = true, min_counters = { 5001 = 1 }, no_active = true },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.1 },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]

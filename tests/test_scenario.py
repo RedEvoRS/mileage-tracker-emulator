@@ -1,5 +1,6 @@
 """Unit tests for esp-emu/scenario.py (no ESP-EMU, compiler or network required)."""
 
+import contextlib
 from contextlib import closing, contextmanager
 import importlib.util
 import io
@@ -208,6 +209,35 @@ class ValidationAndSelectionTests(unittest.TestCase):
             self.assertEqual(scenario.main([str(path), "--gps-seed", "9"]), 0)
             self.assertEqual(scenario.main([str(path), "--gps-seed", "0"]), 0)
         self.assertEqual(seen, [3, 9, 0])
+
+    def test_nearly_full_card_and_gdb_wifi_options(self):
+        body = 'name = "opt"\ndescription = "d"\n{}\n[[step]]\nsleep = 1\n'
+        sc = scenario.load_scenario(self.write_toml("opt.toml", body.format("sd_free_kib = 100\ngdb_wifi = true")), root=self.root)
+        first, later = (scenario.build_runner_command(sc, root=self.root, fresh=fresh) for fresh in (True, False))
+        self.assertEqual(first[first.index("--sd-free-kib") + 1], "100")
+        self.assertNotIn("--sd-free-kib", later)  # the card exists by then
+        self.assertTrue("--gdb-wifi" in first and "--gdb-wifi" in later)
+        for bad, field in (("sd_free_kib = -1", "sd_free_kib"), ("gdb_wifi = 1", "gdb_wifi")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(scenario.ValidationError, field):
+                scenario.load_scenario(self.write_toml("opt.toml", body.format(bad)), root=self.root)
+
+    def test_min_counters(self):
+        check = '[[step]]\ncheck = "events"\nmin_counters = {{ {} }}\n'
+        body = 'name = "count"\ndescription = "d"\n[[step]]\ndo = "quit"\n' + check
+        step = scenario.load_scenario(self.write_toml("c.toml", body.format("E5001 = 2")), root=self.root).steps[1]
+        for bad in ("", "5001 = 0", "nope = 1"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(scenario.ValidationError, "min_counters"):
+                scenario.load_scenario(self.write_toml("c.toml", body.format(bad)), root=self.root)
+        with self.assertRaisesRegex(scenario.StepFailure, "database missing"):
+            scenario.check_events(self.root, step, "s")
+        make_events_db(self.root)
+        with self.assertRaisesRegex(scenario.StepFailure, r"E5001 counted at least 2 times .*got 0"):
+            scenario.check_events(self.root, step, "s")
+        for count, passes in ((1, False), (2, True)):
+            with closing(sqlite3.connect(self.root / "data/diagnostics/events.db")) as db, db:
+                db.execute("UPDATE devices SET snapshot_json = ?", (json.dumps({"counters": {"5001": count}}),))
+            with self.subTest(count=count), contextlib.nullcontext() if passes else self.assertRaises(scenario.StepFailure):
+                scenario.check_events(self.root, step, "s")
 
     def test_gps_fix_seconds_reaches_every_boot(self):
         body = 'name = "fix"\ndescription = "d"\n{}\n[[step]]\nsleep = 1\n'

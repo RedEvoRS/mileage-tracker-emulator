@@ -1,0 +1,9 @@
+# An 1,600 m (~0.994 mi) drive with urban reception from the start until the car has parked.
+# Whole-degree origin only; no real coordinates.
+origin 45 -93 260
+
+sky urban
+park 20
+drive 0 1600m 30
+park 2
+sky on

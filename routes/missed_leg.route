@@ -1,0 +1,13 @@
+# Two 800 m legs (~0.994 mi) with a 20 s stop under a clear sky. There is no signal from
+# just before the second leg until the car has parked, so no moving fix is seen on the way.
+# Whole-degree origin only; no real coordinates.
+origin 45 -93 260
+
+park 20
+drive 0 800m 30
+park 18
+sky off
+park 2
+drive 0 800m 30
+park 2
+sky on

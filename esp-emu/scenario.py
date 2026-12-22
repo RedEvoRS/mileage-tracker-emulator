@@ -42,7 +42,7 @@ MONTH_RE = re.compile(r"\d{4}-\d{2}")
 YEAR_RE = re.compile(r"\d{4}")
 OLED_LIT = frozenset("▀▄█")
 TOP_KEYS = frozenset({
-    "name", "description", "route", "board_sim", "fast", "sd", "defines",
+    "name", "description", "route", "board_sim", "fast", "sd", "sd_free_kib", "gdb_wifi", "defines",
     "start_utc", "display_tz", "gps_seed", "gps_fix_seconds",
     "timeout", "build_timeout", "slow", "known_failure", "forbid_serial", "step",
 })
@@ -81,6 +81,8 @@ class Scenario:
     display_tz: str | None = None
     gps_seed: int = 0
     gps_fix_seconds: int | None = None
+    sd_free_kib: int | None = None
+    gdb_wifi: bool = False
 
     @property
     def board(self) -> str:
@@ -176,6 +178,12 @@ def _ref_name(v: object, where: str) -> str:
     if not REF_NAME_RE.fullmatch(text):
         raise ValidationError(f"{where}: ref name {text!r} must match [a-z0-9][a-z0-9_-]{{0,31}}")
     return text
+
+
+def _min_counters(v: object, where: str) -> dict[int, int]:
+    if not isinstance(v, dict) or not v:
+        raise ValidationError(f"{where}: must be a non-empty table of code = count")
+    return {_code(code, f"{where}.{code}"): _int(count, 1, f"{where}.{code}") for code, count in v.items()}
 
 
 def _event_matches(v: object, where: str) -> list[dict[str, object]]:
@@ -370,7 +378,7 @@ CHECK_FIELDS = {
     "events": {
         "snapshot_accepted": _bool, "no_active": _bool,
         "raised": _codes, "cleared": _codes, "active": _codes, "absent": _codes,
-        "match": _event_matches,
+        "match": _event_matches, "min_counters": _min_counters,
         "latest_boot": _bool,
         "within": lambda v, w: _num(v, w),
     },
@@ -543,6 +551,8 @@ def load_scenario(path: Path, root: Path = ROOT) -> Scenario:
         gps_seed=_gps_seed(raw.get("gps_seed", 0), f"{path}: gps_seed"),
         gps_fix_seconds=_gps_fix_seconds(raw["gps_fix_seconds"], f"{path}: gps_fix_seconds")
         if "gps_fix_seconds" in raw else None,
+        sd_free_kib=_int(raw["sd_free_kib"], 0, f"{path}: sd_free_kib") if "sd_free_kib" in raw else None,
+        gdb_wifi=_bool(raw.get("gdb_wifi", False), f"{path}: gdb_wifi"),
     )
 
 
@@ -579,12 +589,16 @@ def _parse_iso_utc(raw: str) -> datetime:
     return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def _snapshot_boot(snapshot_json: object) -> str | None:
+def _snapshot(snapshot_json: object) -> dict[str, object]:
     try:
         snapshot = json.loads(snapshot_json) if isinstance(snapshot_json, str) else None
     except ValueError:
-        return None
-    boot = snapshot.get("boot_id") if isinstance(snapshot, dict) else None
+        return {}
+    return snapshot if isinstance(snapshot, dict) else {}
+
+
+def _snapshot_boot(snapshot_json: object) -> str | None:
+    boot = _snapshot(snapshot_json).get("boot_id")
     return boot if isinstance(boot, str) and boot else None
 
 
@@ -598,17 +612,17 @@ def check_events(state_dir: Path, step: dict[str, object], label: str) -> None:
     """
     db_path = state_dir / "data/diagnostics/events.db"
     if not db_path.is_file():
-        if step.get("snapshot_accepted") is True or any(step.get(k) for k in ("raised", "cleared", "active", "match", "latest_boot")):
+        if step.get("snapshot_accepted") is True or any(step.get(k) for k in ("raised", "cleared", "active", "match", "min_counters", "latest_boot")):
             raise StepFailure(label, f"diagnostics database missing at {db_path}")
         return
     latest_boot = None
     try:
         with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
-            row = db.execute("SELECT status_sequence FROM devices WHERE device_id=?", (DEVICE_ID,)).fetchone()
-            status_seq = row[0] if row and row[0] is not None else 0
+            row = db.execute("SELECT status_sequence, snapshot_json FROM devices WHERE device_id=?", (DEVICE_ID,)).fetchone()
+            status_seq, snapshot_json = row or (0, None)
+            status_seq = status_seq or 0
             if step.get("latest_boot"):
-                snap = db.execute("SELECT snapshot_json FROM devices WHERE device_id=?", (DEVICE_ID,)).fetchone()
-                latest_boot = _snapshot_boot(snap[0] if snap else None)
+                latest_boot = _snapshot_boot(snapshot_json)
             ev_rows = db.execute("SELECT code, boot_id, canonical_json FROM events WHERE device_id=?", (DEVICE_ID,)).fetchall()
             cond_rows = db.execute("SELECT code, state FROM device_conditions WHERE device_id=?", (DEVICE_ID,)).fetchall()
     except sqlite3.Error as exc:
@@ -645,6 +659,10 @@ def check_events(state_dir: Path, step: dict[str, object], label: str) -> None:
     for code in step.get("absent", ()):
         if (transitions.get(code, set()) & {"raise", "repeat", "notice"}) or conditions.get(code) == "active":
             raise StepFailure(label, f"E{code} absent{scope} (transitions={sorted(transitions.get(code, ()))}, state={conditions.get(code)!r})")
+    counters = _snapshot(snapshot_json).get("counters") or {}
+    for code, least in step.get("min_counters", {}).items():
+        if (count := counters.get(str(code), 0)) < least:
+            raise StepFailure(label, f"E{code} counted at least {least} times in the newest check-in (got {count})")
     for rule in step.get("match", ()):
         code = int(rule["code"])
         want_trans = rule.get("transition")
@@ -1128,6 +1146,10 @@ def build_runner_command(sc: Scenario, *, root: Path = ROOT, runner_script: Path
         cmd.append("--fast")
     if not sc.sd:
         cmd.append("--no-sd")
+    if fresh and sc.sd_free_kib is not None:
+        cmd += ["--sd-free-kib", str(sc.sd_free_kib)]
+    if sc.gdb_wifi:
+        cmd.append("--gdb-wifi")
     if fresh and sc.start_utc:
         cmd += ["--start-utc", sc.start_utc]
     if fresh and sc.display_tz:

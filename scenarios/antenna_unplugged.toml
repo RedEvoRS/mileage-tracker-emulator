@@ -1,0 +1,18 @@
+name = "antenna_unplugged"
+description = "An unplugged GPS antenna raises E3009 after two minutes of high gain and weak signals; plugging it back in clears it."
+route = "routes/parked.route"
+board_sim = true
+timeout = 300
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+# No antenna also means no fix, so E3002 comes and goes with it.
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'GPS configured on attempt' },
+  { do = "gps antenna off" },
+  { check = "events", within = 150, raised = [3009], active = [3009] },
+  { do = "gps antenna on" },
+  { check = "events", within = 90, cleared = [3009], no_active = true },
+  { do = "quit" },
+  { check = "trips", count = 0 },
+]

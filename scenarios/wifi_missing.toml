@@ -1,0 +1,27 @@
+name = "wifi_missing"
+description = "No home WiFi after a drive: the trip stays queued with nothing sent, and uploads once the network is back."
+route = "routes/quick_trip.route"
+board_sim = true
+timeout = 300
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+# `wifi off` and `wifi on` take effect when ESP-EMU next starts, so each has a `power cut`.
+# That also resets the firmware's count of missed scans (E5001). `wifi_missing_same_boot`
+# checks the count.
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { do = "wifi off" },
+  { do = "power cut" },
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx' },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 120 },
+  { wait = 'home WiFi not found', timeout = 120 },
+  { check = "trips", count = 0 },
+  { do = "wifi on" },
+  { do = "power cut" },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 120 },
+  { check = "events", within = 60, snapshot_accepted = true, no_active = true },
+  { do = "quit" },
+  { check = "trips", count = 1, min_distance_miles = 0.1 },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+]

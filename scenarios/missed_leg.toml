@@ -1,0 +1,20 @@
+name = "missed_leg"
+description = "A leg between two stops with no GPS fix on the way must still be counted, as a straight line."
+route = "routes/missed_leg.route"
+board_sim = true
+timeout = 480
+known_failure = "tracker #923: the server counts nothing between two stopped points, so server v1.35 and older lose a leg with no good moving fix"
+forbid_serial = ["ERROR:", "Guru Meditation", "Backtrace:"]
+
+# The fix is in both parts: firmware v1.17 marks the arrival and server v1.36 counts the line to it.
+step = [
+  { wait = 'Setup complete\. Logging trips\.' },
+  { wait = 'Trip started: /trips/t\d+\.gpx', timeout = 90 },
+  { wait = 'GPS sky: off at route', stream = "gps", timeout = 90 },
+  { wait = 'GPS sky: on at route', stream = "gps", timeout = 90 },
+  { wait = 'Trip finalized: /trips/t\d+\.gpx', timeout = 240 },
+  { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 90 },
+  { do = "quit" },
+  { check = "sd", absent = ["/trips/*.gpx"] },
+  { check = "trips", count = 1, min_distance_miles = 0.96, max_distance_miles = 1.03 },
+]

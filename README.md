@@ -279,6 +279,10 @@ WSL; `TRACKER_DIR` is also accepted by the PowerShell launcher.
 
 Pass `--no-sd` to `run.py` to boot with no microSD card attached from power-on (trips and diagnostics use internal flash only).
 
+Pass `--sd-free-kib N` with a new or `--fresh` board to start with a nearly full
+card: a filler file leaves only N KiB free. The firmware starts no trip below
+64 KiB (`E4004`) and ends an open one below 24 KiB (`E4005`).
+
 `--board-sim` starts `esp-emu/board_sim.py`, replacing the fixed I2C register
 board. Board commands (`usb`, `power short`/`long`, `boot`, `battery`,
 `battery-mv`, `die`, `air`, `rtc`) go to its local control socket, alongside the

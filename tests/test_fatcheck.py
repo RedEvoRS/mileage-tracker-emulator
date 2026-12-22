@@ -1,5 +1,6 @@
 """Unit tests for the offline FAT32 checker (tools/fatcheck.py)."""
 
+import contextlib
 import io
 import json
 from pathlib import Path
@@ -71,6 +72,29 @@ class FatLayout:
 
 
 class FatCheckTests(unittest.TestCase):
+    def test_nearly_full_card_is_sound_and_has_the_space_asked_for(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for size_mib, free_kib in ((36, 0), (64, 24), (256, 100)):
+                image = Path(tmp) / "sd.img"
+                with self.subTest(size_mib=size_mib), contextlib.redirect_stdout(io.StringIO()):
+                    mkfat32.create_fat32(str(image), size_mib, free_kib=free_kib)
+                    report = fatcheck.check_image(image)
+                    self.assertEqual(report.status, "ok", report)
+                    reader = mkfat32.Fat32Reader(str(image))
+                    try:
+                        clusters = (size_mib * 1024 * 1024 - reader.data_start) // reader.cluster_bytes
+                        reader.f.seek(reader.fat_start)
+                        fat = struct.unpack(f"<{clusters + 2}I", reader.f.read((clusters + 2) * 4))
+                        free = fat.count(0)
+                        self.assertEqual(free, free_kib * 1024 // reader.cluster_bytes)
+                        self.assertEqual(struct.unpack_from("<I", reader._read_sector(1), 488)[0], free)
+                        self.assertEqual([(p, s) for p, _d, _c, s in reader.walk()],
+                                         [("/FILLER.BIN", (clusters - 1 - free) * reader.cluster_bytes)])
+                    finally:
+                        reader.close()
+            with self.assertRaisesRegex(ValueError, "free_kib"):
+                mkfat32.create_fat32(str(Path(tmp) / "sd.img"), 36, free_kib=40 * 1024)
+
     def test_signature_782_recovers_ack_crc_and_directory_on_wiped_fat(self):
         with tempfile.TemporaryDirectory() as tmp:
             img, lay = self._fresh_image(tmp)
