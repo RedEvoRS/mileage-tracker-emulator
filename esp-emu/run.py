@@ -135,6 +135,13 @@ def claim_port(port):
     return True
 
 
+def release_port(port):
+    claimed_ports.discard(port)
+    if port_claims is not None:
+        import fcntl
+        fcntl.lockf(port_claims, fcntl.LOCK_UN, 1, port)
+
+
 def free_port():
     saved = set()  # other boards come back to theirs
     for path in (ROOT / "state").glob("*/run.json"):
@@ -146,6 +153,7 @@ def free_port():
         with suppress(OSError), socket.socket() as sock:
             sock.bind(("127.0.0.1", port))
             return port
+        release_port(port)  # another program is using it
     raise RuntimeError(f"no free port from {PORTS[0]} to {PORTS[-1]}")
 
 
