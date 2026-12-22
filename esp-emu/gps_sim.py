@@ -180,18 +180,13 @@ def whole_second(ns):
     return ns - ns % 1_000_000_000
 
 
-# board_sim.py resets the chip once, just after every part has attached, and the
-# firmware only starts after that. A first reset this early is that one.
-STARTUP_RESET_NS = 1_000_000_000
-
-
 class WorldClock:
     """Emulated time while attached; nonnegative host elapsed time between runs.
 
     Fixes come on whole UTC seconds, so a route starts on one too. Otherwise the
     fraction of a second the PC happened to be at would move every fix along the road.
     """
-    def __init__(self, path, route, wall_ns=time.time_ns, start_utc_ns=None):
+    def __init__(self, path, route, wall_ns=time.time_ns, start_utc_ns=None, board_sim=False):
         self.path, self.wall_ns = Path(path), wall_ns
         wall = wall_ns()
         key = hashlib.sha256(Path(route).read_bytes()).hexdigest()
@@ -208,17 +203,26 @@ class WorldClock:
             self.utc_ns, self.route_start_ns = origin, origin
         self.route_key = key
         self.last_sim_ns = None
-        self.starting = True  # until the first reset
+        # board_sim.py waits until this process is attached, then resets the chip once.
+        # The firmware only starts after that, so with it running the first reset is that one.
+        self.starting = board_sim
+        self.attached = False
         self.save()
 
-    def tick(self, sim_ns, reset=False):
+    def tick(self, sim_ns, reset=False, held=False):
+        """Move on to emulated time sim_ns. True if the chip's clock or the world clock went back.
+
+        held: the board keeps the chip in reset instead, because its power is off.
+        """
         rebased = self.last_sim_ns is not None and (reset or sim_ns < self.last_sim_ns)
-        if rebased and self.starting:
+        if self.starting and (reset or rebased or held):
             self.starting = False
-            if self.last_sim_ns < STARTUP_RESET_NS:
-                # How long the parts took to attach depends on the PC. Leave it out, or
-                # the fixes would sit a little differently against the firmware's timers.
-                self.utc_ns -= self.last_sim_ns
+            # How long the parts took to attach depends on the PC. Leave it out, or
+            # the fixes would sit a little differently against the firmware's timers.
+            self.utc_ns -= self.last_sim_ns or 0
+            if held:
+                self.last_sim_ns = sim_ns
+                return True
         if self.last_sim_ns is None or rebased:
             self.utc_ns += sim_ns
         else:
@@ -379,6 +383,8 @@ def service_control(listener, peers, model, world, timeout=0):
                     line = raw.decode("utf-8")
                     if line.strip().lower() == "status":
                         reply = status_reply(model, world) + "\n"
+                    elif line.strip().lower() == "attached":  # board_sim.py asks before it connects
+                        reply = f"ok {'yes' if world.attached else 'no'}\n"
                     else:
                         apply_command(model, line, world.now())
                         reply = "ok\n"
@@ -409,7 +415,7 @@ def connect_with_retry(host, port, timeout_s, on_wait=None):
 def serve(args):
     start_utc = getattr(args, "start_utc", None)
     start_utc_ns = viewer_sim.parse_start_utc(start_utc) if isinstance(start_utc, str) and start_utc else None
-    world = WorldClock(args.world_state, args.route, start_utc_ns=start_utc_ns)
+    world = WorldClock(args.world_state, args.route, start_utc_ns=start_utc_ns, board_sim=args.board_sim)
     backup_state = getattr(args, "backup_state", None)
     backup_path = backup_state if isinstance(backup_state, (str, Path)) and str(backup_state) else None
     seed = getattr(args, "seed", 0)
@@ -459,8 +465,10 @@ def serve(args):
                 service_control(listener, peers, model, world)
             elif stop == cosim_pump.FRAME:
                 message = _decode_pb(pump.message())
+                world.attached = world.attached or 5 in message  # the answer to CosimClock's registration
+                held = 35 in message and not _decode_pb(message[35]).get(1, 0)
                 if 1 in message or 41 in message or 9 in message:
-                    if world.tick(int(message.get(1, 0)), reset=9 in message):
+                    if world.tick(int(message.get(1, 0)), reset=9 in message, held=held):
                         model.rebase(*world.now())
                         print(f"GPS timeline rebased; world UTC={utc_text(world.utc_ns)}", flush=True)
                     if not exchange_uart(uart, model, world.now(), sent):
@@ -536,6 +544,8 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--cosim", required=True, help="ESP-EMU HOST:PORT (also used at normal speed)")
     parser.add_argument("--fast", action="store_true")
+    parser.add_argument("--board-sim", action="store_true",
+                        help="board_sim.py is running with --gps: leave the time before its start-up reset out of world UTC")
     parser.add_argument("--quantum-ms", type=float, default=25)
     parser.add_argument("--connect-timeout", type=float, default=60)
     parser.add_argument("--route", type=Path, default=ROOT / "routes/quick_trip.route")
@@ -563,6 +573,8 @@ def main():
         parser.error("--control must bind 127.0.0.1")
     if not 0 <= args.seed <= MAX_SEED:
         parser.error("--seed must be 0 or a positive 64-bit integer")
+    if args.fix_seconds is not None and not 0 <= args.fix_seconds <= MAX_FIX_SECONDS:
+        parser.error(f"--fix-seconds must be 0 to {MAX_FIX_SECONDS}")
     if not 0 < args.quantum_ms <= 1000:
         parser.error("--quantum-ms must be greater than 0 and at most 1000")
     serve(args)

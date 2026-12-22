@@ -10,6 +10,7 @@ from pathlib import Path
 import signal
 import sqlite3
 import struct
+import subprocess
 import sys
 from types import SimpleNamespace
 import tempfile
@@ -269,6 +270,57 @@ class RunnerTests(unittest.TestCase):
             self.assertIsNotNone(runner.DEFINE_PATTERN.fullmatch(good), good)
         for bad in ("lower", "X=abc", "X=1 -DY", "X;rm", "_X", "X=", "-DX", "X=\"1\""):
             self.assertIsNone(runner.DEFINE_PATTERN.fullmatch(bad), bad)
+
+
+class PortTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        for name, value in (("ROOT", self.root), ("claimed_ports", set()), ("PORTS", range(20000, 20004))):
+            patcher = patch.object(runner, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_ports_are_free_and_not_picked_twice_or_saved_by_another_board(self):
+        board = self.root / "state/other"
+        board.mkdir(parents=True)
+        (board / "run.json").write_text('{"port": 20001}')
+        with runner.socket.socket() as busy, patch.object(runner, "claim_port", side_effect=lambda port: not runner.claimed_ports.add(port)):
+            busy.bind(("127.0.0.1", 20002))
+            self.assertEqual({runner.free_port(), runner.free_port()}, {20000, 20003})
+            with self.assertRaisesRegex(RuntimeError, "no free port"):
+                runner.free_port()
+
+    @unittest.skipIf(os.name == "nt", "run.py runs in WSL or Linux; its board lock uses fcntl")
+    def test_a_chosen_web_or_viewer_port_is_claimed_before_the_build(self):
+        route = self.root / "r.route"
+        route.write_text("origin 45 -93\npark 1\n", encoding="utf-8")
+        for flag in ("--web", "--viewer"):
+            argv = ["run.py", "--board", "ports-01", "--route", str(route), flag, "26825"]
+            with self.subTest(flag=flag), patch("sys.argv", argv), patch("sys.stderr", new_callable=StringIO) as err, \
+                    patch.object(runner.shutil, "which", return_value="compiler"), \
+                    patch.object(runner, "claim_port", return_value=False) as claim, self.assertRaises(SystemExit):
+                runner.main()
+            claim.assert_called_once_with(26825)
+            self.assertIn(f"{flag} port 26825 belongs to another running board", err.getvalue())
+
+    @unittest.skipIf(os.name == "nt", "port claims use fcntl")
+    def test_another_runner_cannot_pick_a_port_until_the_first_one_ends(self):
+        script = "import runpy, sys; m = runpy.run_path(sys.argv[1]); print(m['claim_port'](20000), flush=True); input()"
+        with patch.dict(os.environ, TMPDIR=str(self.root)), patch.object(tempfile, "tempdir", None), \
+                patch.object(runner, "port_claims", None):
+            other = subprocess.Popen([sys.executable, "-c", script, runner.__file__],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            self.addCleanup(other.stdout.close)
+            self.addCleanup(other.wait)
+            self.addCleanup(other.kill)
+            self.assertEqual(other.stdout.readline(), "True\n")
+            self.assertFalse(runner.claim_port(20000))
+            self.assertTrue(runner.claim_port(20001))
+            other.communicate("\n")
+            self.assertTrue(runner.claim_port(20000))
+            runner.port_claims.close()
 
 
 class ShutdownSignalTests(unittest.TestCase):
@@ -749,6 +801,7 @@ class FaultControlTests(unittest.TestCase):
                                      {"sky": "off", "antenna": "off", "ack": "off"},
                                      start_utc="2025-12-31T23:57:27Z")
         self.assertIn("--control", gps_cmd)
+        self.assertIn("--board-sim", gps_cmd)
         self.assertEqual(gps_cmd[gps_cmd.index("--control") + 1], "127.0.0.1:5")
         self.assertEqual(gps_cmd[gps_cmd.index("--sky") + 1], "off")
         self.assertEqual(gps_cmd[gps_cmd.index("--antenna") + 1], "off")
@@ -765,10 +818,11 @@ class FaultControlTests(unittest.TestCase):
         self.assertEqual(gps_cmd[gps_cmd.index("--start-utc") + 1], "2025-12-31T23:57:27Z")
         self.assertEqual(Path(gps_cmd[gps_cmd.index("--backup-state") + 1]), Path("/tmp/st") / runner.GPS_BACKUP_NAME)
 
-        board_cmd = runner.board_command(args, Path("/tmp/st"), 3, 4, start_utc="2025-12-31T23:57:27Z")
+        board_cmd = runner.board_command(args, Path("/tmp/st"), 3, 4, 5, start_utc="2025-12-31T23:57:27Z")
         self.assertEqual(board_cmd[board_cmd.index("--start-utc") + 1], "2025-12-31T23:57:27Z")
         self.assertEqual(Path(board_cmd[board_cmd.index("--library") + 1]), args.gps_library)
-        self.assertNotIn("--start-utc", runner.board_command(args, Path("/tmp/st"), 3, 4))
+        self.assertEqual(board_cmd[board_cmd.index("--gps") + 1], "127.0.0.1:5")
+        self.assertNotIn("--start-utc", runner.board_command(args, Path("/tmp/st"), 3, 4, 5))
 
         cfg = dict(port=8123, token="secret-fixture")
         self.assertEqual(runner.server_payload(cfg, Path("/tmp/d"), Path("/tmp/a"), token_ok=False, error_status=503),
@@ -1042,10 +1096,12 @@ class TimeTzAndViewerTests(unittest.TestCase):
             (state / "world.json").unlink()
             seen_configs = []
 
-            def fake_run(_args, _state, cfg, _m, _e, lock_fd=None):
+            def fake_run(args, _state, cfg, _m, _e, lock_fd=None):
                 seen_configs.append(dict(cfg))
+                if args.web is not None:
+                    self.assertIn(args.web, runner.claimed_ports)  # a bare --web picks its port like the others
 
-            for extra in (["--display-tz", "America/New_York"], [], ["--display-tz", "Europe/Berlin"]):
+            for extra in (["--display-tz", "America/New_York"], ["--web"], ["--display-tz", "Europe/Berlin"]):
                 argv = ["run.py", "--board", "tz-01", "--route", str(route), *extra]
                 with patch.object(runner, "ROOT", root), patch("sys.argv", argv), \
                         patch.object(runner.shutil, "which", return_value="compiler"), \

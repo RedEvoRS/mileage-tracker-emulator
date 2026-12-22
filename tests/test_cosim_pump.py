@@ -340,6 +340,8 @@ class ServeTests(PumpCase):
                 with socket.create_connection(("127.0.0.1", ports[2]), timeout=5) as control:
                     control.sendall(b"status\n")
                     seen["status"] = control.recv(4096)
+                    control.sendall(b"attached\n")
+                    seen["attached"] = [control.recv(4096)]
                 uart.setblocking(False)
                 before_ack = b""
                 with contextlib.suppress(BlockingIOError):
@@ -349,6 +351,9 @@ class ServeTests(PumpCase):
                 # A time in any other frame moves the UART on too: 50 ms at 960 bytes a second.
                 cosim.sendall(frame(at(4050 * MS) + gps._ld(5, b"")))
                 seen["after_ack"] = uart.recv(4096)
+                with socket.create_connection(("127.0.0.1", ports[2]), timeout=5) as control:
+                    control.sendall(b"attached\n")
+                    seen["attached"].append(control.recv(4096))
                 cosim.sendall(frame(at(0) + gps._ld(9, b"")))
                 run(0, 2000)
                 uart.setblocking(False)
@@ -359,7 +364,7 @@ class ServeTests(PumpCase):
             route.write_text("origin 0 0\npark 3\n")
             args = argparse.Namespace(world_state=Path(tmp) / "world.json", route=route, library=LIBRARY,
                                       host="127.0.0.1", port=ports[0], cosim=f"127.0.0.1:{ports[1]}",
-                                      control=f"127.0.0.1:{ports[2]}", connect_timeout=5, fast=True, quantum_ms=25,
+                                      control=f"127.0.0.1:{ports[2]}", connect_timeout=5, fast=True, quantum_ms=25, board_sim=False,
                                       start_utc="2025-06-01T00:00:00Z")
             thread, output = threading.Thread(target=emulator), io.StringIO()
             thread.start()
@@ -369,6 +374,7 @@ class ServeTests(PumpCase):
             world = gps.json.loads(args.world_state.read_text())
         self.assertIn(b"gps-clock", seen["registration"])
         self.assertIn(b'"elapsed_ms":4000', seen["status"])
+        self.assertEqual(seen["attached"], [b"ok no\n", b"ok yes\n"])  # from the answer to its registration on
         self.assertIn(b"$GNRMC", seen["uart"])
         self.assertIn(len(seen["after_ack"]), range(47, 50))
         self.assertEqual(world["utc_ns"] - world["route_start_ns"], 6050 * MS)
@@ -389,6 +395,44 @@ class BoardTests(PumpCase):
     def test_a_bad_library_stops_the_board_at_once(self):
         with self.assertRaises(OSError):
             board_sim.run(argparse.Namespace(library="/nonexistent.so"))
+
+    def test_the_board_connects_only_once_the_gps_is_attached(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.create_server(("127.0.0.1", 0)) as emulator, \
+                socket.create_server(("127.0.0.1", 0)) as gps_control, contextlib.redirect_stdout(io.StringIO()):
+            with socket.create_server(("127.0.0.1", 0)) as spare:
+                own = spare.getsockname()
+            args = argparse.Namespace(state=str(Path(tmp) / "board.json"), control=f"127.0.0.1:{own[1]}",
+                                      cosim=f"127.0.0.1:{emulator.getsockname()[1]}", library=None, start_utc=None,
+                                      gps=f"127.0.0.1:{gps_control.getsockname()[1]}", clock_quantum_ms=0)
+            emulator.settimeout(0.3)
+            gps_control.settimeout(5)
+            stop = threading.Event()
+            tick = board_sim.Board.publish
+
+            def publish(board):
+                if stop.is_set():
+                    raise KeyboardInterrupt
+                return tick(board)
+
+            def board():
+                with contextlib.suppress(KeyboardInterrupt):
+                    board_sim.run(args)
+
+            with patch.object(board_sim.Board, "publish", publish):
+                thread = threading.Thread(target=board)
+                thread.start()
+                try:
+                    for answer in (b"ok no\n", b"ok yes\n"):
+                        with self.assertRaises(TimeoutError):
+                            emulator.accept()  # not yet
+                        with gps_control.accept()[0] as peer:
+                            self.assertEqual(peer.recv(64), b"attached\n")
+                            peer.sendall(answer)
+                    emulator.settimeout(5)
+                    emulator.accept()[0].close()
+                finally:
+                    stop.set()
+                    thread.join()
 
     def test_pump_and_python_reader_leave_the_board_in_the_same_state(self):
         def request(ns, seq, address, data, count=0):

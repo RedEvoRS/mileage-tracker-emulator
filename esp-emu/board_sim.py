@@ -544,6 +544,17 @@ def address(value):
     return host, int(port)
 
 
+def gps_attached(control):
+    """Whether the GPS process has joined ESP-EMU yet."""
+    try:
+        with socket.create_connection(control, timeout=0.1) as sock:
+            sock.settimeout(1.0)
+            sock.sendall(b"attached\n")
+            return sock.recv(64) == b"ok yes\n"
+    except OSError:
+        return False
+
+
 def run(args):
     def emit(event):
         print(json.dumps(event, separators=(",", ":")), flush=True)
@@ -563,6 +574,7 @@ def run(args):
     selector.register(listener, selectors.EVENT_READ, "listener")
     peers = {}
     cosim = None
+    gps = address(args.gps) if getattr(args, "gps", None) else None
     retry_at = 0
     saved_at = time.monotonic()
     emit({"event": "ready"})
@@ -581,6 +593,8 @@ def run(args):
     try:
         while True:
             now = time.monotonic()
+            if cosim is None and gps and now >= retry_at and not gps_attached(gps):
+                retry_at = now + 0.02
             if cosim is None and now >= retry_at:
                 try:
                     sock = socket.create_connection(address(args.cosim), timeout=0.1)
@@ -656,6 +670,8 @@ def main():
     parser.add_argument("--cosim", required=True, help="ESP-EMU co-simulation HOST:PORT")
     parser.add_argument("--control", required=True, help="listen on loopback HOST:PORT")
     parser.add_argument("--state", required=True, help="persistent board JSON path")
+    parser.add_argument("--gps", help="gps_sim.py's control HOST:PORT: connect only once it is attached, "
+                                      "so it always sees the start-up reset")
     parser.add_argument("--clock-quantum-ms", type=float, default=0,
                         help="hold the clock; 0 leaves it to GPS or ESP-EMU")
     parser.add_argument("--library", type=Path,
