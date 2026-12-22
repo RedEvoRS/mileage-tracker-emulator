@@ -74,6 +74,9 @@ sets exactly one action:
 - `wait = "<regex>"` — wait for `count` (default `1`) matches on `stream` (`serial`,
   `board`, `server`, `control`, `runner`, `gps`; default `serial`) within `timeout`
   (default `60` s). Matching advances the cursor so earlier lines never re-match.
+  When two streams report the same moment, their lines can arrive in either order.
+  Give the second of the two waits `with_previous = true`, so that it also looks at
+  the lines the wait before it looked through.
   Optional `capture_utc = "<name>"` saves the first ISO-8601 UTC timestamp on the
   matched line for a later `trips` check (`end_ref` or `crosses_ref`).
 - `sleep = <seconds>` — wait wall seconds while draining output (only where no event fits).

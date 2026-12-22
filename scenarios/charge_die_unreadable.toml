@@ -15,12 +15,12 @@ step = [
   { wait = 'Charge guard: board air available, die unreadable\.' },
   { do = "die ok" },
   { wait = '"event":"charging","on":true', stream = "board" },
-  { wait = 'Charge guard: die 30\.0 C \(battery ~21 C, board air [0-9.]+ C\), charging on\.' },
+  { wait = 'Charge guard: die 30\.0 C \(battery ~21 C, board air [0-9.]+ C\), charging on\.', with_previous = true },
 
   # (c) cold pause, then the die fails: the pause request is kept
   { do = "die 8" },
   { wait = '"event":"charging","on":false', stream = "board" },
-  { wait = 'Charging paused: die estimate too cold \(die 8\.0 C, battery ~-1 C' },
+  { wait = 'Charging paused: die estimate too cold \(die 8\.0 C, battery ~-1 C', with_previous = true },
   # E2005 is journaled after anything from (a), so once it reaches the server an E2006 would have too
   { check = "events", within = 90, raised = [2005], active = [2005], absent = [2006] },
   { do = "die fail" },
@@ -32,7 +32,7 @@ step = [
   { check = "forbid", stream = "serial", patterns = ['Charging resumed'] },
   { do = "die 15" },
   { wait = '"event":"charging","on":true', stream = "board", timeout = 90 },
-  { wait = 'Charging resumed \(die 15\.0 C, battery ~6 C' },
+  { wait = 'Charging resumed \(die 15\.0 C, battery ~6 C', with_previous = true },
   # Let the E2005 clear reach the server before the next power cut throws away unjournaled transitions
   { check = "events", within = 90, cleared = [2005], no_active = true },
 
@@ -45,7 +45,7 @@ step = [
   { do = "die 30" },
   { do = "die ok" },
   { wait = '"event":"charging","on":true', stream = "board", timeout = 90 },
-  { wait = 'Charging resumed \(die 30\.0 C, battery ~21 C' },
+  { wait = 'Charging resumed \(die 30\.0 C, battery ~21 C', with_previous = true },
 
   { check = "events", within = 90, cleared = [2005, 2006], no_active = true },
   { do = "quit" },

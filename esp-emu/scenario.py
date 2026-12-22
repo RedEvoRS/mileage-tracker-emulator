@@ -410,13 +410,14 @@ def _validate_step(raw: object, index: int, quit_seen: bool) -> tuple[dict[str, 
                 "timeout": _num(raw.get("timeout", 30.0), f"{where}.timeout"), "is_quit": is_quit,
                 "capture_utc": _ref_name(raw["capture_utc"], f"{where}.capture_utc") if "capture_utc" in raw else None}, is_quit
     if action == "wait":
-        _check_keys(raw, {"wait", "stream", "timeout", "count", "capture_utc"}, where)
+        _check_keys(raw, {"wait", "stream", "timeout", "count", "capture_utc", "with_previous"}, where)
         if quit_seen:
             raise ValidationError(f"{where}: cannot run 'wait' after 'do = \"quit\"'")
         return {"action": "wait", "pattern": _regex(raw["wait"], f"{where}.wait"),
                 "stream": _stream(raw.get("stream", "serial"), f"{where}.stream"),
                 "timeout": _num(raw.get("timeout", 60.0), f"{where}.timeout"),
                 "count": _int(raw.get("count", 1), 1, f"{where}.count"),
+                "with_previous": _bool(raw.get("with_previous", False), f"{where}.with_previous"),
                 "capture_utc": _ref_name(raw["capture_utc"], f"{where}.capture_utc") if "capture_utc" in raw else None}, quit_seen
     if action == "sleep":
         _check_keys(raw, {"sleep"}, where)
@@ -500,6 +501,8 @@ def load_scenario(path: Path, root: Path = ROOT) -> Scenario:
     for idx, item in enumerate(raw_steps, 1):
         try:
             parsed, quit_seen = _validate_step(item, idx, quit_seen)
+            if parsed.get("with_previous") and not (steps and steps[-1]["action"] == "wait"):
+                raise ValidationError(f"step {idx}: 'with_previous' needs a 'wait' step right before it")
             if parsed["action"] in ("wait", "do") and parsed.get("capture_utc"):
                 captured.add(str(parsed["capture_utc"]))
             if parsed["action"] == "check" and parsed["check"] == "trips":
@@ -898,6 +901,7 @@ class RunnerDriver:
         self.by_stream: dict[str, list[str]] = {s: [] for s in STREAMS}
         self.untagged: list[str] = []
         self.cursor, self.ready, self.eof, self._quit_sent = 0, False, False, False
+        self.wait_start = 0  # where the latest wait began looking, for `with_previous`
 
     def start(self) -> None:
         extra = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
@@ -996,8 +1000,10 @@ class RunnerDriver:
             self.pump(timeout=min(0.1, rem))
 
     def wait_pattern(self, stream: str, pattern: re.Pattern[str], count: int,
-                     timeout: float, deadline: float, label: str) -> list[str]:
-        step_deadline, matches, idx = min(time.monotonic() + timeout, deadline), [], self.cursor
+                     timeout: float, deadline: float, label: str, *, with_previous: bool = False) -> list[str]:
+        if not with_previous:
+            self.wait_start = self.cursor
+        step_deadline, matches, idx = min(time.monotonic() + timeout, deadline), [], self.wait_start
         while True:
             self.pump()
             while idx < len(self.events):
@@ -1005,7 +1011,7 @@ class RunnerDriver:
                 idx += 1
                 if ev_stream == stream and pattern.search(text):
                     matches.append(text)
-                    self.cursor = idx
+                    self.cursor = max(self.cursor, idx)
                     if len(matches) >= count:
                         return matches
             if self._exited():
@@ -1150,7 +1156,8 @@ def run_scenario(sc: Scenario, *, root: Path = ROOT, runner_script: Path | None 
                     captured_utc[str(step["capture_utc"])] = _parse_iso_utc(found_ts.group(0))
             elif action == "wait":
                 matches = driver.wait_pattern(str(step["stream"]), step["pattern"], int(step["count"]),
-                                              float(step["timeout"]), deadline, label)
+                                              float(step["timeout"]), deadline, label,
+                                              with_previous=bool(step["with_previous"]))
                 if step.get("capture_utc"):
                     found_ts = ISO_UTC_RE.search(matches[-1])
                     if not found_ts:

@@ -5,11 +5,13 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import sqlite3
 import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -300,6 +302,7 @@ class ValidationAndSelectionTests(unittest.TestCase):
             ("bad_regex", 'name="a"\ndescription="d"\n[[step]]\nwait="[unclosed"\n', "invalid regex"),
             ("bad_stream", 'name="a"\ndescription="d"\n[[step]]\nwait="hi"\nstream="bogus"\n', "must be one of"),
             ("two_actions", 'name="a"\ndescription="d"\n[[step]]\ndo="quit"\nsleep=1\n', "exactly one"),
+            ("previous_not_a_wait", 'name="a"\ndescription="d"\n[[step]]\ndo="reset"\n[[step]]\nwait="x"\nwith_previous=true\n', "right before it"),
             ("unknown_step_key", 'name="a"\ndescription="d"\n[[step]]\ndo="reset"\nextra=1\n', "unknown key"),
             ("empty_check", 'name="a"\ndescription="d"\n[[step]]\ncheck="trips"\n', "at least one assertion"),
             ("bad_code", 'name="a"\ndescription="d"\n[[step]]\ncheck="events"\nraised=[99]\n', "invalid diagnostic code"),
@@ -798,6 +801,21 @@ class FakeRunnerEngineTests(unittest.TestCase):
         res = scenario.run_scenario(sc, root=self.root, runner_script=self.fake_runner)
         self.assertEqual(res.status, "PASS", scenario.format_result(res))
         self.assertIsNotNone(res.log_path)
+
+    def test_with_previous_accepts_two_streams_in_either_order(self):
+        board, serial = ("board", '{"event":"charging","on":true}'), ("serial", "Charging resumed (die 30.0 C)")
+        for events in ([board, serial], [serial, board]):
+            driver = scenario.RunnerDriver([], self.root)
+            driver.events = [("serial", "Charging resumed (before the command)"), *events, ("serial", "later")]
+            driver.cursor = 1  # as after a command: older lines stay out of reach
+            deadline = time.monotonic() + 5
+            driver.wait_pattern("board", re.compile('"on":true'), 1, 1, deadline, "first")
+            with self.subTest(first=events[0][0]):
+                self.assertEqual(driver.wait_pattern("serial", re.compile("Charging resumed"), 1, 1, deadline, "second",
+                                                     with_previous=True), [serial[1]])
+                self.assertEqual(driver.cursor, 3)  # both lines are used up, whichever came last
+                with self.assertRaises(scenario.StepFailure):
+                    driver.wait_pattern("serial", re.compile("Charging resumed"), 1, 0.01, deadline, "third")
 
     def test_wait_timeout_and_known_failure_cli_exit_zero(self):
         sc = self.write_sc("timeout_case", (
