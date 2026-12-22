@@ -90,7 +90,8 @@ def create_fat32(path: str, size_mib: int = 64, spc: int = 0, *, reserved: int =
     struct.pack_into("<I", fsinfo, 0, 0x41615252)
     struct.pack_into("<I", fsinfo, 484, 0x61417272)
     struct.pack_into("<I", fsinfo, 488, clusters - 1 - filler)
-    struct.pack_into("<I", fsinfo, 492, 3 + filler)
+    # Where to look for a free cluster first: the one after the filler, or unknown if none is free
+    struct.pack_into("<I", fsinfo, 492, 3 + filler if filler < clusters - 1 else 0xFFFFFFFF)
     fsinfo[508:512] = b"\x00\x00\x55\xAA"
 
     entries = array("I", (0x0FFFFFF8, 0x0FFFFFFF, 0x0FFFFFFF))

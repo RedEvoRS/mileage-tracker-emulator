@@ -1079,7 +1079,7 @@ class TimeTzAndViewerTests(unittest.TestCase):
             self.assertIn("host='127.0.0.1'", vsim.VIEWER_SERVER)
 
     @unittest.skipIf(os.name == "nt", "run.py runs in WSL or Linux; its board lock uses fcntl")
-    def test_start_utc_refused_when_world_exists_and_display_tz_persists(self):
+    def test_options_for_a_new_board_are_refused_later_and_display_tz_persists(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state = root / "state/tz-01"
@@ -1095,6 +1095,17 @@ class TimeTzAndViewerTests(unittest.TestCase):
                     runner.main()
             self.assertEqual(cm.exception.code, 2)
             self.assertIn("world.json already exists", err.getvalue())
+
+            (state / "sd.img").touch()
+            argv[-2:] = ["--sd-free-kib", "84"]
+            with patch.object(runner, "ROOT", root), patch("sys.argv", argv), \
+                    patch.object(runner.shutil, "which", return_value="compiler"), \
+                    patch("sys.stderr", new_callable=lambda: __import__("io").StringIO()) as err:
+                with self.assertRaises(SystemExit) as cm:
+                    runner.main()
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("sd.img already exists", err.getvalue())
+            (state / "sd.img").unlink()
 
             # Fresh board saves display_tz in run.json, and a later run keeps it until overridden.
             (state / "world.json").unlink()
