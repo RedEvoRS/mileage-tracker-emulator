@@ -478,7 +478,7 @@ class Cosim:
             self.board.connected(int(msg.get(1, 0)))
             self.board.boot_held = False
             self.drive_irq()  # release BOOT before either EN edge
-            # v1.5.0 can miss I2C devices attached after the driver routed its
+            # ESP-EMU can miss I2C devices attached after the driver routed its
             # pads. Restart the chip with the entire external board attached.
             # A board whose PMU is off keeps EN low until it is powered on.
             self.send(uint(1, self.board.last_ns) + blob(34, uint(1, 0)))

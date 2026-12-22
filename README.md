@@ -69,8 +69,8 @@ Bench and road checks on a real board are still the evidence for those.
 
 - **Windows 11 with WSL2 (Ubuntu), or Linux.** ESP-EMU has no Windows build,
   so on Windows it runs inside WSL.
-- **ESP-EMU v1.5.0**, installed from its GitHub release (steps in
-  [docs/esp-emu-trial.md](docs/esp-emu-trial.md)).
+- **ESP-EMU v1.6.0**, installed from its GitHub release (steps in
+  [Getting started](#getting-started)).
 - **Arduino CLI** with the tracker's pinned ESP32 core and libraries, to build
   the firmware.
 - **A checkout of the tracker repo** next to this one. The emulator builds the
@@ -85,7 +85,19 @@ Bench and road checks on a real board are still the evidence for those.
 
 ## Getting started
 
-Install ESP-EMU and the pinned Arduino core/libraries using
+Install ESP-EMU in WSL or Linux, as a normal user. This is the folder the runner
+looks in; `--esp-emu` or `ESP_EMU` can point it somewhere else:
+
+```bash
+V=1.6.0; NAME=esp-emu-$V-x86_64-unknown-linux-gnu
+mkdir -p ~/esp-emu-$V && cd ~/esp-emu-$V
+BASE=https://github.com/espressif/esp-emulator/releases/download/v$V
+curl -fLO "$BASE/$NAME.tar.gz" && curl -fLO "$BASE/SHA256SUMS"
+grep "$NAME.tar.gz" SHA256SUMS | sha256sum -c - && tar -xzf "$NAME.tar.gz"
+"$NAME/esp-emu" --version
+```
+
+Install the pinned Arduino core and libraries using
 [the trial instructions](docs/esp-emu-trial.md). Install the local ingest
 server's dependencies in a WSL/Linux virtual environment:
 
@@ -249,7 +261,7 @@ Configuration for other installations:
 | `TRACKER_DIR` / `--tracker-dir` | Sibling `esp32-gps-mileage-tracker` checkout |
 | `ARDUINO_CLI` / `--arduino-cli` | `arduino-cli` on `PATH`, or Windows Arduino IDE's bundled CLI in WSL |
 | `EMU_BUILD_ROOT` | Build output root (default `build/`); a WSL ext4 path speeds up Linux toolchain builds |
-| `ESP_EMU` / `--esp-emu` | `~/esp-emu-1.5.0/esp-emu-1.5.0-x86_64-unknown-linux-gnu/esp-emu` |
+| `ESP_EMU` / `--esp-emu` | `~/esp-emu-1.6.0/esp-emu-1.6.0-x86_64-unknown-linux-gnu/esp-emu` |
 | `SERVER_PYTHON` / `--server-python` | `~/venv-mileage/bin/python` with ingest requirements installed |
 | `EMU_TOOLS_PYTHON` / `--tools-python` | `~/venv-emu-tools/bin/python` with `ziglang`; used after `CXX`, `g++`, `clang++` |
 | `EMU_CHECKPOINT_SECONDS` / `--checkpoint-seconds` | Wall seconds between flash checkpoints (default `5`; `0` disables) |
@@ -311,7 +323,7 @@ the same runner session.
   ~11.5 m typical `hAcc`, ~1.15 m/s typical `sAcc`, ~27% passing the in-trip gate and
   occasional speed bursts over 2 mph; these figures vary a little with `--gps-seed`). Real concrete structures vary widely, so bench and
   garage checks on hardware remain the final word.
-- **Same-boot WiFi switching is opt-in (`--gdb-wifi`).** ESP-EMU v1.5.0 has no
+- **Same-boot WiFi switching is opt-in (`--gdb-wifi`).** ESP-EMU v1.6.0 has no
   runtime AP switch, so by default `wifi off` and `wifi on` change `--wifi-ssid`
   on the next ESP-EMU restart (`power cut` or a PMU `power long` / `power short`
   cycle), which resets the RAM-only `5001` (`HOME_AP_ABSENT`) counter. Pass
@@ -326,7 +338,7 @@ the same runner session.
   the runner warns and falls back to the next-boot SSID switch without opening
   the debugger port.
 
-  The flag is opt-in because ESP-EMU v1.5.0 opens its debugger port on all
+  The flag is opt-in because ESP-EMU v1.6.0 opens its debugger port on all
   network interfaces and can't be told to use loopback only. With WSL's default
   NAT networking only this PC can reach it; with mirrored networking, other
   machines on your network may too. The exposure is small: the port serves one

@@ -71,7 +71,7 @@ def tracing_emulator(folder: Path, strace: Path, libs: Path | None) -> Path:
     codes are unchanged. The trace is appended to sd-writes.tr beside sd.img.
     """
     wrapper = folder / "esp-emu-traced"
-    real = Path.home() / "esp-emu-1.5.0/esp-emu-1.5.0-x86_64-unknown-linux-gnu/esp-emu"
+    real = Path.home() / "esp-emu-1.6.0/esp-emu-1.6.0-x86_64-unknown-linux-gnu/esp-emu"
     env = f"LD_LIBRARY_PATH={shlex.quote(str(libs))} " if libs else ""
     wrapper.write_text(f"""#!/bin/sh
 card=
