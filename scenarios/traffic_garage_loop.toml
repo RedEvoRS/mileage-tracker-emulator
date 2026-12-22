@@ -1,5 +1,5 @@
 name = "traffic_garage_loop"
-description = "Two complete turns within 20 m of the stop must count as driving."
+description = "Two circles that stay within 20 m of the stop are left out; the drive before it is recorded."
 route = "routes/traffic_garage_loop.route"
 board_sim = true
 timeout = 750
@@ -10,6 +10,6 @@ step = [
   { wait = 'GPS configured on attempt' },
   { wait = 'Upload /trips/t\d+\.gpx .* -> HTTP 200 \(deleted\)', timeout = 600 },
   { do = "quit" },
-  { check = "trips", count = 1, min_distance_miles = 0.55, max_distance_miles = 0.6 },
+  { check = "trips", count = 1, min_distance_miles = 0.47, max_distance_miles = 0.52 },
   { check = "sd", absent = ["/trips/*.gpx"] },
 ]

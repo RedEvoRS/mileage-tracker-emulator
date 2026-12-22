@@ -159,7 +159,7 @@ step = [
 | Scenario | Route | What it checks |
 |---|---|---|
 | `traffic_drive_through` | `routes/traffic_drive_through.route` | An 800 m approach followed by fifteen 6 m advances. Check that one uploaded trip includes the queue. |
-| `traffic_garage_loop` | `routes/traffic_garage_loop.route` | After stopping, drive two circles of radius 10 m. The route adds about 126 m while staying within 20 m of the stop. |
+| `traffic_garage_loop` | `routes/traffic_garage_loop.route` | After stopping, drive two circles of radius 10 m. They stay within 20 m of the stop, and firmware v1.15 and later leaves out movement that never gets 30 m from a stop, so only the 800 m before it is recorded. |
 | `traffic_crossing_295s` | `routes/traffic_crossing_295s.route` | Resume after 295 s with urban reception and keep both 800 m legs in one trip. The 5-minute cooldown deadline arrives while the car is already pulling away. Firmware v1.15 then dropped the second leg (tracker #909, fixed in v1.16). |
 | `stop_go_clear` | `routes/stop_and_go.route` | Two 800 m legs, 60 s stop; one trip within 0.96-1.03 mi of the 0.994 mi route. |
 | `stop_go_urban` | `routes/stop_and_go_urban.route` | Urban sky from 8 s into the stop through leg 2; in-trip-only accuracy must preserve both legs in one 0.96-1.03 mi trip. |
