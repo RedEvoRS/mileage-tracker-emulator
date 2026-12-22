@@ -1471,7 +1471,7 @@ def main():
                         help="Wall seconds between flash checkpoints; 0 disables (default: 5)")
     parser.add_argument("--arduino-cli", default=os.environ.get("ARDUINO_CLI", "arduino-cli"))
     parser.add_argument("--server-python", type=Path, default=os.environ.get("SERVER_PYTHON", Path.home() / "venv-mileage/bin/python"))
-    parser.add_argument("--esp-emu", type=Path, default=os.environ.get("ESP_EMU", Path.home() / "esp-emu-1.5.0/esp-emu-1.5.0-x86_64-unknown-linux-gnu/esp-emu"))
+    parser.add_argument("--esp-emu", type=Path, default=os.environ.get("ESP_EMU", Path.home() / "esp-emu-1.6.0/esp-emu-1.6.0-x86_64-unknown-linux-gnu/esp-emu"))
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", args.board):
         parser.error("--board must use 1-32 lowercase letters, digits, underscores or hyphens")

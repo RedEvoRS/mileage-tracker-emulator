@@ -45,7 +45,7 @@ reported on stderr, rather than silently booting without peripherals.
 
 After each accepted connection the board pulses EN low/high once. This starts
 the chip with all peripheral claims in place and reports a power-on reset.
-There is a v1.5.0 late-attachment problem: registering after the firmware has
+ESP-EMU (checked up to v1.6.0) has a late-attachment problem: registering after the firmware has
 routed I2C pads can leave even accepted devices receiving no transactions.
 An artificial 800 ms registration delay reproduced all three PMU startup
 failures; the EN bootstrap made that same experiment boot normally. Treat
